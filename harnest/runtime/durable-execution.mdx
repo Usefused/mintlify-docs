@@ -2,22 +2,105 @@
 icon: "rotate-right"
 title: "Durable execution"
 sidebarTitle: "Durable execution"
-description: "Suspend managed tools and resume the same agent session from any replica."
+description: "Recover interrupted runs, reuse completed steps and resume a workflow after a timer, signal or approval."
 ---
 
-Use durable execution when a tool waits longer than one request or process lifetime.
+Harnest can save progress, release a worker while a run waits and resume on a healthy replica. Start with persistent storage. Add explicit steps around work you want to reuse if Harnest re-enters a tool.
 
-| Work | Boundary |
-|---|---|
-| Short in-process operation | Ordinary [`@tool`](/harnest/reference/api/agent#tool) |
-| Scheduled or retryable Python work | [Create a Task](/harnest/build/queued-tasks) |
-| External workflow or job service | [Harnest Extension](/harnest/build/extensions) |
-| Either wait must resume the agent | Async `@tool(durable=True)` |
+## Enable restart recovery
 
-## Suspend a tool
+For one host, add SQLite to the existing `spec` in `config.yaml` and keep its database on persistent disk. For multiple replicas, use a shared [PostgreSQL or Redis provider](/harnest/runtime/task-storage#choose-a-provider).
 
-The repository's Fused-maintained Hatchet Extension owns its SDK dependency.
-From the agent folder, install and lock it before importing the compiler-owned namespace:
+```yaml config.yaml
+spec:
+  durability:
+    store: sqlite
+```
+
+<Note>
+  A Python `@lifecycle.storage.durability` factory takes precedence over the YAML store. The default memory store lasts for one process. Configure [session storage](/harnest/runtime/session-storage) separately to retain committed conversations.
+</Note>
+
+| Goal | Use |
+| --- | --- |
+| Recover an interrupted managed run | A persistent store with leases and a saved framework checkpoint |
+| Reuse a successful operation | `await durable.step(name, function, *args)` |
+| Release the worker for a delay | `await durable.sleep(seconds)` |
+| Wait for a business event | `await durable.wait_for_signal(name, timeout=seconds)` |
+| Wait for human approval or a client tool result | [Approval and client tool endpoints](/harnest/runtime/serving/approvals-and-client-tools) |
+| Continue reading a disconnected stream | [Replay events after the last sequence](#reconnect-to-a-stream) |
+
+## Record work and wait for a signal
+
+```python tools/onboard.py
+from datetime import timedelta
+from harnest import context, durable
+from harnest.agent import tool
+from harnest.lib.accounts import create_account
+
+@tool
+async def onboard(customer_id: str) -> dict:
+    """Create an account and wait for verification."""
+    account = await durable.step(
+        "create", create_account, customer_id,
+        idempotency_key=context.idempotency_key,
+    )
+    verified = await durable.wait_for_signal("verified", timeout=timedelta(days=3))
+    return {"account": account, "verification": verified}
+```
+
+Harnest re-enters the tool on wake. It returns the stored result of each completed step and skips that call. Keep the code between steps deterministic, including the order of repeated step names. A crash before a result commits can repeat an in-flight operation. Pass a stable idempotency key to external services and use a distinct suffix for each effect.
+
+In the example, `create_account` is your application function. It must accept the supplied idempotency key and return a JSON-compatible result. The tool can receive the verification signal as soon as its wait opens. A signal timeout raises `TimeoutError`.
+
+Use the same primitives in a queued task or a SubAgent. A waiting task releases its lease without spending a retry. For a delay with no external event, use `await durable.sleep(timedelta(minutes=10))`. Timers accept positive seconds or a `timedelta`.
+
+## Resume a waiting run
+
+Send a signal after the run reaches its wait. Use the same authenticated user as the original run.
+
+```http
+POST /responses/{responseId}/signals/verified?sessionId={sessionId}
+Content-Type: application/json
+
+{"payload": {"verified": true}}
+```
+
+An accepted signal returns `{"id": "...", "status": "accepted"}`. [Poll the original response](#poll-a-response) to see when the resumed work finishes.
+
+From a tool, task, scheduled job or channel handler, use `await harnest.signal(run_id, "verified", {"verified": True})`. The call returns `True` when it accepts an answer and `False` when no matching open wait exists. For a waiting task, use its handle ID. An unknown, foreign, expired or already answered wait returns HTTP 404. Approvals and client tools use their own endpoints and cannot be authorized through a signal.
+
+## Choose what to record
+
+```yaml config.yaml
+spec:
+  durability:
+    store: sqlite
+    tools: true
+    models: false
+    retention: 7d
+    recovery:
+      leaseSeconds: 30
+      maxAttempts: 3
+```
+
+By default, Harnest records successful tool results. Use `@tool(journal=False)` for a fresh read on every replay. Set `models: true` to record model responses as well. Explicit steps are independent of these switches. Use JSON-compatible results and keep each encoded record within 4 MiB. For [Go, JavaScript and TypeScript tools (Beta)](/harnest/build/agent-tools/multi-language), use `.Durable()` in Go or `durable: true` in JavaScript or TypeScript to record the unit reply before applying effects or requesting approval.
+
+Retention starts at completion for leased stores. Use a positive duration in seconds, minutes, hours or days, for example `12h`. Keep sensitive values out of step names. **Playground** and **Studio** show only completed step names and times. The same metadata is available through `GET /responses/{responseId}/steps?sessionId={sessionId}`. Pass the returned `nextCursor` as `cursor` for more results.
+
+Persistent storage lets you recover approvals and client tool requests. Poll the original response for its pending action after a restart. Submit the decision to `POST /approvals/{id}` or the typed output to `POST /client-tools/{id}`. In-memory approvals and client tools keep their existing live execution.
+
+## Recover after a worker stops
+
+A running worker renews its lease. If it stops, a healthy replica can claim the abandoned run after `recovery.leaseSeconds` expires. Harnest uses the saved request and the framework checkpoint to resume execution. A run waiting for a signal stays suspended until its wait resolves.
+
+The defaults allow three recovery attempts with a 30-second lease. Set `recovery.maxAttempts: 0` to disable crash retries. If the request or checkpoint cannot be recovered, or attempts run out, Harnest fails the run and releases the session. Check the [response status](#poll-a-response) and reconcile any external writes before retrying.
+
+## Wait for an external workflow
+
+Use `@tool(durable=True)` for an unfinished external workflow or task handle that returns control to the framework. The ordinary async `@tool` above supports recorded steps, timers and named signals directly.
+
+For example, install the Fused-maintained Hatchet Extension from the agent folder and lock its dependencies.
 
 ```bash
 harnest extensions install hatchet
@@ -39,7 +122,7 @@ async def generate_report(topic: str) -> dict:
 
 An unfinished extension or task wait from a non-durable tool fails before Harnest persists the wait.
 
-## Resume sequence
+### External workflow resume sequence
 
 <Steps>
   <Step title="Submit work">
@@ -56,11 +139,11 @@ An unfinished extension or task wait from a non-durable tool fails before Harnes
   </Step>
 </Steps>
 
-## Framework behavior
+### External workflow behavior by framework
 
 <Tabs>
   <Tab title="ADK">
-    Harnest lowers the function to an ADK long-running tool. Resume injects the exact persisted `FunctionResponse`; the original Python frame does not continue after the wait. Keep the wait at the tool's return boundary.
+    Harnest lowers the function to an ADK long-running tool. Resume injects the persisted `FunctionResponse`. The original Python frame ends at the wait. Keep the wait at the tool's return boundary.
   </Tab>
   <Tab title="LangGraph">
     Harnest checkpoints an interrupt identity. LangGraph re-enters the tool node on resume, so code before the wait and external submission must be idempotent.
@@ -68,7 +151,7 @@ An unfinished extension or task wait from a non-durable tool fails before Harnes
 </Tabs>
 
 <Warning>
-  `durable=True` persists logical execution, not local variables, threads, coroutines, or a Python process.
+  Only recorded state survives a restart. Local variables, threads and coroutines disappear with the process.
 </Warning>
 
 ## Run multiple replicas
@@ -78,15 +161,14 @@ All replicas must use the same application identity and shared stores:
 | Shared capability | Why |
 |---|---|
 | Session store | Transcript and application session data |
-| Harnest checkpointer | Framework resume identity and continuation state |
-| Task and cron store, when used | Queue jobs and task results |
+| [Durability store](/harnest/runtime/task-storage) | Checkpoints, journal, waits, queued jobs and schedules |
 | External provider account, when used | Job reconciliation after restart |
 
 `PostgresStore` is the reference durable backend. `MemoryStore` cannot recover across processes. An opaque advanced-mode native checkpointer cannot provide Harnest's portable continuation ownership.
 
 ## Poll a response
 
-A suspended JSON response returns `status: in_progress`. Poll with the same authenticated user and session:
+A wait returns `in_progress` or `requires_action`. Poll with the same authenticated user and session.
 
 ```http
 GET /responses/{responseId}?sessionId={sessionId}
@@ -94,11 +176,12 @@ GET /responses/{responseId}?sessionId={sessionId}
 
 | Status | Meaning |
 |---|---|
-| `in_progress` | The external or queued wait is pending |
+| `in_progress` | A timer, signal, external job or queued task is pending |
+| `requires_action` | Submit an approval decision or client tool result |
 | `completed` | Agent execution and transcript commit finished |
 | `failed` | The durable run reached a sanitized terminal failure |
 
-Cross-user and cross-session lookups return the same not-found response as an unknown ID. Any healthy replica can serve the poll and reconstruct state from shared storage.
+Cross-user and cross-session lookups return the same not-found response as an unknown ID. Any healthy replica can reconstruct a durable response from shared storage. [Private client input](/harnest/build/agent-tools/client-tools#private-client-input) requires the original live process.
 
 A Harnest-owned checkpointer saves the completed response before marking the run terminal, so another replica can recover its output and usage. Snapshots are JSON-validated and limited to 4 MiB.
 
@@ -107,6 +190,19 @@ checkpoint retention period, explicitly combine
 `agent_metadata=AgentMetadataMode.RAW` with
 `persist_raw_agent_metadata=True` in the application's output policy.
 
+## Reconnect to a stream
+
+Keep the response ID, session ID and the last `sequence` your client processed. Reconnect with the same authenticated user. For example, after processing sequence 17, request the following event stream.
+
+```http
+GET /responses/{responseId}/events?sessionId={sessionId}&after=17
+Accept: text/event-stream
+```
+
+Harnest replays later frames and follows the response while it runs. Omit `after` or use `-1` to start from the first retained frame. A missing, inaccessible or expired stream returns `404`. Harnest batches text and thinking deltas in groups of up to 64 frames, with a one-second flush interval.
+
+Event replay requires a [tier 2 or higher store](/harnest/runtime/task-storage#implement-a-provider). For a resumed approval, poll the original response for its decision and result.
+
 ## API reference
 
-Reference: [`harnest.extensions.hatchet`](/harnest/reference/api/extensions-hatchet).
+See [durable steps and waits](/harnest/reference/api/durable), [storage contracts](/harnest/reference/api/durability), [HTTP endpoints](/harnest/reference/http-api#routes) and the [Hatchet Extension](/harnest/reference/api/extensions-hatchet).

@@ -1,0 +1,145 @@
+---
+title: "Create skills from successful runs"
+sidebarTitle: "Dynamic skill creation"
+tag: "Beta"
+description: "Turn repeated tool workflows into private drafts, test them on historical scenarios and publish approved versions."
+icon: "graduation-cap"
+---
+
+**Beta** · Skill learning turns repeated tool calls into instructions that your managed root Agent can discover and load. Harnest creates a private draft after five successful runs of the same sequence. By default, you evaluate the draft against held-out scenarios and approve a specific version before the agent can use it.
+
+## Enable learning
+
+Add `learning` under `spec` in the agent’s `config.yaml`. If you already have a durability store, Harnest reuses it.
+
+```yaml config.yaml
+spec:
+  learning:
+    skills: true
+```
+
+Learning is off by default. To share a policy across agents, set `learning.skills` in [`pack.yaml`](/harnest/build/project-packs/manifest#skill-learning-learning) or pass `learning={"skills": True}` to [`ProjectPack` in `pack.py`](/harnest/build/project-packs/hooks#set-skill-learning-defaults).
+
+<Note>
+  Choose a [persistent durability store](/harnest/runtime/task-storage#choose-a-provider) to keep evidence, drafts and published versions across restarts or review them from a separate process. The default memory store lasts for one process.
+</Note>
+
+## How a draft is created
+
+For example, suppose a support agent calls `lookup_order`, `check_eligibility` and `issue_refund` in that order on five successful runs. Harnest drafts a procedure using those tool names, with checks for authorization and each result. The draft contains no order IDs, customer messages or tool values.
+
+Harnest observes actual root tool calls during direct and served runs. It groups ordered sequences of up to 16 registered tools. An interrupted stream, a failed tool or overlapping tool calls cannot establish a successful sequence. You can also [import historical captures](#import-historical-captures).
+
+## Choose what counts as success
+
+A returned answer and completed tools establish technical success. For a business outcome such as a settled refund, require confirmation from trusted code.
+
+```yaml config.yaml
+spec:
+  learning:
+    skills:
+      enabled: true
+      minSuccessfulRuns: 5
+      requireOutcome: true
+      scope: team
+      approval: required
+      evaluation: required
+```
+
+Inside a managed tool, check the result from your system of record. A negative outcome excludes the whole run. You can optionally nominate a workflow name, even without requiring an explicit outcome.
+
+```python
+from harnest import context
+
+context.skills.record_outcome(successful=receipt.settled)
+if receipt.settled:
+    await context.skills.propose(
+        name="process-customer-refund",
+        reason="The payment provider confirmed settlement",
+    )
+```
+
+Use a stable lowercase name with hyphens and no customer data. A nomination labels the workflow and cannot bypass any gate. Harnest generates instructions from registered tool names. The learning record keeps the label, tool order, trace IDs or invocation hashes, verification status and review results. It omits free-form reasons, prompts, arguments, results and credentials. Other features such as tracing and durability have their own retention policies.
+
+| Setting | Behavior |
+| --- | --- |
+| `minSuccessfulRuns` | 2–100 distinct successes. Defaults to 5. |
+| `requireOutcome` | Defaults to `false`. When enabled, only confirmed outcomes count. |
+| `scope` | Defaults to `agent`. Use `user`, `team` or `organization` for separate catalogs. |
+| `approval` | Defaults to `required`. With `automatic`, a passing evaluation publishes the draft. |
+| `evaluation` | Defaults to `required`. With `optional`, an operator can approve an unevaluated draft. A failed evaluation still blocks publication. |
+
+Automatic approval always requires a passing evaluation. You supply the offline test runner.
+
+For scoped learning, configure [authentication](/harnest/runtime/authentication-and-credentials). Harnest uses the authenticated user ID or the verified `team_id` or `organization_id` claim. Missing identity disables observation and access for that request. Use globally unique subject IDs within each agent.
+
+## Review and publish
+
+Use [the learning API](/harnest/reference/api/learning) from a trusted operator process with the same storage and agent configuration. Keep these operations out of model tools. In an async function with a started application, inspect the drafts and select the exact version to evaluate. This example uses the default agent scope.
+
+```python
+review = application.skill_learning.review()
+drafts = [item for item in await review.list() if item.status == "draft"]
+for item in drafts:
+    print(item.version, item.name, item.tools, item.evidence, item.verified)
+    print(item.instructions)
+```
+
+For scoped review, supply the trusted subject ID, for example `review(subject="support")` for the team with that ID. Authorize the operator before granting access.
+
+### Import historical captures
+
+For an agent-scoped catalog, pass an existing [production capture](/harnest/build/evaluations/production-capture) to `observe` after checking the outcome against your own records. For example, verify that the payment provider settled the refund.
+
+```python
+await review.observe(record, successful=receipt.settled)
+```
+
+Use a `CaptureRecord` from the same agent. Harnest checks the invocation identity, completion status, tool errors and registered tool names. It skips unverified outcomes. Captures omit principal identity, so Harnest rejects imports for user, team and organization scopes.
+
+### Compare on held-out cases
+
+Supply an async runner that returns a boolean for each scenario. Harnest calls it twice per case, first with `None`, then with the candidate document. Use an isolated fixture for each run and replace external operations with fakes. Your runner owns isolation. Harnest does not execute captured tools or replay their arguments.
+
+```python
+async def run(case_id, document):
+    fixture = load_offline_fixture(case_id)
+    guidance = document.instructions if document else ""
+    return await fixture.check(instructions=guidance)
+
+score = await review.evaluate(
+    selected_version,
+    cases=["settled-refund", "already-refunded", "missing-approval"],
+    run=run,
+)
+print(score.baseline, score.assisted, score.regressions, score.passed)
+```
+
+Set `selected_version` to the draft’s version string and implement `load_offline_fixture` with your test harness. Include cases that must refuse an action or ask for clarification. A passing comparison improves at least one case and loses none. Harnest stores aggregate counts.
+
+### Manage versions
+
+| Operator decision | Call |
+| --- | --- |
+| Publish the reviewed draft | `await review.approve(selected_version)` |
+| Reject a draft | `await review.reject(selected_version)` |
+| Restore a superseded version | `await review.rollback(previous_version)` |
+| Withdraw the active workflow and its published history | `await review.retire(active_version)` |
+
+With automatic approval, a passing comparison activates the draft immediately. A new approved sequence with the same nominated name supersedes its predecessor.
+
+### Verify access
+
+In a new invocation, list the published skills and load the version you selected. The catalog checks the current scope and tool permissions on every read. Publishing a skill grants no additional permissions.
+
+```python
+from harnest import context
+
+page = await context.skills.list(source="learned", query="refund")
+for entry in page.items:
+    skill = await context.skills.load(
+        entry.descriptor.id, source="learned", version=entry.descriptor.version
+    )
+```
+
+Each catalog tracks up to 64 incomplete patterns, the latest 512 invocation hashes for deduplication and 256 versions including rejected and retired versions. Harnest preserves review history at the limit and stops creating new versions.
