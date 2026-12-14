@@ -1,6 +1,6 @@
 """Refresh public Python API pages from a trusted Harnest source checkout.
 
-Run with Harnest's development Python environment (including bundled packages):
+Use Harnest's development Python environment with threadify-sdk>=0.6.0,<0.7 installed.
   /path/to/Harnest/.venv/bin/python scripts/generate-harnest-reference.py /path/to/Harnest
 Use --check to detect stale pages without writing them. Handwritten usage notes
 live in harnest/reference/api-notes/<module>.md and survive regeneration.
@@ -271,7 +271,7 @@ def check_example(code: str, where: str) -> None:
     except SyntaxError as error:
         raise ValueError(f'Example for {where} does not parse: {error}\n{code}') from error
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module and node.module.split('.')[0] in {'harnest', 'harnest_fused', 'harnest_postgres', 'harnest_redis', 'harnest_threadify'}:
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.split('.')[0] in {'harnest', 'harnest_postgres', 'harnest_redis'}:
             # Generated agent namespaces (models, tools, ...) exist only inside a project.
             if node.module.startswith(('harnest.models', 'harnest.tools', 'harnest.lib')):
                 continue
@@ -892,7 +892,7 @@ def load_exports(source: Path) -> dict[str, list[str]]:
     exports.update(EXTRA_EXPORTS)
     # Official extensions normally load into an agent's generated namespace. Load
     # only these trusted bundled definitions; never start their external services.
-    for name in ('docker', 'hatchet', 'rag'):
+    for name in ('threadify',):
         module = 'harnest.extensions.' + name
         directory = source / 'official-extensions' / name
         spec = importlib.util.spec_from_file_location(
@@ -902,7 +902,6 @@ def load_exports(source: Path) -> dict[str, list[str]]:
         sys.modules[module] = loaded
         spec.loader.exec_module(loaded)
         exports[module] = list(loaded.__all__)
-    exports['harnest_threadify'] = list(importlib.import_module('harnest_threadify').__all__)
     for module, names in exports.items():
         loaded = importlib.import_module(module)
         # Fail instead of silently publishing an incomplete or outdated module inventory.
@@ -951,7 +950,7 @@ def overview(exports: dict[str, list[str]]) -> str:
     lines = ['---', 'title: "Python API reference"', 'sidebarTitle: "Overview"', 'description: "Find Harnest classes, functions, decorators, fields, and methods by public module."', 'icon: "code"', '---', '', 'Use this reference for signatures, defaults, fields, and methods. Start with the [guides](/harnest/overview) for when to use a feature, setup, and operational caveats.', '', 'Import contracts from their public domain modules. Harnest is built and maintained by [Fused](https://usefused.com).', '', '<CardGroup cols={2}>', '  <Card title="Tasks" icon="list-check" href="/harnest/reference/api/task">The task decorator, deferred calls, TaskHandle methods, and storage contracts.</Card>', '  <Card title="Cron" icon="clock" href="/harnest/reference/api/cron">Fixed Cron declarations, dynamic scheduling functions, and CronJob methods.</Card>', '</CardGroup>', '', '## Public modules', '', 'The module pages are generated from the public export snapshot and Python source. They include Harnest-defined inherited methods; methods inherited from third-party libraries belong to those libraries. Async signatures must be awaited. An ellipsis in a default represents an internal sentinel or factory, not a value to pass.', '', '| Module | Exports |', '|---|---|']
     for module, names in sorted(exports.items()):
         lines.append(f'| [`{module}`](/harnest/reference/api/{slug(module)}) | {len(names)} |')
-    lines += ['', '`harnest.bundle` and `harnest.orchestrator` list compiler and orchestration entry points separately from the snapshot-tested authoring modules. `harnest_postgres`, `harnest_redis`, `harnest_fused`, and `harnest_threadify` document companion package exports. The `harnest.extensions.*` pages describe official extensions after installation into an agent project.', '', 'See [Python imports and compatibility](/harnest/build/python-imports#public-api-stability) for API stability and editor setup.', '']
+    lines += ['', '`harnest.bundle` and `harnest.orchestrator` list compiler and orchestration entry points separately from the snapshot-tested authoring modules. `harnest_postgres` and `harnest_redis` document the storage providers. The `harnest.extensions.*` pages describe official extensions after installation into an agent project.', '', 'See [Python imports and compatibility](/harnest/build/python-imports#public-api-stability) for API stability and editor setup.', '']
     return '\n'.join(lines)
 
 
