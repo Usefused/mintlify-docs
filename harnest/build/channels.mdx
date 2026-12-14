@@ -1,135 +1,51 @@
 ---
 icon: "comments"
-title: "Connect a Slack channel through Fused"
-description: "Receive Slack mentions through a shared Fused connection and deliver threaded agent replies."
+title: "Connect a messaging channel"
+sidebarTitle: "Channels"
+description: "Bind a messaging platform to an agent, check incoming events and deliver replies through your own adapter."
 ---
 
-Connect allowlisted Slack mentions to a Harnest agent through Fused. Fused manages credentials and event delivery; Harnest manages scoped sessions, durable processing, and replies.
+A [channel binding](/harnest/reference/api/channels) identifies a platform, a transport adapter and the installations and conversations that may reach your agent. Your integration supplies the adapter and authenticates incoming events.
 
-<Note>
-Channel workers currently require the Harnest source checkout containing channel
-support. The runnable acceptance example is `examples/channels/slack-agent`, with
-its worker at `examples/channels/slack_worker.py`. It uses a deterministic Harnest
-Graph so you can verify transport without configuring a model or external tools.
-Replace it with your own served agent after the acceptance test passes.
-</Note>
+## Declare a binding
 
-## Prepare the Fused connection
-
-Use an existing bucket your application is allowed to select. Bucket sharing does
-not grant secret administration or access to another installation's events.
-For a Fused Managed App, select its exact managed auth reference; do not copy the
-broker's client secret or signing secret into Harnest.
-
-Your immutable **Python SDK** version must select:
-
-- The reviewed Slack reply operation corresponding to `chat.postMessage`.
-- The explicit `app_mention` event and the applied `webhook_attachment`.
-- The intended bucket and managed OAuth reference, with `app_mentions:read` and
-  `chat:write` consent for the approved bot installation.
-
-Publish a new version if those selections change. Complete fresh consent if the
-existing grant lacks the reply permission. Install the generated Python package
-and use its documented module name and exact generated webhook enum value.
-Export that version's Fused execution OpenAPI document and verify the reply
-operation accepts `channel`, `text`, `thread_ts`, `reply_broadcast`, `unfurl_links`,
-and `unfurl_media` in its physical `input` object.
-
-For managed events, the consumer's webhook registration uses `relay.source` with
-the approved connection and operator-supplied broker registration. OAuth alone
-does not subscribe the application to events. See [Fused webhook registration](/app/receive-events)
-for ingress and attachment configuration.
-
-## Configure one test conversation
-
-Keep this JSON outside the agent source. Replace every placeholder with the
-reviewed application, generated SDK, and Slack identities. Use a dedicated,
-stable receiver name for this worker; another test subscriber should use its own
-name so it cannot consume this worker's deliveries.
-
-```json channel.json
-{
-  "application_id": "slack-channel-test",
-  "binding_id": "slack-mentions",
-  "agent_url": "http://127.0.0.1:1911",
-  "engine_url": "http://127.0.0.1:8081",
-  "grpc_url": "http://127.0.0.1:15052",
-  "sdk_module": "<installed generated Python SDK module>",
-  "receiver_name": "harnest-slack-channel-test",
-  "webhook_event": "<exact generated APP_MENTION enum value>",
-  "app_id": "<immutable SDK version UUID>",
-  "reply_operation": "<exact exported Slack reply operation>",
-  "end_user_ref": "<approved connected bot reference>",
-  "slack_team_id": "<approved Slack workspace ID>",
-  "slack_app_id": "<approved Slack application ID>",
-  "allowed_conversations": ["<disposable conversation ID>"],
-  "allowed_senders": ["<your Slack user ID>"],
-  "accept_after": 0
-}
-```
-
-Before the first run, set `accept_after` to the current Unix timestamp (for example,
-from `date +%s`). Keep that value across restarts. This excludes old retained
-mentions while allowing already-admitted work to recover.
-
-Load these values through your normal secret mechanism:
-
-| Environment variable | Purpose |
-| --- | --- |
-| `CHANNEL_DATABASE_URL` | PostgreSQL database for the worker inbox/outbox and example agent sessions/checkpoints |
-| `FUSED_CHANNEL_TOKEN` | That SDK's execution token; never a provider token or Fused management credential |
-| `CHANNEL_AGENT_TOKEN` | A separate random service credential shared only by the worker and example agent |
-
-Use TLS for remote Fused and agent connections. The loopback URLs above are
-local acceptance defaults. Neither runtime token belongs in `channel.json`.
-
-## Start and test
-
-From the Harnest source checkout, compile and serve the acceptance agent with
-`CHANNEL_DATABASE_URL` and `CHANNEL_AGENT_TOKEN` available:
+Run the following command from your agent folder. Replace `direct` with the name of your registered adapter.
 
 ```bash
-harnest compile examples/channels/slack-agent --output .harnest/slack-channel-test
-harnest serve examples/channels/slack-agent
+harnest add channel slack --via direct
 ```
 
-In a second terminal with the installed generated SDK and the three runtime
-inputs above, start the worker:
+Edit the generated binding to allow specific installations and conversations. Empty allowlists deny access.
+
+```python channels/slack.py
+from harnest.channels import ChannelBinding
+
+def binding() -> ChannelBinding:
+    return ChannelBinding(
+        platform="slack",
+        extension="direct",
+        allowed_installations=("T1",),
+        allowed_conversations=("C1",),
+    )
+```
+
+## Verify the adapter
+
+Register your adapter factory with `register_channel_adapter` when your integration loads. Import the registration code from the binding module so the CLI can find it. The adapter’s `normalize_event` method converts a verified payload into a `ChannelEvent`. Keep normalization offline and send replies through `send_reply`.
 
 ```bash
-python examples/channels/slack_worker.py --config /path/to/channel.json
+harnest channels inspect .
+harnest channels test . --platform slack --fixture ./mention.json
 ```
 
-Mention the bot in the allowlisted conversation. The agent replies in that
-message's thread. A mention by another actor, in another conversation, or from
-another installation does not invoke the agent. Bot messages are ignored.
+Check that `extension_registered` is `true`. The fixture command normalizes a sample payload without delivering a reply. Use synthetic data because the command prints the normalized event.
 
-The example agent authenticates the worker's service credential before accepting
-its hashed actor header. For your own agent, provide equivalent authentication;
-request metadata does not establish user identity. Sessions include application,
-binding, installation, conversation, thread, and sender scope. Replies remain
-visible to participants in the Slack conversation.
+## Process messages
 
-## Delivery and recovery behavior
+Run a `ChannelWorker` with a started tier 2 or higher [durability store](/harnest/reference/api/durability), an explicit sender allowlist and callbacks for invoking the agent and sending replies. Keep the application and binding IDs stable across restarts.
 
-The generated SDK handler acknowledges Fused only after the task store commits
-input and processing intent together. A database failure produces a negative
-acknowledgement. Reply intent is persisted before calling Fused, and both Fused
-HTTP success and Slack's `ok` result must pass before marking delivery complete.
+1. Authenticate the event at the provider boundary, then normalize it.
+2. Pass it to `await worker.admit(event)`. A returned job ID means the store accepted the event. `None` means the event failed policy checks. If persistence fails, leave the delivery available for retry.
+3. Run `await worker.run(stop)` to process queued work. The worker persists the reply before delivery and deduplicates repeated provider event IDs within the binding and installation.
 
-| Boundary | Recovery |
-| --- | --- |
-| Duplicate event or delivery ID changes | One admitted input per application, binding, installation, and provider event |
-| Restart before processing | Pending input remains available |
-| Restart after the reply is queued | Send the saved reply without another agent invocation |
-| Execution timeout or ambiguous send | Record `execution_unknown` or `delivery_unknown`; do not automatically replay |
-| Process dies during a claimed effect | Lease expiry retires the job as `task_failed`; inspect before any manual retry |
-| Allowlist narrows | Recheck retained input and pending replies before their next effect |
-| Agent requires approval | Stop the job for operator attention; never approve automatically |
-
-Start with one worker per binding. Replicas claim separate work, but simultaneous messages may arrive out of order and crashes can cause duplicate external effects.
-
-The worker reuses `PostgresTaskStore`, with `channel.inbox` and `channel.outbox`
-queues. Scoped `get_task` reads expose status and privacy-safe failure codes.
-Terminal task transitions remove private arguments; inspect the Harnest session
-and Fused execution receipt when reconciling an ambiguous outcome.
+Reconcile interrupted invocations or sends with the provider before retrying when the outcome is uncertain.

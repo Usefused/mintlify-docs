@@ -6,6 +6,28 @@ description: "Add scaffolding hooks, typed CLI options, company config validatio
 
 `pack.py` is optional. Export `pack =` [`ProjectPack(...)`](/harnest/reference/api/authoring#projectpack) and decorate hooks that receive [`ProjectContext`](/harnest/reference/api/authoring#projectcontext) and return a [`ChangePlan`](/harnest/reference/api/authoring#changeplan).
 
+## Set unit programs
+
+Use `ProjectPack(units=...)` to supply [compiled-unit defaults](/harnest/build/project-packs/manifest#compiled-unit-defaults-units) in Python. This pack runs a prebuilt [protocol program](/harnest/build/unit-protocol) for agents with a `workers/java` directory.
+
+```python pack.py
+from harnest.authoring import ProjectPack
+
+pack = ProjectPack(
+    schema_version=1,
+    units={
+        "java": {
+            "sourceDir": "workers/java",
+            "artifact": "workers/java/tools.jar",
+            "command": ["java", "-jar", "{artifact}"],
+            "mode": "serve",
+        },
+    },
+)
+```
+
+If both files declare the same language, the Python declaration replaces that language's defaults in `pack.yaml`. Other languages keep their YAML defaults. The planner preserves existing agent settings during initialization and upgrade.
+
 ## Start minimal: copy files into new agents
 
 ```python pack.py
@@ -88,6 +110,41 @@ pack = ProjectPack(
 )
 ```
 
+## Set skill learning defaults
+
+Use `learning` in `pack.py` to choose a default [skill learning policy (Beta)](/harnest/build/agent-skills/learning). For a simple switch, use `ProjectPack(schema_version=1, learning={"skills": True})`. You can also use typed settings.
+
+```python pack.py
+from harnest.authoring import LearningConfig, ProjectPack, SkillPolicy
+
+pack = ProjectPack(
+    schema_version=1,
+    learning=LearningConfig(
+        skills=SkillPolicy(scope="team", minSuccessfulRuns=8),
+    ),
+)
+```
+
+The Python default takes precedence over [`pack.yaml`](/harnest/build/project-packs/manifest) for the entire policy. The planner fills in a missing `spec.learning.skills` after templates and hooks run. An existing agent policy, including `false`, stays in place on upgrade. Use `harnest pack validate` to check the resolved default.
+
+For a choice based on typed options, set the policy in your initializer. This example assumes an options model with a `private` field.
+
+```python pack.py
+from harnest.authoring import ChangePlan
+
+@pack.initialize
+def initialize(context):
+    if not context.options.private:
+        return ChangePlan()
+    return ChangePlan(
+        context.yaml.set(
+            "config.yaml",
+            key=("spec", "learning", "skills"),
+            value={"scope": "user", "minSuccessfulRuns": 8},
+        )
+    )
+```
+
 ## `ProjectPack` arguments
 
 | Argument | Required | Purpose |
@@ -95,6 +152,7 @@ pack = ProjectPack(
 | `schema_version` | Yes | Integer stored in `harnest-packs.lock`; bump only when adding a `@pack.migration` (separate from `version` in `pack.yaml`). |
 | `templates` | No | Pack-relative folder for [`from_template`](/harnest/reference/api/authoring#projectcontext-files-from_template) and [`from_file`](/harnest/reference/api/authoring#projectcontext-files-from_file). |
 | `options` | No | Pydantic model validating `--option` flags into `context.options`. |
+| `learning` | No | `LearningConfig` or a mapping with a `skills` switch or policy. |
 | `config_file` | No | Agent-relative YAML file holding company settings. |
 | `config_model` | No | Pydantic model validating `config_file` after hooks finish (requires `config_file`). |
 

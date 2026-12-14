@@ -27,11 +27,4 @@ The names `idempotency_key` and `schedule_in` are options on `.defer()`; avoid u
 
 Handles belong to the compiled runtime that returned them. There is no public handle reconstruction or job-listing API. Calling `.defer()` without an active compiled runtime raises `TaskUnavailableError`; calling the decorated function directly does not require queue storage.
 
-`TaskStore` and `TaskRecord` are storage adapter contracts. `TaskDefinition` and `CompiledTask` describe compiler/runtime registrations. Use [Task and cron storage](/harnest/runtime/task-storage) to choose a production provider; `MemoryTaskStore` does not make work survive a process restart.
-
-## Storage protocols
-
-| Contract | Required operations |
-|---|---|
-| `TaskStore` | `start`, `close`, `enqueue_task`, `get_task`, `claim_tasks`, `renew_task_lease`, `finish_task`, `cancel_task` |
-| `CronStore` | `start`, `close`, `create_cron`, `get_cron`, `list_crons`, `update_cron`, `delete_cron`, `list_due_crons`, `commit_cron_occurrence` |
+Workers use the [durability store](/harnest/runtime/task-storage) for jobs, schedules and leases. A waiting job releases its lease and keeps its retry budget. Use `timeout` to bound each attempt. Concurrency groups, rate limits and priority require a tier 3 store.

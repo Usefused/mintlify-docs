@@ -1,0 +1,101 @@
+---
+title: "Threadify extension"
+sidebarTitle: "Threadify"
+icon: "diagram-project"
+description: "Coordinate shared workflows, request permission for actions and handle Threadify notifications."
+---
+
+Use the Threadify extension to coordinate a business workflow with other services. The agent opens a managed connection at startup and closes it on shutdown. You can also enable [filtered business telemetry](/harnest/runtime/telemetry/threadify) on the same connection.
+
+## Install
+
+From a Harnest checkout, install the reviewed source into your agent and sync the environment.
+
+```bash
+harnest extensions install ./official-extensions/threadify --project my-agent
+harnest env sync my-agent
+```
+
+Once `harnest-extension-threadify` is published on PyPI, you can run `harnest extensions install threadify` inside the agent folder, followed by `harnest env sync .`. Projects that omit the extension have no runtime dependency on it.
+
+Remove `harnest-threadify` and its connection factory from existing agents. Import `threadify` from `harnest.extensions.threadify`. The extension installs `threadify-sdk>=0.6.0,<0.7` and targets the 0.6 contract API. Use a compatible Engine.
+
+## Configure the connection
+
+Set `THREADIFY_ENGINE_URL` and `THREADIFY_API_KEY` in the runtime environment. Keep API keys in your secret store. Missing credentials or a failed connection stop startup.
+
+| Optional variable | Default or purpose |
+| --- | --- |
+| `THREADIFY_SERVICE_NAME` | Root agent name |
+| `THREADIFY_SUBSCRIPTION_API_KEY` | Use a separate key for event subscriptions |
+| `THREADIFY_MAX_IN_FLIGHT` | 10 |
+| `THREADIFY_CONNECT_TIMEOUT` | 10 seconds |
+| `THREADIFY_DEBUG` | `false` |
+
+## Request permission before an action
+
+Inside a tool, open a shared workflow with `await threadify.thread(key, {"contract": "agent_refund:1", "role": "processor"})` or join a thread identified by an authorized backend. Keep the thread ID, role and amount under application control.
+
+```python
+from harnest.extensions.threadify import threadify
+from threadify import WaitOptions
+
+async def refund(order, invocation_id):
+    workflow = await threadify.join_thread(order.thread_id, role="processor")
+    grant = await workflow.wait_for(
+        "refund_issued", WaitOptions(timeout=10, invocation_id=invocation_id)
+    )
+    receipt = await order.refund(idempotency_key=grant.invocation_id)
+    await workflow.step("refund_issued").idempotency_key(
+        grant.invocation_id
+    ).add_context({"receipt": receipt.id}).success(wait_for=True)
+    return receipt
+```
+
+Supply your own authorized order and persist the invocation ID across retries. This example uses SDK 0.6.x, where `wait_for` grants permission. A denial or timeout must stop the payment. If the payment result is uncertain, reconcile with the backend before retrying. An SDK wait holds the current process. For long waits, use [durable execution](/harnest/runtime/durable-execution) with an authenticated signal.
+
+## Handle notifications
+
+Register handlers during agent loading. A handler uses its delivery object outside an active agent invocation.
+
+```python
+from harnest.extensions.threadify import ThreadifyDelivery, threadify
+
+@threadify.on("step.success", "work_requested")
+async def receive(delivery: ThreadifyDelivery):
+    await delivery.record_step(
+        "work_received",
+        role="processor",
+        idempotency_key=delivery.notification.notification_id,
+    )
+```
+
+The extension acknowledges a notification after the callback succeeds. Failed and cancelled handlers leave it unacknowledged. Make handlers idempotent and persist any work that must survive shutdown.
+
+## Try the refund example
+
+The `examples/threadify-refund` agent uses in-memory orders, human approval, and an idempotent payment endpoint. Run the backend and preparation script from Python 3.12 with `threadify-sdk>=0.6.0,<0.7`, `httpx`, `uvicorn` and `fastapi` installed.
+
+To try the project from the Harnest checkout, create its contract in Threadify and supply API keys allowed to report as `orders` and `processor`. The development Harnest principal is `_harnest_neutral`; use that value when preparing the synthetic order unless you configure authentication.
+
+```bash
+harnest extensions install ./official-extensions/threadify --project examples/threadify-refund
+harnest env sync examples/threadify-refund
+threadify-cli contracts preview --file examples/threadify-refund/contracts/refund.feature
+threadify-cli contracts create --file examples/threadify-refund/contracts/refund.feature
+
+export THREADIFY_ENGINE_URL=http://127.0.0.1:8081
+export REFUND_API_URL=http://127.0.0.1:8091
+export REFUND_API_TOKEN=local-demo-key
+export THREADIFY_ORDERS_API_KEY=your-orders-key
+export THREADIFY_API_KEY=your-processor-key
+
+python -m uvicorn backend:app --app-dir examples/threadify-refund --host 127.0.0.1 --port 8091
+# In another terminal with the same environment:
+python examples/threadify-refund/prepare.py O-42 _harnest_neutral
+harnest serve examples/threadify-refund
+```
+
+Set `OPENAI_MODEL`, `OPENAI_BASE_URL`, and any required model key before serving. The example reads these values from the environment. Complete the Harnest approval request when the agent calls `issue_refund`.
+
+See the [Threadify extension API](/harnest/reference/api/extensions-threadify).

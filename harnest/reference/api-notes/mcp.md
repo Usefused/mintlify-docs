@@ -6,4 +6,4 @@ The facade also exposes `inspect()`, `list_tools(cursor=None)`, `list_resources(
 
 ## Connection selection
 
-`MCPClient.connect()` and `FusedMCPClient.connect()` use the framework selected by Harnest during compilation or an active invocation. For standalone discovery, use `harnest mcp inspect CLIENT --project AGENT_DIR --json`.
+`MCPClient.connect()` uses the framework selected by Harnest during compilation or an active invocation. For standalone discovery, use `harnest mcp inspect CLIENT --project AGENT_DIR --json`.

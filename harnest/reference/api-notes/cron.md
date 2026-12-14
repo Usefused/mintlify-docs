@@ -52,4 +52,4 @@ Calls require an active managed invocation and a cron-enabled runtime. Register 
 | `ValueError` / `TypeError` | Invalid expression, ID, key, limit, target, or task arguments. |
 | `CronStoreConflictError` | Provider-level conflict for custom storage implementations. |
 
-`CronRecord`, `CronStore`, and `CompiledCron` are integration contracts. Application tools normally work with `CronJob` and the module functions.
+`CronRecord` and `CompiledCron` are integration contracts. Application tools normally work with `CronJob` and the module functions.

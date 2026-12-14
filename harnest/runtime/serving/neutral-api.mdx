@@ -118,7 +118,9 @@ GET /responses/resp_...?sessionId=session_...
 
 The authenticated user and session must both match the original invocation. Harnest returns `404` for a missing or mismatched scope so callers cannot probe another user's response IDs.
 
-Ordinary receipts last for the serving process. A Harnest-owned checkpointer also preserves terminal responses across restarts; pending approvals and client tools remain process-local.
+With an in-memory store, receipts last for the serving process. A persistent Harnest checkpointer preserves terminal responses across restarts. A [persistent store with leases](/harnest/runtime/task-storage#implement-a-provider) also lets managed runs recover pending approvals and ordinary client tool requests. Private client input requires the original process.
+
+For a disconnected SSE client, [reconnect after the last sequence](/harnest/runtime/durable-execution#reconnect-to-a-stream) to read missed events.
 
 Advanced mode keeps the same API where Harnest owns the neutral transport. Recovery is best effort when your application replaces the graph, checkpointer, transport, or tool wiring; Harnest leaves those user-owned boundaries alone.
 
@@ -166,9 +168,147 @@ Checkpointed completion output includes normalized metadata. Raw metadata persis
 
 Native metadata that you explicitly declare in a structured output remains namespaced under `adk` or `langgraph`. Treat that metadata as framework-specific rather than part of the portable activity contract.
 
-An external or queued durable wait returns `status: in_progress`. Poll the response ID with the same authenticated user and session until it is `completed` or `failed`. See [Durable execution](/harnest/runtime/durable-execution).
+A run waiting on a timer, named signal, external workflow or queued task returns `status: in_progress`. Poll the response ID with the same authenticated user and session until it is `completed` or `failed`. See [Durable execution](/harnest/runtime/durable-execution).
 
 Typed input, output, and media use the same contract in every mode. See [Accept multimodal data](/harnest/build/models-and-libraries/typed-multimodal-contracts).
+
+## Collect feedback on an answer
+
+Run `harnest serve .` locally and rate a completed answer in Playground. Select the same rating again to withdraw it. Local feedback uses a per-project SQLite file under `~/.harnest/feedback/` and expires 30 days after the answer by default. The browser keeps a private cookie for ownership. API clients using anonymous local mode must retain cookies from `GET /agent` or `POST /responses` across requests. Call `GET /agent` before opening a live socket.
+
+### Configure the form in Python
+
+Define one synchronous factory in `lifecycle/feedback.py`. This example requires a reason for a negative vote and allows a short comment.
+
+```python
+from harnest import lifecycle
+from harnest.feedback import Feedback, Reason
+
+
+@lifecycle.feedback.configure
+def feedback() -> Feedback:
+    return Feedback(
+        prompt="Did this resolve your issue?",
+        positive_label="Yes",
+        negative_label="No",
+        positive_reasons=(),
+        negative_reasons=(
+            Reason("inaccurate", "The answer was incorrect"),
+            Reason("incomplete", "I still need help"),
+        ),
+        require_reason_on_negative=True,
+        allow_comments=True,
+        max_comment_length=500,
+    )
+```
+
+Set `enabled=False` to turn off feedback, or `playground=False` to keep only the API. Comments and corrections are off by default. Use `allow_corrections=True` for suggested answers. Each text field accepts up to 2,000 characters. Reduce those limits with `max_comment_length` and `max_correction_length`.
+
+For a deployment, configure [authentication](/harnest/runtime/authentication-and-credentials), register a durable store and set `store="votes"` on the form. The following single-host example needs a writable persistent directory.
+
+```python
+from harnest import lifecycle
+from harnest.feedback import SQLiteFeedbackStore
+
+
+@lifecycle.storage.custom("votes")
+def votes() -> SQLiteFeedbackStore:
+    return SQLiteFeedbackStore("/var/lib/support/feedback.sqlite3")
+```
+
+For multiple hosts, install `harnest[postgres]` and replace the SQLite factory with a PostgreSQL factory. Configure the same database and agent ID on each replica.
+
+```python
+import os
+
+from harnest import lifecycle
+from harnest.feedback import PostgresFeedbackStore
+
+
+@lifecycle.storage.custom("votes")
+def votes() -> PostgresFeedbackStore:
+    return PostgresFeedbackStore(
+        os.environ["FEEDBACK_DATABASE_URL"],
+        pool_options={"min_size": 1, "max_size": 5},
+    )
+```
+
+The first startup creates `harnest_feedback`, `harnest_feedback_outbox` and their indexes. Once provisioned, set `setup_schema=False` to run with a role that can read and write those tables without creating them.
+
+Set `retention_days` on the form to change expiry for new answers. Both stores hide expired entries immediately and prune them in batches as new answers arrive. Edits keep the original expiry. The stores retain references and vote details without copying prompts or replies. Comments and corrections may contain personal information.
+
+### Review feedback
+
+Open **Feedback** in Playground to filter by review status, rating, reason code or completion date. Local anonymous sessions share a reviewer inbox only within the same browser profile and project. In an authenticated app, set the boolean claim `harnest:feedback:review` to `True` on the `AuthPrincipal` only after verifying the caller's reviewer role. This grants access to all submitted votes, comments and corrections for that agent. A reviewer can mark a vote reviewed or reopen it. Only its owner can edit or withdraw it.
+
+After reviewing a negative vote, choose **Draft eval**. Enter a sanitized example and an independently verified expected response. Save the case to a suite or download it when workspace editing is unavailable. Both fields start blank to keep private conversation text and unverified corrections out of the regression suite.
+
+For a custom client, discover `endpoints.feedbackInbox` on `GET /agent`. A custom store must implement `FeedbackInbox` to expose these routes.
+
+| Request | Result |
+| --- | --- |
+| `HEAD /feedback/inbox` | Returns 204 for authorized reviewers. |
+| `GET /feedback/inbox?reviewed=false&rating=negative&limit=25` | Returns the newest matching votes and a `nextCursor`. Pass it as `cursor` for the next page. The maximum page size is 100. |
+| `PUT /feedback/inbox/{responseId}` | Send `{"revision":1,"reviewed":true}` using the current vote revision. Send `false` to reopen. Refresh after a 412. |
+
+You can also filter by `reason` and completion time in Unix seconds, with inclusive `since` and exclusive `until`. Each vote's `updatedAt` uses Unix milliseconds. The totals `eligible`, `positive`, `negative` and `pending` cover the whole completion window across all pages and vote filters. Editing a vote reopens it. Withdrawing a vote removes it from the inbox.
+
+### Handle feedback changes
+
+Add hooks alongside your feedback factory. Each accepts two arguments, can be synchronous or asynchronous and must return `None`.
+
+```python
+import logging
+
+from harnest import lifecycle
+from harnest.feedback import FeedbackRejected
+
+logger = logging.getLogger(__name__)
+
+
+@lifecycle.feedback.before
+def validate(ctx, vote):
+    if vote.comment and "@" in vote.comment:
+        raise FeedbackRejected()
+
+
+@lifecycle.feedback.after
+async def changed(ctx, event):
+    logger.info("Feedback change %s", event.kind)
+
+
+@lifecycle.feedback.on_error
+def failed(ctx, failure):
+    logger.warning("Feedback %s failed with %s", failure.phase, failure.error_type)
+```
+
+- `before` runs on a changed vote after ownership and form validation. Raise `FeedbackRejected` to return 422. Withdrawal always bypasses this hook.
+- `after` receives `created`, `updated` or `withdrawn` events with a revision, rating and reason code. The event omits free text. Each listener gets a durable notification in the same transaction as the vote. Use `ctx.event_id` to deduplicate side effects across retries. Keep the listener's file path and function name stable while deliveries are pending.
+- `on_error` receives the phase and exception type for unexpected validation, vote storage or notification callback failures. A rejected vote is an expected policy decision.
+
+The server retries failed notifications in revision order per listener and response. It stops after five failed attempts or when the response expires. A callback failure leaves the committed vote intact. Custom stores need `FeedbackOutbox` for `after` hooks. Both built-in stores support all three hooks.
+
+### Integrate a client
+
+Check `endpoints.feedback` on `GET /agent`. Keep the session ID and the completed answer's `id` (JSON) or `responseId` (SSE and live). Wait for `status: completed`, including after approval. All three methods use `/responses/{responseId}/feedback?sessionId={sessionId}` with the original user's credentials.
+
+| Method | Result |
+| --- | --- |
+| GET | Read `form`, `vote` (initially null), `revision` and `expiresAt` in Unix seconds. |
+| PUT | Replace the vote. Omitted optional fields are cleared. |
+| DELETE | Withdraw the vote and remove its text. Returns 204. |
+
+Use `form.positive` and `form.negative` for labels, reason choices and `requireReason`. A zero `maxCommentLength` or `maxCorrectionLength` disables that field. Translate labels in your client and submit stable codes. For the form above, a negative vote could look like this.
+
+```json
+{
+  "rating": "negative",
+  "reason": "inaccurate",
+  "comment": "The total included a cancelled item."
+}
+```
+
+Send JSON with `Content-Type: application/json`. To protect concurrent edits, copy the last response's `ETag` into `If-Match` on PUT or DELETE. Refresh after a 412. Invalid fields return 422. Unknown, expired and other users' answers return 404. To restore a transcript, use `GET /sessions/{sessionId}/feedback` with up to 50 repeated `responseId` query parameters.
 
 ## Pagination properties
 
@@ -179,6 +319,8 @@ Malformed or cross-user cursors return `400`.
 ## Playground
 
 The playground uses the neutral API for conversations and activity. **Live** is available only when the server advertises `/live`.
+
+Use the copy icon below a message to copy the original prompt or Markdown reply. A checkmark confirms the copy. Tool activity and feedback stay out of the copied text. Use the thumbs beside the copy icon to [rate a completed answer](#collect-feedback-on-an-answer).
 
 Open `/?session=<id>` to restore an owned session. Enter its full ID if it is outside the session picker’s current page.
 
