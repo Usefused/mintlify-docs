@@ -1,0 +1,204 @@
+---
+title: "Harnest compiled-unit protocol"
+sidebarTitle: "Harnest protocol"
+description: "Connect a program in any language to Harnest tools, queued tasks and schedules using JSON over standard input and output."
+icon: "terminal"
+tag: "Beta"
+---
+
+Use protocol version 1 to register tools, tasks and scheduled jobs from a program you build and package. You own the program and its runtime. Harnest starts it, supplies invocation context, routes calls and manages approvals and replay.
+
+For [Go, JavaScript and TypeScript](/harnest/build/agent-tools/multi-language), the built-in SDKs handle this exchange automatically. Only configure a custom program if you need another language or your own build.
+
+## Choose how to supply the program
+
+<Tabs>
+<Tab title="Build a Java JAR">
+Use your existing Gradle wrapper and a build task that produces one runnable JAR containing its dependencies. Your JAR's entry point must speak the protocol below. Harnest does not generate Java handlers or install a JVM.
+
+```yaml config.yaml
+spec:
+  units:
+    java:
+      build: ["./gradlew", "shadowJar"]
+      artifact: build/libs/tools.jar
+      command: ["java", "-jar", "{artifact}"]
+      mode: serve
+```
+
+By default, Harnest runs this build when it finds a `.java` file in the root agent's `tools/`, `tasks/` or `cron/` folder. For a conventional Gradle project, set `sourceDir: src/main/java` in the same block. Harnest then checks for that directory instead. The program reports its own unit names, so Java classes can keep their usual naming conventions.
+</Tab>
+<Tab title="Use a prebuilt JAR">
+Place the self-contained JAR in the agent project and omit `build`. Provide `java` on `PATH` during compilation and deployment. No Java source files, Gradle installation or compiler are required.
+
+```yaml config.yaml
+spec:
+  units:
+    java:
+      artifact: dist/tools.jar
+      command: ["java", "-jar", "{artifact}"]
+      mode: serve
+```
+</Tab>
+<Tab title="Use a native executable">
+Build for your deployment OS and CPU, and make the file executable. Without `command`, Harnest runs the artifact directly. The compiler must also be able to run the program for discovery.
+
+```yaml config.yaml
+spec:
+  units:
+    rust:
+      artifact: bin/order-worker
+```
+</Tab>
+</Tabs>
+
+<Warning>
+Build commands and programs run as the local user. Review code from agents and packs before compiling. A temporary project copy isolates build outputs but provides no security sandbox. Keep credentials out of command arguments and protocol logs.
+</Warning>
+
+### Configure a program once
+
+Each key under `spec.units` identifies one program. Use a lowercase language name such as `java` or `kotlin`. An explicit `artifact` on `go` or `node` replaces that built-in builder.
+
+| Field | Behavior |
+| --- | --- |
+| `artifact` | Required for custom programs. Use one regular file relative to the agent root. Absolute paths, traversal and symlinks are rejected. |
+| `build` | Optional argument list. Runs once per active program per source compilation, in a temporary project copy, with a five-minute timeout. Omit it for a prebuilt file. |
+| `command` | Argument list for discovery and invocation. Include `{artifact}` as a separate argument. Harnest substitutes the relocated path. Defaults to `["{artifact}"]`. |
+| `suffixes` | Source extensions that trigger a build, such as `[".kt"]`. Defaults to the language key prefixed with a dot for custom languages. Hidden and underscore-prefixed files are ignored. |
+| `sourceDir` | Activate only when this project-relative directory exists. Overrides file detection. Use this to make a prebuilt program optional in a shared pack. |
+| `mode` | `exec` for a fresh process per request or `serve` for a persistent process. New languages default to `exec`. |
+| `timeoutSeconds` | Execution budget per call, from 1 to 3600 seconds. Defaults to 60. |
+| `maxConcurrency` | Concurrent calls in `serve` mode, from 1 to 256. Defaults to 8. |
+
+Arguments are passed directly without shell expansion. With no `build` or `sourceDir`, a prebuilt program is always active and its file must exist. Harnest packages the active program and its declarations. The deployed agent checks the program digest and uses the saved declarations without invoking the build.
+
+Share the same settings with a [project pack](/harnest/build/project-packs/manifest#compiled-unit-defaults-units). Use top-level `units` in `pack.yaml` or pass `units` to `ProjectPack` in `pack.py`.
+
+## Try a complete exchange
+
+This small program uses the Python standard library so you can test the transport before implementing it in your language. Save it as `bin/quote.worker`. It exposes one tool, `quote_shipping`, that charges 500 pence per parcel.
+
+```python bin/quote.worker
+import json
+import sys
+
+tool = {
+    "name": "quote_shipping",
+    "kind": "tool",
+    "description": "Quote shipping in pence.",
+    "input_schema": {
+        "type": "object",
+        "properties": {"parcels": {"type": "integer", "minimum": 1}},
+        "required": ["parcels"],
+    },
+    "resumable": False,
+    "options": {},
+}
+
+def handle(request):
+    if request["op"] == "describe":
+        return {"describe": {"units": [tool]}}
+    if request["op"] == "invoke" and request["unit"] == tool["name"]:
+        count = request["input"].get("parcels")
+        if type(count) is int and count > 0:
+            return {"done": {"total_pence": 500 * count}}
+    return {"failed": {"message": "Invalid request", "retryable": False}}
+
+for line in sys.stdin:
+    request = json.loads(line)
+    response = {"v": 1, "id": request["id"], **handle(request)}
+    print(json.dumps(response), flush=True)
+```
+
+Add this block to the agent's existing configuration.
+
+```yaml config.yaml
+spec:
+  units:
+    shipping:
+      artifact: bin/quote.worker
+      command: ["python3", "{artifact}"]
+```
+
+Run the example directly from the agent directory. Expect a description followed by a result with `total_pence` equal to `1500`.
+
+```bash
+HARNEST_UNIT_MODE=serve python3 bin/quote.worker <<'EOF'
+{"v":1,"id":"d1","op":"describe"}
+{"v":1,"id":"r1","op":"invoke","unit":"quote_shipping","input":{"parcels":3},"ctx":{"invocation_id":"run-1","call_id":"c1","principal":null,"deadline_ms":60000}}
+EOF
+```
+
+Run `harnest compile . --output .harnest/build` to check registration and packaging.
+
+## Implement the wire format
+
+Read one UTF-8 JSON object per line from stdin. Flush each response as a single line on stdout and send diagnostics to stderr. Accept a final request terminated by EOF, including during discovery. Keep each response within 4 MiB.
+
+Every message carries `v: 1` and the request `id`. Echo that ID exactly. Send one final outcome per request. You may send intermediate `call` messages while handling an invocation or a resume.
+
+| Operation | Harnest sends | Program returns |
+| --- | --- | --- |
+| `describe` | Protocol version and request ID | `describe.units`, a nonempty list of declarations |
+| `invoke` | `unit`, `input` and `ctx` | `done`, `failed` or a tool's `suspend` |
+| `resume` | `unit`, saved `state`, `decision.approved` and `ctx` | `done` or `failed` |
+
+### Describe units
+
+During compilation Harnest runs `describe` in `exec` mode with a 30-second timeout. Keep discovery free of business side effects. Follow the sample's declaration shape. Give each unit a unique lowercase snake_case name, a description, and an object-valued JSON Schema for `input_schema`. Use valid Python parameter names for top-level fields.
+
+| Kind | Options |
+| --- | --- |
+| `tool` | Set `approval` to a message for approval before every invocation. Set top-level `resumable: true` to request approval conditionally. |
+| `task` | Set `queue` and `max_retries` (0–100). Defaults are `default` and 3. |
+| `cron` | Supply a five-field UTC `schedule`, such as `0 2 * * *`. The same queue and retry options apply. Use an empty input object. |
+
+All kinds accept `options.timeout_seconds` and `options.durable`. Harnest handles the queue and schedule. Your process handles the invocation.
+
+### Route requests and callbacks
+
+Read `HARNEST_UNIT_MODE` at startup. In `exec`, handle one request and its callbacks, then exit when stdin closes. In `serve`, keep reading until EOF. Multiple requests can be active, so match replies by ID even when they arrive out of order.
+
+`ctx.invocation_id` identifies the run. `ctx.principal` identifies the caller when available. `ctx.deadline_ms` is a duration in milliseconds. Pause your deadline while waiting on Harnest. Use `ctx.call_id` to identify the logical operation across an approval and its resume.
+
+Before sending the final result, a program can call back into Harnest. For example, these two lines show a request from the program followed by the host's reply.
+
+```jsonl
+{"v":1,"id":"r2","call":{"seq":1,"op":"tool.call","args":{"name":"lookup_order","input":{"order_id":"A1"}}}}
+{"v":1,"id":"r2","reply":{"seq":1,"ok":{"status":"paid"}}}
+```
+
+Choose a unique `seq` for each outstanding callback within the same request. A reply contains either `ok` or `error` with `kind` and `message`. Handle `not_found`, `denied`, `unavailable`, `cancelled` and `error`.
+
+| Callback | Arguments |
+| --- | --- |
+| `tool.call` | Registered root tool `name` and `input` object. The target's approval policy applies. |
+| `sandbox.run` | Assigned sandbox `name`, `code` and optional `files` with `name`, `content_base64` and `mime_type`. |
+| `storage.call` | Custom store `name`, public `method` and keyword arguments in `args`. |
+
+### Suspend for approval
+
+Only resumable tools can suspend. Return the minimum JSON state needed to continue in a fresh process. Harnest sends a new request ID on resume. If approval expires or the reviewer declines, `approved` is false. Handle that outcome without performing the protected action.
+
+```jsonl
+{"v":1,"id":"r3","suspend":{"reason":"approval","message":"Refund order A1?","state":{"order_id":"A1"}}}
+{"v":1,"id":"r4","op":"resume","unit":"refund","state":{"order_id":"A1"},"decision":{"approved":false},"ctx":{"invocation_id":"run-1","call_id":"c3","principal":null,"deadline_ms":60000}}
+{"v":1,"id":"r4","done":{"status":"declined"}}
+```
+
+### Finish and handle retries
+
+Return `done` with a JSON result. To queue follow-up work, include an ordered `effects` list. Harnest only applies effects after success and keys each deferred task by `<call_id>:<index>`.
+
+```json
+{"v":1,"id":"r5","done":{"status":"paid"},"effects":[{"defer_task":{"task":"send_receipt","input":{"order_id":"A1"}}}]}
+```
+
+On failure, return a safe message. The `retryable` flag is advisory in version 1. Queued tasks follow their configured retry limit.
+
+```json
+{"v":1,"id":"r6","failed":{"message":"Payment service timed out","retryable":true}}
+```
+
+With [durable execution](/harnest/runtime/durable-execution) and `options.durable: true`, Harnest records the response before applying effects or requesting approval. Use the stable `ctx.call_id` to deduplicate external writes. A process can stop after the write succeeds but before Harnest saves the response.
