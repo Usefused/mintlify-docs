@@ -46,6 +46,7 @@ icon: "code"
 | [`credential_provider`](#credential_provider) | Namespace |
 | [`eval_capture_options`](#eval_capture_options) | Function |
 | [`evals`](#evals) | Namespace |
+| [`feedback`](#feedback) | Namespace |
 | [`framework_extension`](#framework_extension) | Function |
 | [`http`](#http) | Namespace |
 | [`http_routes`](#http_routes) | Namespace |
@@ -106,7 +107,11 @@ value = lifecycle.DROP_EVENT
 Authored capture settings; `None` defers to the environment, then defaults.
 
 ```python
-EvalCaptureOptions(store: str, sample_rate: float | None = None) -> None
+EvalCaptureOptions(
+    store: str,
+    sample_rate: float | None = None,
+    conversation_secret: bytes | None = None,
+) -> None
 ```
 
 Fields (`—` means no declared default):
@@ -115,13 +120,15 @@ Fields (`—` means no declared default):
 |---|---|---|
 | `store` | `str` | `—` |
 | `sample_rate` | `float \| None` | `None` |
+| `conversation_secret` | `bytes \| None` | `None` |
 
 <Accordion title="Parameters and example">
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `store` | `str` | Required | Name of the custom store that receives captures, registered with `@lifecycle.storage.custom(name)`. |
-| `sample_rate` | `float \| None` | `None` | Fraction of matching invocations to capture, from 0 to 1. `None` defers to the environment, then the default. |
+| `sample_rate` | `float \| None` | `None` | Additional fraction of invocations the rule rejects to capture, from 0 to 1. `None` uses the environment setting or zero. |
+| `conversation_secret` | `bytes \| None` | `None` | Optional secret of at least 32 bytes for grouping captured turns by agent, user and session. |
 
 ```python
 from harnest.lifecycle import EvalCaptureOptions
@@ -1054,7 +1061,12 @@ from harnest import lifecycle
 ### evals.capture
 
 ```python
-evals.capture(*, store: str, sample_rate: float | None = None) -> Callable[[_Hook], _Hook]
+evals.capture(
+    *,
+    store: str,
+    sample_rate: float | None = None,
+    conversation_secret: bytes | None = None,
+) -> Callable[[_Hook], _Hook]
 ```
 
 Select finished invocations for structure-only or team-redacted capture.
@@ -1071,7 +1083,8 @@ value drops the capture. Harnest does not detect personal data.
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `store` | `str` | Required | Name of the custom store that receives captures, registered with `@lifecycle.storage.custom(name)`. |
-| `sample_rate` | `float \| None` | `None` | Fraction of matching invocations to capture, from 0 to 1. `None` defers to the environment, then the default. |
+| `sample_rate` | `float \| None` | `None` | Additional fraction of invocations the rule rejects to capture, from 0 to 1. `None` uses the environment setting or zero. |
+| `conversation_secret` | `bytes \| None` | `None` | Optional secret of at least 32 bytes for grouping captured turns by agent, user and session. |
 
 ```python
 from harnest import lifecycle
@@ -1079,6 +1092,59 @@ from harnest import lifecycle
 @lifecycle.evals.capture(store="captures", sample_rate=0.05)
 def should_capture(event) -> bool:
     ...
+```
+
+</Accordion>
+
+### evals.online
+
+```python
+evals.online(
+    *,
+    store: str,
+    revision: str = 'default',
+    metrics: Sequence[Metric] = (),
+    project: Projector | None = None,
+    metadata_keys: Sequence[str] = (),
+    max_calls_per_day: int = 0,
+    concurrency: int = 2,
+    queue_size: int = 128,
+    timeout_seconds: float = 10,
+    conversation_secret: bytes | None = None,
+) -> Callable[[_Hook], _Hook]
+```
+
+Select terminal responses for scoring or deferred customer evaluation.
+
+Set conversation_secret to group deferred turns by a keyed reference.
+Use the same key as capture to correlate assignments and retained turns.
+
+<Accordion title="Parameters and example">
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `store` | `str` | Required | Name of the registered custom store implementing `EvaluationStore`. |
+| `revision` | `str` | `'default'` | Policy version saved with each result. |
+| `metrics` | `Sequence[Metric]` | `()` | Additional named Python or model metrics available to the selector. |
+| `project` | `Projector \| None` | `None` | Transform approved text into evidence before selection. Omit to use structural facts only. |
+| `metadata_keys` | `Sequence[str]` | `()` | Public scalar metadata keys to make available to the selector. |
+| `max_calls_per_day` | `int` | `0` | Maximum judge calls per namespace and agent each UTC day. Zero disables judge calls. |
+| `concurrency` | `int` | `2` | Maximum concurrent evaluation workers per process. |
+| `queue_size` | `int` | `128` | Maximum responses waiting for evaluation per process. |
+| `timeout_seconds` | `float` | `10` | Time limit for an individual selection, projection, metric or write operation. |
+| `conversation_secret` | `bytes \| None` | `None` | Optional secret of at least 32 bytes. Use the same value as capture to group deferred responses with saved turns. |
+
+```python
+from harnest import lifecycle
+from harnest.eval_online import EvaluationDecision
+
+@lifecycle.evals.online(store="quality", revision="v1")
+def select(event):
+    if event.tool_error:
+        return EvaluationDecision.evaluate(
+            metrics=["tool_success"], reason="tool_error",
+        )
+    return EvaluationDecision.sample(rate=0.05, metrics=["completed"])
 ```
 
 </Accordion>
@@ -1103,6 +1169,118 @@ from harnest import lifecycle
 
 @lifecycle.evals.redact
 def redact_capture(record):
+    ...
+```
+
+</Accordion>
+
+## feedback
+
+Configure response feedback independently of offline evaluation.
+
+<Accordion title="Example">
+
+```python
+from harnest import lifecycle
+```
+
+</Accordion>
+
+### feedback.configure
+
+Preserve authored hook signatures while attaching lifecycle metadata.
+
+```python
+feedback.configure(function: _Hook | None = None, *, order: int = 0) -> _Hook | Callable[[_Hook], _Hook]
+```
+
+<Accordion title="Parameters and example">
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `function` | `_Hook \| None` | `None` | The decorated function. Filled in by bare `@decorator` use; omit it when passing options. |
+| `order` | `int` | `0` | Ordering among registrations of the same kind. Lower values run first. |
+
+```python
+from harnest import lifecycle
+
+@lifecycle.feedback.configure
+def my_function():
+    ...
+```
+
+</Accordion>
+
+### feedback.before
+
+Preserve authored hook signatures while attaching lifecycle metadata.
+
+```python
+feedback.before(function: _Hook | None = None, *, order: int = 0) -> _Hook | Callable[[_Hook], _Hook]
+```
+
+<Accordion title="Parameters and example">
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `function` | `_Hook \| None` | `None` | The decorated function. Filled in by bare `@decorator` use; omit it when passing options. |
+| `order` | `int` | `0` | Ordering among registrations of the same kind. Lower values run first. |
+
+```python
+from harnest import lifecycle
+
+@lifecycle.feedback.before
+def my_function():
+    ...
+```
+
+</Accordion>
+
+### feedback.after
+
+Preserve authored hook signatures while attaching lifecycle metadata.
+
+```python
+feedback.after(function: _Hook | None = None, *, order: int = 0) -> _Hook | Callable[[_Hook], _Hook]
+```
+
+<Accordion title="Parameters and example">
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `function` | `_Hook \| None` | `None` | The decorated function. Filled in by bare `@decorator` use; omit it when passing options. |
+| `order` | `int` | `0` | Ordering among registrations of the same kind. Lower values run first. |
+
+```python
+from harnest import lifecycle
+
+@lifecycle.feedback.after
+def my_function():
+    ...
+```
+
+</Accordion>
+
+### feedback.on_error
+
+Preserve authored hook signatures while attaching lifecycle metadata.
+
+```python
+feedback.on_error(function: _Hook | None = None, *, order: int = 0) -> _Hook | Callable[[_Hook], _Hook]
+```
+
+<Accordion title="Parameters and example">
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `function` | `_Hook \| None` | `None` | The decorated function. Filled in by bare `@decorator` use; omit it when passing options. |
+| `order` | `int` | `0` | Ordering among registrations of the same kind. Lower values run first. |
+
+```python
+from harnest import lifecycle
+
+@lifecycle.feedback.on_error
+def my_function():
     ...
 ```
 

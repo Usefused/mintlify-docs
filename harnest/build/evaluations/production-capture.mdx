@@ -7,6 +7,8 @@ description: "Select production invocations for evaluation with a capture rule, 
 
 Capture selected production invocations for later evaluation. Define a rule in `lifecycle/evals_improvement.py` and register a store. Harnest runs capture in the background after the response.
 
+To score responses as they finish, see [Online evaluation](/harnest/build/evaluations/online-evaluation).
+
 This is separate from [Simulations and live evaluation](/harnest/build/evaluations/simulations-and-live-evaluation), where “live” means ADK's real-time inference mode, not production traffic.
 
 <Warning>
@@ -77,6 +79,77 @@ For another backend, return a value implementing `harnest.eval_capture.CaptureSt
 | `append(record)` | Persist a `CaptureRecord` |
 | `list(*, since=None, limit=100)` | Return records newest first, optionally restricted by `since`, up to `limit` |
 
+## Store a conversation for later evaluation
+
+You can keep production turns in your own database without enabling online scoring or calling a judge. Install `harnest[postgres]` for PostgreSQL. Register this factory instead of the local one above.
+
+```python lifecycle/storage.py
+import os
+
+from harnest import lifecycle
+from harnest.eval_online import PostgresEvalStore
+
+
+@lifecycle.storage.custom("quality")
+def quality() -> PostgresEvalStore:
+    return PostgresEvalStore(
+        os.environ["QUALITY_DATABASE_URL"],
+        namespace="support-prod",
+        retention_days=30,
+    )
+```
+
+Use a separate namespace per deployment or tenant. The first startup provisions the tables and indexes. Set `setup_schema=False` after provisioning if your runtime role cannot create tables. For a single host, use `SQLiteEvalStore("/var/lib/support/quality.db", namespace="support-prod")` from the same module. Expired rows disappear from reads immediately and are pruned in batches on writes.
+
+To group turns, provide a stable, randomly generated secret of at least 32 bytes. This example reads a hex-encoded secret. Harnest computes a keyed `conversation_id` from the agent, user and session. The stored JSON adds `conversationId` only when configured. Keep the key private and consistent across replicas. Rotating it starts new groups.
+
+```python lifecycle/evals_improvement.py
+import os
+
+from harnest import lifecycle
+from harnest.eval_capture import CaptureEvent
+
+
+@lifecycle.evals.capture(
+    store="quality",
+    conversation_secret=bytes.fromhex(os.environ["CAPTURE_KEY_HEX"]),
+    sample_rate=0,
+)
+def keep_turn(event: CaptureEvent) -> bool:
+    return event.metadata.get("save_for_review") is True
+```
+
+Set this flag on each turn you want to retain. Use a trusted application rule for consent or other retention restrictions. A stored conversation contains only accepted turns still within retention. Use the [redactor](#choose-what-content-to-keep) to retain approved text. Without one, even an accepted turn contains only structure.
+
+### Pull and score saved turns
+
+In a separate script, open the same store with the same namespace. Read recent records with `list(since=..., limit=...)`. Pass a grouped record's `conversation_id` to `conversation()` for chronological results. To continue, pass the last record as `after`.
+
+```python review.py
+import asyncio
+from lifecycle.storage import quality
+from harnest.eval_online import evaluate_capture
+
+
+async def review():
+    store = quality()
+    await store.start()
+    try:
+        recent = await store.list(limit=50)
+        if recent and recent[0].conversation_id:
+            turns = await store.conversation(recent[0].conversation_id)
+            for turn in turns:
+                scores = await evaluate_capture(turn, metrics=["tool_success"])
+                print(turn.id, scores[0].status, scores[0].score)
+    finally:
+        await store.close()
+
+
+asyncio.run(review())
+```
+
+`evaluate_capture` runs metrics against the retained invocation without rerunning the agent or overwriting live results. It returns scores to the caller. See [Run checks on a saved conversation](/harnest/build/evaluations/online-evaluation#run-checks-on-a-saved-conversation) for a custom tool-order metric and pagination. Retained text requires an explicit `project` callback for scoring. A judge also needs `store` and `max_calls_per_day`. A missing answer or omitted text cannot be recovered from the capture.
+
 ## Choose what content to keep
 
 | Policy | Stored data | `content` |
@@ -137,6 +210,7 @@ Automated detection is not guaranteed to catch everything. Review the languages,
 | JSON field | Meaning |
 |---|---|
 | `id`, `capturedAt` | Record identifier and capture timestamp |
+| `conversationId` | Keyed conversation reference, present only when you configure `conversation_secret` |
 | `agentName`, `invocationId` | Agent and invocation identifiers |
 | `reasons` | Selection reasons: `rule` or `sample` |
 | `status`, `errorType` | Invocation outcome and error type |
@@ -168,6 +242,8 @@ spec:
 The off switch disables capture regardless of the configured sample rate.
 
 ## Failure handling and validation
+
+Capture is best effort. When 128 capture writes are already pending, Harnest drops additional captures and emits `eval.capture.drop`. A process exit can lose pending writes.
 
 Capture runs in the background after the response. Errors in the rule, redactor, or store are logged as `eval.capture.failed` and never reach users. Successful captures log `eval.capture.stored`. Neither event contains content.
 
