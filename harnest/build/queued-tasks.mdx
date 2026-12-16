@@ -17,9 +17,9 @@ Use an ordinary function call when the caller can do the work immediately and do
 
 ## Configure storage
 
-Queued work uses the application's [durability store](/harnest/runtime/task-storage). Choose a persistent provider before deploying. For a single host, set `spec.durability.store` to `sqlite`. For replicas, share a PostgreSQL or Redis provider and use shared session storage.
+By default, queued work stays in the serving process. Use `@durable.task` to replay completed steps for that job. Choose a persistent [durability store](/harnest/runtime/task-storage) before deploying if you need restart recovery. For a single host, return `SQLiteDurabilityStore(path)` from `@lifecycle.storage.durability`. For replicas, share a PostgreSQL or Redis provider and use shared session storage.
 
-Use `timeout` for the maximum duration of each attempt. Add `concurrency_key`, `concurrency_limit`, `rate_limit` or `priority` to [control task execution](/harnest/runtime/task-storage#control-task-execution). A task can release its lease with [durable waits](/harnest/runtime/durable-execution).
+Use `timeout` for the maximum duration of each attempt. Add `concurrency_key`, `concurrency_limit`, `rate_limit` or `priority` to [control task execution](/harnest/runtime/task-storage#control-task-execution). A marked task can release its worker slot with [durable waits](/harnest/runtime/durable-execution).
 
 ## Define and call a task
 
@@ -58,9 +58,9 @@ from harnest.lib.report_tasks import build_report
 
 ```python tools/request_report.py
 from harnest.lib.report_tasks import build_report
-from harnest.agent import tool
+from harnest import durable
 
-@tool(durable=True)
+@durable.tool
 async def request_report(account_id: str) -> dict:
     """Queue a report and return it when ready."""
 
@@ -77,7 +77,7 @@ Tasks can be synchronous or asynchronous. Give each task a docstring and accept 
 
 ## Decide whether to wait
 
-For fire-and-forget work, defer the task and return its ID to the caller. Wait for its result when the agent needs the output to continue. An unfinished result requires an async [`@tool(durable=True)`](/harnest/reference/api/agent#tool) and a Harnest-owned checkpointer.
+For fire-and-forget work, defer the task and return its ID to the caller. Wait for its result when the agent needs the output to continue. An unfinished result requires an async [`@durable.tool`](/harnest/reference/api/durable#tool). Mark the task separately if its steps need replay.
 
 The returned [`TaskHandle`](/harnest/reference/api/task#taskhandle) lets managed code inspect status, cancel work, and access its result. It belongs to the active compiled runtime; there is no public API to reconstruct or list handles by ID.
 
@@ -91,15 +91,15 @@ Inside a durable tool, Harnest derives a replay-stable submission key when you o
 
 | Requirement | Behavior |
 |---|---|
-| Queue backend | Harnest workers use a [leased durability provider](/harnest/runtime/task-storage). |
+| Queue backend | Ordinary jobs use a local queue. Workers claim durable jobs with a lease in the [durability store](/harnest/runtime/task-storage), which defaults to memory. |
 | Installation | `harnest_postgres` and `harnest_redis` are bundled with Harnest; declare custom adapter dependencies in your project |
-| Database | PostgreSQL, Redis, or a custom provider selected by your Lifecycle factory |
+| Database | Optional. Use SQLite for a single host or PostgreSQL or Redis for replicas. |
 | Payloads and results | JSON-safe values only |
 | Credentials | Resolved at execution; never serialized into task state |
 | Runtime principal | Permission names and invocation identity are persisted separately; the principal object and credentials are not |
 | Defer boundary | Available only while the compiled Harnest runtime is active |
 
-With [Lifecycle storage configured](#configure-lifecycle-storage) and `DATABASE_URL` set, run from your agent folder. Replicas can share the same persistent provider:
+Run these commands from your agent folder. If your storage configuration references environment variables, set them before serving.
 
 ```bash
 harnest env sync .
@@ -107,7 +107,7 @@ harnest test .
 harnest serve .
 ```
 
-Queued execution requires configured storage and an active compiled runtime. Calling `.defer()` outside it raises [`TaskUnavailableError`](/harnest/reference/api/task#taskunavailableerror). Call the task body directly for database-free unit tests.
+Queued execution requires an active compiled runtime. Calling `.defer()` outside it raises [`TaskUnavailableError`](/harnest/reference/api/task#taskunavailableerror). Call the task body directly for database-free unit tests.
 
 ## Start a fresh agent session
 
@@ -137,7 +137,7 @@ When `.defer()` runs under an [Agent Runtime Principal](/harnest/runtime/agent-r
 Durable external waits return a typed `in_progress` response. Human approvals and client tools fail closed because their continuation is process-local after the task returns.
 
 <Warning>
-  An unfinished `handle.result()` requires an async `@tool(durable=True)` and a Harnest-owned checkpointer. Harnest resumes framework execution; it does not restore a Python stack.
+  An async `@durable.tool` can await an unfinished `handle.result()` locally. To resume on another replica, configure shared session storage and a persistent Harnest checkpointer.
 </Warning>
 
 See [Durable execution](/harnest/runtime/durable-execution) for cross-replica resume behavior.

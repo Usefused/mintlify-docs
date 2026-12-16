@@ -5,25 +5,75 @@ sidebarTitle: "Durable execution"
 description: "Recover interrupted runs, reuse completed steps and resume a workflow after a timer, signal or approval."
 ---
 
-Harnest can save progress, release a worker while a run waits and resume on a healthy replica. Start with persistent storage. Add explicit steps around work you want to reuse if Harnest re-enters a tool.
+Durability is off by default. Without it, Harnest keeps committed session history in your session store and skips run checkpoints, event replay, result journals and recovery workers. Tasks and schedules run in the serving process.
+
+## Choose what to recover
+
+Import `durable` from `harnest`. Choose the declaration for each piece of work you want to recover.
+
+| Work | Declaration | What Harnest keeps |
+|---|---|---|
+| Async tool | `@durable.tool` | Inputs, recorded steps, waits and result for that call |
+| Queued task | `@durable.task` | Completed steps and wait results across retries |
+| Scheduled task | `@durable.cron("0 9 * * *")` | Schedule cursor and replay state for each occurrence |
+| Agent run | `durable.Agent(...)` | Framework checkpoints, recorded results, response events and pending actions |
+| Graph run | `durable.Graph(...)` | Checkpoints and replay for the workflow |
+
+Use a durable entrypoint to resume the whole run. For a native framework entrypoint, use `durable.Agent.advanced(...)`. To recover only a child, declare that child with `durable.Agent` or `durable.Graph` at any depth.
+
+Queued work opts in independently. For example, a durable tool can await a regular task, which still runs locally. Use `@durable.task` if the job itself needs replay. Direct calls to tasks stay inline.
+
+By default, Harnest shares one `MemoryDurabilityStore` across durable declarations in the application. You get the same steps, waits, retries and scheduling as with a persistent store. Memory loses its records when the process exits. Registering a store alone leaves ordinary declarations unchanged.
+
+## Recover only a child
+
+This graph gives the researcher its own checkpoint. The root graph and the formatting step stay local.
+
+```python agent.py
+from harnest import durable
+from harnest.graph import START, Edge, Event, Graph
+from harnest.model import LiteLLMModel
+
+researcher = durable.Agent(
+    name="researcher",
+    model=LiteLLMModel("openai/your-model"),
+    instruction="Find three sources and summarize them.",
+)
+
+def format_report(value):
+    return Event(message=f"Research findings\n{value}")
+
+root_agent = Graph(
+    name="report",
+    nodes={"research": researcher, "format": format_report},
+    edges=[Edge(START, "research"), Edge("research", "format")],
+)
+```
+
+With [persistent storage](#enable-restart-recovery), Harnest can resume an interrupted researcher directly. Its private conversation lives alongside its checkpoints. If the process exits during research, the plain graph cannot continue to formatting or return a final reply. Use `durable.Graph` for the root as well if you want it to continue after the child finishes.
+
+The same rule applies to nested graphs and delegated agents. Keep declaration names and graph node paths stable while runs are in progress. You can also create a [durable SubAgent at runtime](/harnest/build/subagents/runtime-subagents#recover-a-runtime-subagent). Harnest rebuilds it from the saved configuration and the tools available when the application loads.
 
 ## Enable restart recovery
 
-For one host, add SQLite to the existing `spec` in `config.yaml` and keep its database on persistent disk. For multiple replicas, use a shared [PostgreSQL or Redis provider](/harnest/runtime/task-storage#choose-a-provider).
+For one host, return a SQLite provider from a synchronous factory. Keep the database on persistent disk and make sure its directory is writable. For multiple replicas, use a shared [PostgreSQL or Redis provider](/harnest/runtime/task-storage#choose-a-provider).
 
-```yaml config.yaml
-spec:
-  durability:
-    store: sqlite
+```python lifecycle/storage.py
+from harnest import lifecycle
+from harnest.durability import SQLiteDurabilityStore
+
+@lifecycle.storage.durability
+def storage():
+    return SQLiteDurabilityStore("/var/lib/my-agent/records.db")
 ```
 
-<Note>
-  A Python `@lifecycle.storage.durability` factory takes precedence over the YAML store. The default memory store lasts for one process. Configure [session storage](/harnest/runtime/session-storage) separately to retain committed conversations.
-</Note>
+When only a tool opts in, Harnest can re-enter a deployed tool with its saved arguments and call ID. An interrupted parent agent does not resume, so the tool can finish its side effects without producing a final response from the agent. Keep tool inputs JSON-compatible and fetch credentials at execution time. A tool created only at runtime can record steps and wait for signals during a live call. Restart recovery requires a tool the application can load again at startup.
+
+To resume an interrupted run, declare a durable agent or graph and configure [session storage](/harnest/runtime/session-storage) for committed conversations. You can [share one provider](/harnest/runtime/task-storage#share-a-python-provider) for both roles.
 
 | Goal | Use |
 | --- | --- |
-| Recover an interrupted managed run | A persistent store with leases and a saved framework checkpoint |
+| Recover an interrupted managed run | `durable.Agent` or `durable.Graph` with a persistent store |
 | Reuse a successful operation | `await durable.step(name, function, *args)` |
 | Release the worker for a delay | `await durable.sleep(seconds)` |
 | Wait for a business event | `await durable.wait_for_signal(name, timeout=seconds)` |
@@ -35,10 +85,9 @@ spec:
 ```python tools/onboard.py
 from datetime import timedelta
 from harnest import context, durable
-from harnest.agent import tool
 from harnest.lib.accounts import create_account
 
-@tool
+@durable.tool
 async def onboard(customer_id: str) -> dict:
     """Create an account and wait for verification."""
     account = await durable.step(
@@ -49,7 +98,7 @@ async def onboard(customer_id: str) -> dict:
     return {"account": account, "verification": verified}
 ```
 
-Harnest re-enters the tool on wake. It returns the stored result of each completed step and skips that call. Keep the code between steps deterministic, including the order of repeated step names. A crash before a result commits can repeat an in-flight operation. Pass a stable idempotency key to external services and use a distinct suffix for each effect.
+Harnest re-enters the tool after a restart. It returns the stored result of each completed step and skips that call. Keep the code between steps deterministic, including the order of repeated step names. A crash before a result commits can repeat an in-flight operation. Pass a stable idempotency key to external services and use a distinct suffix for each effect.
 
 In the example, `create_account` is your application function. It must accept the supplied idempotency key and return a JSON-compatible result. The tool can receive the verification signal as soon as its wait opens. A signal timeout raises `TimeoutError`.
 
@@ -66,39 +115,44 @@ Content-Type: application/json
 {"payload": {"verified": true}}
 ```
 
-An accepted signal returns `{"id": "...", "status": "accepted"}`. [Poll the original response](#poll-a-response) to see when the resumed work finishes.
+An accepted signal returns `{"id": "...", "status": "accepted"}`. With a durable entrypoint and persistent storage, [poll the original response](#poll-a-response) across restarts. With only a durable tool, response polling requires the original process.
 
 From a tool, task, scheduled job or channel handler, use `await harnest.signal(run_id, "verified", {"verified": True})`. The call returns `True` when it accepts an answer and `False` when no matching open wait exists. For a waiting task, use its handle ID. An unknown, foreign, expired or already answered wait returns HTTP 404. Approvals and client tools use their own endpoints and cannot be authorized through a signal.
 
 ## Choose what to record
 
-```yaml config.yaml
-spec:
-  durability:
-    store: sqlite
-    tools: true
-    models: false
-    retention: 7d
-    recovery:
-      leaseSeconds: 30
-      maxAttempts: 3
+Set recording, retention and recovery options on each durable declaration. This example shows the defaults. You can pass the same options to `durable.Graph` and `durable.Agent.advanced`.
+
+```python agent.py
+from harnest import durable
+from harnest.model import LiteLLMModel
+
+root_agent = durable.Agent(
+    name="support",
+    model=LiteLLMModel("openai/your-model"),
+    journal_tools=True,
+    journal_models=False,
+    retention="7d",
+    max_attempts=3,
+    lease_seconds=30,
+)
 ```
 
-By default, Harnest records successful tool results. Use `@tool(journal=False)` for a fresh read on every replay. Set `models: true` to record model responses as well. Explicit steps are independent of these switches. Use JSON-compatible results and keep each encoded record within 4 MiB. For [Go, JavaScript and TypeScript tools (Beta)](/harnest/build/agent-tools/multi-language), use `.Durable()` in Go or `durable: true` in JavaScript or TypeScript to record the unit reply before applying effects or requesting approval.
+During a durable run, Harnest records successful tool results by default. Use `@tool(journal=False)` for a fresh read on every replay. Set `journal_tools=False` to skip automatic tool recording while keeping explicitly marked `@durable.tool` results. Set `journal_models=True` to record model responses as well. Explicit steps are independent of these switches. Use JSON-compatible results and keep each encoded record within 4 MiB. For [Go, JavaScript and TypeScript tools (Beta)](/harnest/build/agent-tools/multi-language), use `.Durable()` in Go or `durable: true` in JavaScript or TypeScript to record the unit reply before applying effects or requesting approval.
 
 Retention starts at completion for leased stores. Use a positive duration in seconds, minutes, hours or days, for example `12h`. Keep sensitive values out of step names. **Playground** and **Studio** show only completed step names and times. The same metadata is available through `GET /responses/{responseId}/steps?sessionId={sessionId}`. Pass the returned `nextCursor` as `cursor` for more results.
 
-Persistent storage lets you recover approvals and client tool requests. Poll the original response for its pending action after a restart. Submit the decision to `POST /approvals/{id}` or the typed output to `POST /client-tools/{id}`. In-memory approvals and client tools keep their existing live execution.
+A durable entrypoint with persistent storage lets you recover approvals and client tool requests. Poll the original response for its pending action after a restart. Submit the decision to `POST /approvals/{id}` or the typed output to `POST /client-tools/{id}`. In-memory approvals and client tools keep their existing live execution.
 
 ## Recover after a worker stops
 
-A running worker renews its lease. If it stops, a healthy replica can claim the abandoned run after `recovery.leaseSeconds` expires. Harnest uses the saved request and the framework checkpoint to resume execution. A run waiting for a signal stays suspended until its wait resolves.
+During a durable run, a worker renews its lease. If it stops, a healthy replica can claim the abandoned run after `lease_seconds` expires. Harnest uses the saved request and the framework checkpoint to resume execution. A run waiting for a signal stays suspended until its wait resolves.
 
-The defaults allow three recovery attempts with a 30-second lease. Set `recovery.maxAttempts: 0` to disable crash retries. If the request or checkpoint cannot be recovered, or attempts run out, Harnest fails the run and releases the session. Check the [response status](#poll-a-response) and reconcile any external writes before retrying.
+The defaults allow three recovery attempts with a 30-second lease. Set `max_attempts=0` to disable crash retries. If the request or checkpoint cannot be recovered, or attempts run out, Harnest fails the run and releases the session. Check the [response status](#poll-a-response) and reconcile any external writes before retrying.
 
 ## Wait for an external workflow
 
-Use `@tool(durable=True)` for an unfinished external workflow or task handle that returns control to the framework. The ordinary async `@tool` above supports recorded steps, timers and named signals directly.
+For an external workflow that must resume the parent agent, use `@durable.tool` with a durable entrypoint. An ordinary async tool inside a durable run can use recorded steps, timers and named signals directly.
 
 Harnest manages durable steps, timers, signals and recovery without an external workflow engine. If you already run Hatchet workers, you can adapt the [local Hatchet example](/harnest/build/extensions#source-examples) to submit work to them. The adapter checks that durable suspension is available before submitting a workflow.
 

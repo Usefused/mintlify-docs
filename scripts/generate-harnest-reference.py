@@ -47,7 +47,7 @@ EXTRA_EXPORTS = {
 PUBLIC_NAMES: dict[str, str] = {}
 # Dataclasses with only optional private fields that the guides construct directly.
 # Their signatures hide the private parameters instead of hiding the constructor.
-CONSTRUCTIBLE = {'harnest.agent.Agent', 'harnest.agent.AgentDefinition', 'harnest.graph.Graph', 'harnest.judges.DecisionJudge', 'harnest.skills.DecisionSkillSelector'}
+CONSTRUCTIBLE = {'harnest.durable.Agent', 'harnest.durable.Graph', 'harnest.agent.Agent', 'harnest.agent.AgentDefinition', 'harnest.graph.Graph', 'harnest.judges.DecisionJudge', 'harnest.skills.DecisionSkillSelector'}
 # These facades are reached through public objects, not imported from internal modules.
 NESTED_APIS = {
     'harnest.authoring': {

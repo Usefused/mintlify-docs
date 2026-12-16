@@ -30,6 +30,37 @@ async def research(topic: str) -> str:
 
 Each call to `run()` returns an [`AgentResponse`](/harnest/reference/api/context#agentresponse). Repeated calls on the same open `SubAgent` share one private conversation.
 
+## Recover a runtime SubAgent
+
+Build a `durable.Agent` inside the tool and configure [persistent storage](/harnest/runtime/durable-execution#enable-restart-recovery). Harnest saves the resolved instructions, model settings, tool references and nested agent configuration with the interrupted turn. The default in-memory store loses this state on restart.
+
+```python tools/research.py
+from harnest import durable
+from harnest.agent import SubAgent, tool
+from harnest.lib.research import search_web
+from harnest.model import LiteLLMModel
+
+
+@tool
+async def research(topic: str) -> str:
+    """Research a topic with a recoverable specialist."""
+    specialist = durable.Agent(
+        name="researcher",
+        model=LiteLLMModel("openai/your-model", temperature=0.2),
+        instruction=f"Research {topic} and cite sources.",
+        tools=[search_web],
+    )
+    async with SubAgent(specialist) as helper:
+        reply = await helper.run("Find three sources.")
+    return reply.output_text
+```
+
+The replacement process can resume the child without calling `research` again. A plain caller cannot deliver the reply after a restart. Make the caller durable as well if it needs to continue.
+
+- Use a model ID or a `LiteLLMModel` with generation settings. Keep credentials and client connections out of the saved configuration. Harnest can also reuse a native model instance bound to an agent when the application loads.
+- Import the selected `@tool` functions when the application loads. Keep their source paths and names stable while turns are in progress. You can choose the subset of tools at runtime.
+- Harnest validates the configuration at `SubAgent.start()`. Closures, unbound model clients, MCP clients and callback-based policies cannot be reconstructed from saved settings.
+
 ## Lifecycle and ownership
 
 Whoever starts a `SubAgent` owns it: the innermost async `@tool` call, task run, or agent invocation. When that scope finishes, Harnest closes any `SubAgent` it still owns before revoking its context.
@@ -41,7 +72,7 @@ Whoever starts a `SubAgent` owns it: the innermost async `@tool` call, task run,
         reply = await helper.run("Draft a summary")
     ```
 
-    Leaving the `async with` block closes the `SubAgent` and releases its driver, MCP connections, and private session.
+    Leaving the `async with` block closes the handle and releases the runtime agent’s driver.
   </Tab>
   <Tab title="Manual start and close">
     ```python
@@ -59,7 +90,7 @@ Whoever starts a `SubAgent` owns it: the innermost async `@tool` call, task run,
 | Property | Rule |
 |---|---|
 | Valid scopes | Async `@tool`, task run, cron job, or agent invocation in a managed application |
-| Sessions | Private and in memory; transcripts never enter the application's session store |
+| Sessions | Private and in memory by default. A durable child keeps its transcript in the durability store. |
 | Turn concurrency | Sequential per `SubAgent` instance; `run()` serializes overlapping turns |
 | Default timeout | `300.0` seconds; override on `SubAgent(..., request_timeout=...)` or per `run(..., request_timeout=...)` |
 | Nesting limit | Up to `3` nested `SubAgent` levels; deeper calls raise [`SubAgentDepthError`](/harnest/reference/api/agent#subagentdeptherror) |
@@ -92,7 +123,7 @@ The SubAgent's request timeout includes time spent waiting for a person or clien
 | Inline `instruction` omitted | Raises `ValueError` (runtime SubAgents have no `instructions.md` folder) |
 | `input_schema`, `output_schema`, or `sandboxes` set | Raises `ValueError`; runtime SubAgents exchange text only |
 | Human approval or `@client_tool` reached without an interactive caller | Fails closed with [`SubAgentError`](/harnest/reference/api/agent#subagenterror) |
-| Durable wait reached | Raises [`SubAgentError`](/harnest/reference/api/agent#subagenterror); durable waits remain unsupported |
+| Persistent `durable.Agent` with settings Harnest cannot reconstruct | Raises [`SubAgentError`](/harnest/reference/api/agent#subagenterror) before the first turn. |
 | Advanced mode or outside an active managed run | Raises [`SubAgentUnavailableError`](/harnest/reference/api/agent#subagentunavailableerror) |
 | Calling `start()` or `run()` after close | Raises [`SubAgentClosedError`](/harnest/reference/api/agent#subagentclosederror) |
 

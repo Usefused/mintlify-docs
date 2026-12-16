@@ -34,11 +34,11 @@ The names `idempotency_key` and `schedule_in` are options on `.defer()`; avoid u
 | `task_name` | Compiler-owned registered task name. |
 | `await status()` | Returns the owning runtime's job state. |
 | `await cancel()` | Returns whether cancellation succeeded. |
-| `await result()` | Returns the JSON-safe completed result. Unfinished work requires an async `@tool(durable=True)` and Harnest-owned checkpointer so the invocation can suspend and resume. |
+| `await result()` | Returns the JSON-safe completed result. Unfinished work requires an async `@durable.tool` to wait for the result. |
 
 Handles belong to the compiled runtime that returned them. There is no public handle reconstruction or job-listing API. Calling `.defer()` without an active compiled runtime raises `TaskUnavailableError`; calling the decorated function directly does not require queue storage.
 
-Workers use the [durability store](/harnest/runtime/task-storage) for jobs, schedules and leases. A waiting job releases its lease and keeps its retry budget. Use `timeout` to bound each attempt. Concurrency groups, rate limits and priority require a tier 3 store.
+Workers run locally by default. Use `@durable.task` or `@durable.cron` for independent replay. A [durability store](/harnest/runtime/task-storage) persists durable work. A waiting job releases its worker slot and keeps its retry budget. Use `timeout` to bound each attempt. Concurrency groups, rate limits and priority work locally and require a tier 3 store for durable execution.
 
 ## Exports
 
@@ -805,7 +805,7 @@ async MemoryTaskStore.put_record(
 ) -> Record | None
 ```
 
-Write the whole record when its condition holds.
+Commit the record and its earliest possible cleanup time under the same lock.
 
 <Accordion title="Parameters and example">
 
@@ -949,7 +949,7 @@ record = await store.renew_record_lease(
 async MemoryTaskStore.purge_expired_records(*, now: float, limit: int) -> int
 ```
 
-Remove at most limit records whose retention time has passed.
+Skip idle scans and track the earliest expiry remaining after a bounded purge.
 
 <Accordion title="Parameters and example">
 
@@ -2763,6 +2763,7 @@ TaskDefinition(
     max_retries: int,
     timeout: float | None = None,
     controls: ClaimControls = ClaimControls(concurrency_key=None, concurrency_limit=1, rate_limit=None, period_seconds=1, priority=0),
+    durable: bool = False,
 ) -> None
 ```
 
@@ -2775,6 +2776,7 @@ Fields (`—` means no declared default):
 | `max_retries` | `int` | `—` |
 | `timeout` | `float \| None` | `None` |
 | `controls` | `ClaimControls` | `ClaimControls(concurrency_key=None, concurrency_limit=1, rate_limit=None, period_seconds=1, priority=0)` |
+| `durable` | `bool` | `False` |
 
 <Accordion title="Parameters and example">
 
@@ -2785,6 +2787,7 @@ Fields (`—` means no declared default):
 | `max_retries` | `int` | Required | Retry limit from `@task(max_retries=...)`. |
 | `timeout` | `float \| None` | `None` | — |
 | `controls` | `ClaimControls` | `ClaimControls(concurrency_key=None, concurrency_limit=1, rate_limit=None, period_seconds=1, priority=0)` | — |
+| `durable` | `bool` | `False` | Whether queued jobs for this task opt into replay. |
 
 ```python
 from harnest.task import TaskDefinition
@@ -3029,13 +3032,9 @@ result = safe_task_result(value=...)
 
 ## task
 
-Mark a callable for queue, scheduling, and retry execution.
+Register a local queued task. Direct calls stay inline.
 
-Deferred execution uses Harnest workers and the application's configured
-`lifecycle.storage.durability` provider. Durable storage makes queued work
-recoverable across restarts; importing this API requires no queue library.
-Direct calls remain ordinary Python calls; `defer` is queue execution and
-never promises restoration of a suspended Python frame.
+Use `@durable.task` to replay completed steps on queued retries.
 
 ```python
 task(

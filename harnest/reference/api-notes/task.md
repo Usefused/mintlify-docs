@@ -23,8 +23,8 @@ The names `idempotency_key` and `schedule_in` are options on `.defer()`; avoid u
 | `task_name` | Compiler-owned registered task name. |
 | `await status()` | Returns the owning runtime's job state. |
 | `await cancel()` | Returns whether cancellation succeeded. |
-| `await result()` | Returns the JSON-safe completed result. Unfinished work requires an async `@tool(durable=True)` and Harnest-owned checkpointer so the invocation can suspend and resume. |
+| `await result()` | Returns the JSON-safe completed result. Unfinished work requires an async `@durable.tool` to wait for the result. |
 
 Handles belong to the compiled runtime that returned them. There is no public handle reconstruction or job-listing API. Calling `.defer()` without an active compiled runtime raises `TaskUnavailableError`; calling the decorated function directly does not require queue storage.
 
-Workers use the [durability store](/harnest/runtime/task-storage) for jobs, schedules and leases. A waiting job releases its lease and keeps its retry budget. Use `timeout` to bound each attempt. Concurrency groups, rate limits and priority require a tier 3 store.
+Workers run locally by default. Use `@durable.task` or `@durable.cron` for independent replay. A [durability store](/harnest/runtime/task-storage) persists durable work. A waiting job releases its worker slot and keeps its retry budget. Use `timeout` to bound each attempt. Concurrency groups, rate limits and priority work locally and require a tier 3 store for durable execution.
