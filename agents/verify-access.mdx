@@ -1,0 +1,92 @@
+---
+title: "Verify access with an invoice lookup"
+sidebarTitle: "Verify access"
+description: "Check which agent handled a request and what changes when you revoke one grant."
+---
+
+Start with the [MCP App](/agents/use-from-apps) and [Support’s grant to call Billing](/agents/call-another-agent). Use the same App URL and execution token throughout.
+
+## Ask about INV-1001
+
+Run this request again after each access change. It creates a fresh message ID each time.
+
+```bash
+curl -sS "$FUSED_MCP_URL" \
+  -H "Authorization: Bearer $FUSED_APP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: execute' \
+  --data-binary @- <<EOF
+{
+  "jsonrpc": "2.0",
+  "id": "$(uuidgen)",
+  "method": "tools/call",
+  "params": {
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {}
+    },
+    "name": "execute",
+    "arguments": {
+      "operationId": "agent:support:sendMessage",
+      "params": {
+        "message": {
+          "messageId": "$(uuidgen)",
+          "role": "ROLE_USER",
+          "parts": [{
+            "text": "Please ask Billing through Fused to look up demo invoice INV-1001. What is its payment status and amount?"
+          }]
+        }
+      }
+    }
+  }
+}
+EOF
+```
+
+Look in `result.structuredContent.message.parts` for Support’s answer. The sample invoice is **paid** and totals **£49.00**.
+
+## Revoke one grant at a time
+
+Use a development workspace. Revoking the App’s grant affects every version in that family.
+
+<Steps>
+  <Step title="Remove Support’s access to Billing">
+    ```bash
+    fused-cli agent revoke "$BILLING_ID" agent "$SUPPORT_ID"
+    ```
+
+    Repeat the lookup. Support still replies, but it can’t confirm the payment. Billing has disappeared from Support’s discovery results.
+  </Step>
+  <Step title="Restore the lookup">
+    ```bash
+    fused-cli agent grant "$BILLING_ID" agent "$SUPPORT_ID"
+    ```
+
+    Ask again. Support can retrieve the status and amount immediately, without a restart, a new App version, or a replacement token.
+  </Step>
+  <Step title="Remove the App’s access to Support">
+    ```bash
+    fused-cli agent revoke "$SUPPORT_ID" app "$APP_FAMILY_ID"
+    ```
+
+    The request now stops before Support runs. MCP can return HTTP `200` with `result.isError` set to `true`. Restore the App’s access when you finish.
+
+    ```bash
+    fused-cli agent grant "$SUPPORT_ID" app "$APP_FAMILY_ID"
+    ```
+  </Step>
+</Steps>
+
+## Confirm Billing handled the request
+
+On a self-hosted Engine, check `sendMessage` events in `fused_agent_activity` for the request window. Match `actor_id` and `target_id` to the App family and registration IDs.
+
+| Caller | Target | With both grants | With Billing access revoked |
+| --- | --- | --- | --- |
+| MCP App | Support | Dispatched and succeeded | Dispatched and succeeded |
+| Support | Billing | Dispatched and succeeded | No dispatch |
+
+The outer call succeeds whenever Support returns a reply. The second pair of events confirms that Billing received and answered the question.

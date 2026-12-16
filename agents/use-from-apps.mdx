@@ -1,0 +1,104 @@
+---
+title: "Call an agent from MCP or an SDK"
+sidebarTitle: "Call from MCP or an SDK"
+description: "Give an App access to Support without exposing Billing directly."
+---
+
+## Select Support
+
+In **Create App**, choose MCP or SDK and select **Fused Support Demo** in **development**. Leave services empty. An agent-only App needs no bucket. If you add service operations, choose a [bucket for those services](/bucket/store-credentials#one-app-different-buckets-per-service).
+
+For the CLI, save one of these configurations as `app.yaml`. The key under `agents` is the alias your code or MCP client uses. The `agent` and `environment` fields identify the registration.
+
+<CodeGroup>
+
+```yaml MCP
+apiVersion: fused/v1
+kind: mcp
+name: support-desk
+version: "1.0.0"
+description: Ask Support about customer invoices
+agents:
+  support:
+    agent: support
+    environment: development
+```
+
+```yaml TypeScript SDK
+apiVersion: fused/v1
+kind: sdk
+name: support-sdk
+version: "1.0.0"
+language: typescript
+generate: true
+agents:
+  support:
+    agent: support
+    environment: development
+```
+
+</CodeGroup>
+
+```bash
+fused-cli app plan --file app.yaml --receipt-out app.plan.json --json
+fused-cli app apply --file app.yaml --receipt app.plan.json --json
+```
+
+Save the execution token privately as `FUSED_APP_TOKEN`. For MCP, also save `transport_urls.streamable_http` as `FUSED_MCP_URL`.
+
+## Approve the App
+
+A new App can’t discover or call Support until an access manager adds it under **Allowed callers** on Support’s details page. To do this from the CLI, find the App’s `app_family_id` and set `APP_FAMILY_ID` to that value. Use the [registration ID](/agents/register-an-agent#add-the-cards) for `SUPPORT_ID`.
+
+```bash
+fused-cli app list --json
+fused-cli agent grant "$SUPPORT_ID" app "$APP_FAMILY_ID"
+```
+
+The grant applies to the App family. Each version can only reach agents it selects, and a scoped execution token must include `agent:support`.
+
+## Ask Support
+
+<Tabs>
+  <Tab title="MCP">
+    [Connect your client](/mcp/use-the-server) with the Streamable HTTP URL and execution token. Use MCP `2026-07-28` and call `search_docs` with `{"query":"support agent"}`. Look for `agent:support:sendMessage` in the agent results.
+
+    Use [the invoice lookup](/agents/verify-access) to call `execute` and check both grants.
+  </Tab>
+  <Tab title="TypeScript SDK">
+    Download the version you published and follow the generated README to build the package.
+
+    ```bash
+    fused-cli app download support-sdk@1.0.0 --json
+    ```
+
+    For a local Engine, initialize the client with the App’s execution token.
+
+    ```typescript
+    import { FusedSDK } from './fused-sdks/support-sdk/dist';
+
+    const sdk = new FusedSDK({
+      engineUrl: 'http://127.0.0.1:8081',
+      grpcUrl: 'http://127.0.0.1:50051',
+      token: process.env.FUSED_APP_TOKEN!,
+    });
+
+    // A denied call can throw before the client finishes.
+    try {
+      const result = await sdk.agents.support.sendMessage({
+        message: {
+          messageId: crypto.randomUUID(),
+          role: 'ROLE_USER',
+          parts: [{ text: 'What is the payment status and amount of INV-1001?' }],
+        },
+      });
+      console.log(result);
+    } finally {
+      // Release the shared channel even if the request failed.
+      sdk.close();
+    }
+    ```
+
+    If the App lacks a grant, the SDK raises `AgentExecutionError` with status `403`.
+  </Tab>
+</Tabs>

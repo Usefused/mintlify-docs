@@ -1,0 +1,92 @@
+---
+title: "Register an agent"
+description: "Add an Agent Card to your workspace so other agents and Apps can find and call it through Fused."
+---
+
+When a customer asks about an invoice, Support can check with Billing on their behalf. The customer’s App only needs access to Support.
+
+You host both agents. Fused Engine reads their endpoints and skills from their Agent Cards and checks access on each call you route through it. A grant covers the whole agent, including all its skills.
+
+## Prepare the agents
+
+[Sign in to your workspace](/quickstart#sign-in) with a CLI and Engine that support `fused-cli agent`. Registration requires `agent.manage`. Each card must advertise an A2A 1.0 HTTP+JSON interface reachable from the Engine.
+
+For the [Harnest example](/harnest/runtime/a2a/serve), open `examples/agents/harnest` in the Engine repository. Follow its README to configure a model that supports tool calls. Start each agent in a separate terminal with its own `AGENT_ORIGIN_TOKEN`.
+
+<CodeGroup>
+
+```bash Billing
+harnest serve billing --port 8911
+```
+
+```bash Support
+harnest serve support --port 8912
+```
+
+</CodeGroup>
+
+The example uses loopback addresses, so run the CLI, Engine, and agents on the same host. For remote deployments, use HTTPS for the card URLs and the endpoints advertised in the cards.
+
+## Connect a protected endpoint
+
+Both demo agents expect a bearer token. Store each agent’s `AGENT_ORIGIN_TOKEN` under the matching secret name in a [bucket](/bucket/store-credentials) you can use. The CLI prompts for each value.
+
+```bash
+fused-cli bucket secret set BILLING_ORIGIN_TOKEN --bucket default
+fused-cli bucket secret set SUPPORT_ORIGIN_TOKEN --bucket default
+fused-cli bucket show default
+```
+
+For an endpoint that accepts anonymous requests, skip this step and omit `upstream`. A bearer-protected agent stays unavailable to callers until you configure its credential.
+
+## Add the cards
+
+In **Integrations → Agents**, choose **Register agent**. Attach or paste Billing’s card, then select its bucket and secret under **Deployment settings**. Repeat for Support, selecting Billing under **Required agents**.
+
+To register with the CLI, save both files below. Replace `BUCKET_UUID` with the ID from `bucket show` and leave the secret references as written.
+
+<CodeGroup>
+
+```yaml billing.agent.yaml
+kind: agent
+name: billing
+environment: development
+card_url: http://127.0.0.1:8911/.well-known/agent-card.json
+upstream:
+  bucket_id: BUCKET_UUID
+  secret_ref: ${bucket.secrets.BILLING_ORIGIN_TOKEN}
+```
+
+```yaml support.agent.yaml
+kind: agent
+name: support
+environment: development
+card_url: http://127.0.0.1:8912/.well-known/agent-card.json
+upstream:
+  bucket_id: BUCKET_UUID
+  secret_ref: ${bucket.secrets.SUPPORT_ORIGIN_TOKEN}
+requires_agents:
+  - agent: billing
+    environment: development
+```
+
+</CodeGroup>
+
+The CLI fetches each card and uploads a copy. To use a local JSON file, replace `card_url` with `card_file: ./agent-card.json`. The path is relative to the registration file.
+
+```bash
+BILLING_ID=$(fused-cli agent register --file billing.agent.yaml | jq -er .id)
+SUPPORT_ID=$(fused-cli agent register --file support.agent.yaml | jq -er .id)
+```
+
+Keep both IDs or retrieve them with `fused-cli agent list`. The `requires_agents` entry records Support’s request to call Billing. An access manager [approves it separately](/agents/call-another-agent).
+
+## Update a card
+
+After changing an agent’s published card, upload the new copy against its existing ID.
+
+```bash
+fused-cli agent update "$SUPPORT_ID" --file support.agent.yaml
+```
+
+Review changes to the endpoint or credential reference before setting `accept_binding_change: true` in the registration file. Publish a new version of each affected App to use the changed binding.

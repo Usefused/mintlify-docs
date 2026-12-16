@@ -1,0 +1,71 @@
+---
+title: "Call another agent"
+description: "Let Support discover Billing and request an invoice over Agent2Agent (A2A)."
+---
+
+With `access.manage`, open Billing’s **Allowed callers** and add Support. For the CLI, use the IDs from [registration](/agents/register-an-agent) with the target first and the caller second.
+
+```bash
+fused-cli agent grant "$BILLING_ID" agent "$SUPPORT_ID"
+```
+
+Billing would need a separate grant to call Support.
+
+## Give Support a runtime token
+
+```bash
+fused-cli agent token create "$SUPPORT_ID" support-local
+```
+
+Save the one-time `token` value as `FUSED_AGENT_TOKEN` in Support’s private environment. This token identifies Support to Fused. The Engine uses Billing’s own credential when it forwards a request.
+
+For the Harnest example, stop the initial Support process and start it with the token, its existing model and origin settings, and the following variables.
+
+```bash
+export FUSED_ENGINE_URL=http://127.0.0.1:8081
+export FUSED_AGENT_ENVIRONMENT=development
+harnest serve support --port 8912
+```
+
+## Discover Billing
+
+Run this check with Support’s `FUSED_AGENT_TOKEN` and `FUSED_ENGINE_URL` in a separate shell.
+
+```bash
+curl -fsS "$FUSED_ENGINE_URL/v1/agents/discover?query=billing" \
+  -H "Authorization: Bearer $FUSED_AGENT_TOKEN" |
+  jq '.agents[] | {id, name, environment, card_url, a2a_url}'
+```
+
+Find `billing` in `development` and use its `id` as `BILLING_ID`. The returned URLs route through Fused. Fetch `card_url` with the same bearer token to read Billing’s skills.
+
+## Send a message
+
+Post to `message:send` under the discovered `a2a_url`. Generate a new message ID for each question.
+
+```bash
+curl --fail-with-body "$FUSED_ENGINE_URL/a2a/$BILLING_ID/message:send" \
+  -H "Authorization: Bearer $FUSED_AGENT_TOKEN" \
+  -H 'A2A-Version: 1.0' \
+  -H 'Content-Type: application/a2a+json' \
+  --data-binary @- <<EOF
+{
+  "message": {
+    "messageId": "$(uuidgen)",
+    "role": "ROLE_USER",
+    "parts": [{"text": "What is the payment status of INV-1001?"}]
+  }
+}
+EOF
+```
+
+Billing should return a message confirming payment. If your agent returns a task, use the task ID from Fused and the same caller identity for follow-up requests.
+
+| Action | Path relative to `a2a_url` |
+| --- | --- |
+| Check progress | `GET /tasks/{task_id}` |
+| Cancel | `POST /tasks/{task_id}:cancel` |
+
+Fused checks access again on each request. A caller that loses access stops seeing Billing in discovery and gets HTTP `403` if it uses a saved URL.
+
+Next, [give an MCP or SDK App access to Support](/agents/use-from-apps).
