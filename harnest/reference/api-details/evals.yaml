@@ -1,0 +1,163 @@
+metric:
+  params:
+    function: Your scorer. It receives a `MetricContext` and returns a `MetricScore`, one score per invocation,
+      or a native ADK result.
+  example: |
+    from harnest.evals import MetricScore, metric
+
+    @metric
+    def mentions_order(context) -> MetricScore:
+        ...
+MetricContext:
+  fields:
+    metric: The metric being scored, from the eval config.
+    actual: Invocations the agent produced.
+    expected: Expected invocations from the eval case, if any.
+    scenario: Conversation scenario for simulated cases, if any.
+MetricScore:
+  fields:
+    score: Finite score, or `None` when the case is unscored.
+    evidence: Short human-readable explanation.
+eval_config:
+  params:
+    suite: Eval files of the agent.
+    trajectory: '`"business"` or `"strict"` tool-trajectory policy.'
+require_eval_trajectory:
+  params:
+    trajectory: Policy name to check, `"business"` or `"strict"`.
+
+# Curated details for /harnest/reference/api/evals. See task.yaml for the format.
+
+CaptureStore.list:
+  params:
+    since: Only return records captured at or after this time; `None` applies no time filter. Results are newest first.
+    limit: Maximum number of records to return.
+
+CaptureEvent:
+  fields:
+    transport: Transport that served the invocation.
+    status: Final invocation status.
+    input_text: Invocation input text.
+    output_text: Invocation output text.
+    tool_calls: Tool calls made during the invocation.
+    error_type: Error category, if the invocation failed.
+    metadata: Public invocation metadata.
+
+CaptureRecord:
+  fields:
+    id: Record ID.
+    captured_at: When the record was captured.
+    reasons: Why it was captured, such as `"rule"` or `"sample"`.
+    status: Final invocation status.
+    input_text: Input text. Empty when `content` is `"omitted"`.
+    output_text: Output text. Empty when `content` is `"omitted"`.
+    tool_calls: Tool calls made during the invocation.
+    error_type: Error category, if the invocation failed.
+    content: '`"omitted"` keeps structure only; `"redacted"` means your redactor ran on the content.'
+    schema_version: Record format version.
+    conversation_id: Keyed conversation reference when the capture policy sets `conversation_secret`, otherwise `None`.
+
+"*.from_json":
+  params:
+    value: Mapping written by `to_json()`.
+
+LocalCaptureStore:
+  params:
+    directory: Folder for the JSON Lines files, one per UTC day.
+    retention_days: Days of files to keep.
+
+ToolActivity:
+  fields:
+    name: Tool name.
+    arguments: Tool arguments.
+    result: Tool result, if one arrived.
+    error: Whether the call failed.
+
+redact_text:
+  params:
+    value: Text to omit.
+
+defer:
+  params:
+    metrics: Supply 1 to 64 unique metric names or map each name to a version. External metrics need no local scorer.
+    reason: Stable selection code. Keep customer data out of this value.
+    retain_evidence: Save the text returned by the `project` callback in the assignment. The default omits text.
+    capture: Optional mapping of references and evidence for your evaluator.
+  example: |
+    from harnest import evals
+
+    decision = evals.defer(
+        metrics={"tool_accuracy": "2", "helpfulness": "1"},
+        reason="tool_failure",
+    )
+
+online:
+  params: &online_settings
+    name: Unique configuration name in this agent. Defaults to the function name.
+    store: Name registered with `@lifecycle.storage.custom` for all writes from this function.
+    version: Configuration version used for record identity.
+    sample_rate: Fraction of events eligible for this function, between zero and one.
+    registry: Optional custom store name for the MCP registry connector.
+    capture_session_id: Allow this function to receive the raw session ID.
+    capture_user_id: Allow this function to receive the raw user ID.
+    revision: Agent release saved with each result.
+    metrics: Additional named Python or model metrics available to this function.
+    project: Transform approved text into evidence. Omit to use structural facts only.
+    metadata_keys: Public scalar metadata keys available to this function.
+    max_calls_per_day: Maximum judge calls per namespace and agent each UTC day. Zero disables judge calls.
+    concurrency: Maximum concurrent evaluations for this function.
+    queue_size: Maximum number of events waiting in this function's queue.
+    timeout_seconds: Time limit for an individual function, projection, metric or write operation.
+    conversation_secret: Random secret of at least 32 bytes to group responses by agent, user and session.
+  example: |
+    from harnest import evals
+
+    @evals.online(store="quality")
+    def support(event: evals.Event):
+        return evals.evaluate(metrics=["completed"], reason="support")
+
+on_tool_call:
+  params: *online_settings
+  example: |
+    from harnest import evals
+
+    @evals.on_tool_call(store="quality")
+    def failures(call: evals.ToolCall):
+        if call.failed:
+            return evals.capture(reason="tool_failure", trace_id=call.trace_id)
+        return None
+
+evaluate:
+  params:
+    metrics: Select registered metric names or the built-in `completed` and `tool_success` checks.
+    reason: Stable selection code. Keep customer data out of this value.
+    capture: Optional mapping of references and evidence to retain with the score.
+  example: |
+    from harnest import evals
+
+    @evals.online(store="quality")
+    def review(event: evals.Event):
+        if event.failed:
+            return evals.evaluate(
+                metrics=["completed"],
+                reason="failed",
+                capture={"trace_id": event.trace_id},
+            )
+        return None
+
+capture:
+  params:
+    reason: Stable reason code for this record.
+    fields: Up to 32 named fields containing references, structural calls, projected evidence or other bounded values.
+  example: |
+    from harnest import evals
+
+    @evals.online(store="quality", capture_session_id=True)
+    def archive(event: evals.Event):
+        if not event.tool_error:
+            return None
+        return evals.capture(
+            reason="tool_error",
+            session_id=event.session_id,
+            tool_calls=event.tool_calls,
+        )
