@@ -5,39 +5,83 @@ sidebarTitle: "Durability providers"
 description: "Choose a store for recovery, waits, recorded results, queued tasks and schedules."
 ---
 
-Tasks and schedules run locally by default, even in a durable agent or graph. Use `@durable.task` or `@durable.cron` for replay. These jobs use the same queue and lease rules with every store. A [session store](/harnest/runtime/session-storage) owns committed conversations. Both roles can use the same connection pool.
+Choose [which declarations can resume](/harnest/runtime/durable-execution#choose-what-to-recover) independently of storage. Without a factory, durable work shares one in-memory store and disappears when the process exits.
 
 ## Choose a provider
 
-Harnest uses `MemoryDurabilityStore()` by default. To choose another store, return a provider from `@lifecycle.storage.durability` in your agent’s `lifecycle/` directory. Import these providers from `harnest.durability`.
+Register one synchronous factory for the application.
 
-| Store | Constructor | Best fit |
-|---|---|---|
-| Memory | `MemoryDurabilityStore()` | Local development. Work disappears on restart. |
-| SQLite | `SQLiteDurabilityStore(path, synchronous="FULL")` | One host with persistent disk |
-| PostgreSQL | `PostgresDurabilityStore(dsn)` | Shared workers and replicas |
-| Redis | `RedisDurabilityStore(url, prefix="harnest")` | Shared workers with Redis persistence configured |
+<Tabs>
+  <Tab title="SQLite">
+    Use a writable path on persistent disk for one host. SQLite uses WAL with `synchronous="FULL"` by default and also accepts `"NORMAL"`.
 
-Use an absolute SQLite path on persistent disk. SQLite uses WAL and also accepts `synchronous="NORMAL"`. Read credentials from environment variables available to every worker.
+    ```python lifecycle/storage.py
+    from harnest import lifecycle
+    from harnest.durability import SQLiteDurabilityStore
+
+    @lifecycle.storage.durability
+    def storage():
+        return SQLiteDurabilityStore("/var/lib/my-agent/records.db")
+    ```
+  </Tab>
+  <Tab title="PostgreSQL">
+    Point every replica at the same database.
+
+    ```python lifecycle/storage.py
+    import os
+    from harnest import lifecycle
+    from harnest.durability import PostgresDurabilityStore
+
+    @lifecycle.storage.durability
+    def storage():
+        return PostgresDurabilityStore(os.environ["DATABASE_URL"])
+    ```
+  </Tab>
+  <Tab title="Redis">
+    Use a shared prefix and configure persistence and eviction to protect active records.
+
+    ```python lifecycle/storage.py
+    import os
+    from harnest import lifecycle
+    from harnest.durability import RedisDurabilityStore
+
+    @lifecycle.storage.durability
+    def storage():
+        return RedisDurabilityStore(os.environ["REDIS_URL"], prefix="support")
+    ```
+  </Tab>
+</Tabs>
 
 ## Share a Python provider
 
-Stack the storage decorators on one factory to share a compatible provider. Choose [what to recover](/harnest/runtime/durable-execution#choose-what-to-recover) through `harnest.durable`. The factory only selects storage.
+To keep [committed sessions](/harnest/runtime/session-storage) and in-progress work in one backend, stack both decorators on the same factory. Harnest starts and closes the provider once.
 
-```python lifecycle/storage.py
-import os
-from harnest import lifecycle
-from harnest.store import PostgresStore
+<Tabs>
+  <Tab title="PostgreSQL">
+    ```python lifecycle/storage.py
+    import os
+    from harnest import lifecycle
+    from harnest.store import PostgresStore
 
-@lifecycle.storage.sessions
-@lifecycle.storage.durability
-def storage():
-    return PostgresStore(os.environ["DATABASE_URL"])
-```
+    @lifecycle.storage.sessions
+    @lifecycle.storage.durability
+    def storage():
+        return PostgresStore(os.environ["DATABASE_URL"])
+    ```
+  </Tab>
+  <Tab title="Redis">
+    ```python lifecycle/storage.py
+    import os
+    from harnest import lifecycle
+    from harnest.store import RedisStore
 
-<Warning>
-  Finish or cancel pending work before upgrading. Run `harnest upgrade` and review any factories it flags. The upgrade rewrites legacy storage decorators. It does not transfer old execution records or jobs.
-</Warning>
+    @lifecycle.storage.sessions
+    @lifecycle.storage.durability
+    def storage():
+        return RedisStore(os.environ["REDIS_URL"])
+    ```
+  </Tab>
+</Tabs>
 
 ## Control task execution
 
@@ -45,8 +89,14 @@ def storage():
 from harnest import durable
 from harnest.lib.mail import send
 
-@durable.task(timeout=30, max_retries=2, concurrency_key="mail", concurrency_limit=4,
-      rate_limit=(20, 60), priority=5)
+@durable.task(
+    timeout=30,
+    max_retries=2,
+    concurrency_key="mail",
+    concurrency_limit=4,
+    rate_limit=(20, 60),
+    priority=5,
+)
 async def send_receipt(order_id: str) -> dict:
     """Send one receipt through the shared mail queue."""
     return await send(order_id, idempotency_key=order_id)
@@ -54,7 +104,7 @@ async def send_receipt(order_id: str) -> dict:
 
 The timeout bounds each attempt. Set the same concurrency and rate limits on tasks sharing a key. For synchronous tasks, a timeout stops waiting for the result. Code already running in a worker thread can still finish, so protect external effects with an idempotency key. The example admits four concurrent attempts and up to 20 starts in a rolling minute. A single integer rate limit counts starts per second. Higher priority tasks get first choice of available slots. Limits apply within the process for local work. A shared tier 3 provider coordinates limits across replicas.
 
-With persistent storage, marked schedules advance their cursor and record the exact occurrence together. If a worker stops before enqueueing it, the next worker can complete the handoff. Make external effects idempotent across retries. Use [recorded steps and durable waits](/harnest/runtime/durable-execution) inside tasks.
+With persistent storage, `@durable.cron` schedules advance their cursor and record the exact occurrence together. If a worker stops before enqueueing it, the next worker can complete the handoff. Make external effects idempotent across retries. Use [recorded steps and durable waits](/harnest/runtime/durable-execution) inside tasks.
 
 ## Implement a provider
 

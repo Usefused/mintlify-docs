@@ -9,7 +9,23 @@ icon: "code"
 
 [All Python modules](/harnest/reference/api/overview) · [Import and compatibility guidance](/harnest/build/python-imports)
 
+## Online evaluation
+
+| Function | Input or effect |
+| --- | --- |
+| [`@evals.online`](#online) | One [`Event`](#event) per selected response |
+| [`@evals.on_tool_call`](#on_tool_call) | One [`ToolCall`](#toolcall) per selected managed call |
+| [`evals.evaluate`](#evaluate) | Run built-in checks or registered [`Metric`](#metric) scorers |
+| [`evals.defer`](#defer) | Assign versioned metrics to an external evaluator |
+| [`evals.capture`](#capture) | Retain selected fields without scoring |
+
+Return `None` to skip. See [store setup](/harnest/build/evaluations/online-evaluation#register-a-store) and [capture limits](/harnest/build/evaluations/production-capture#choose-what-content-to-keep).
+
+
+
 ## Metric return values
+
+These return types apply to [offline scorers](#metric) registered in `tests/evals/test_config.json`.
 
 | Return value | Scoring policy |
 |---|---|
@@ -32,11 +48,9 @@ def required_location_terms(
     expected: list[Invocation] | None,
     scenario: ConversationScenario | None,
 ) -> EvaluationResult:
-    """Signature only; see Create custom evals for the complete implementation."""
+    """Score required location terms across a conversation."""
     ...
 ```
-
-The evaluator calls the function with four positional values:
 
 | Argument | Value |
 |---|---|
@@ -67,15 +81,6 @@ Keep aggregate and per-turn scores consistent: the CLI gate compares the mean of
 For final-turn scoring, mark earlier rows `NOT_EVALUATED` and use the last turn’s score as the overall score. Entirely unscored metrics cannot pass. See the [walkthrough](/harnest/build/evaluations/create-custom-evals) for mean-of-turns scoring.
 
 ## EvalRunResult envelope
-
-The current contract is identified by:
-
-```json
-{
-  "apiVersion": "harnest.dev/v1alpha1",
-  "kind": "EvalRunResult"
-}
-```
 
 Branch consumers on `apiVersion`. The result schema is versioned independently from the installed ADK's nested case models.
 
@@ -146,20 +151,11 @@ The abbreviated empty invocation and session objects above stand in for complete
 
 ### Case diagnostics
 
-Each `evalCaseResults` item preserves:
-
-- Overall result, score, criterion, and details for every metric.
-- Per-invocation metric results.
-- Complete actual invocations and optional expected invocations.
-- User content, final responses, intermediate events, tool evidence, and applicable rubrics carried by those invocations.
-- Evaluator session ID, user ID, and session details, including state and recorded events.
-- Rubric scores and rationales in each metric's `details.rubricScores` when the evaluator supplies them.
-
-Statuses are lowercase names. `not_evaluated` means no score; the CLI averages scored turns only.
+Read `overallEvalMetricResults` for case scores and `evalMetricResultPerInvocation` for turn-level evidence. Treat saved results as sensitive. They can include user IDs, session state, messages, tool calls and rubric rationales.
 
 ### Infrastructure errors
 
-If evaluation has started and a provider, adapter, or evaluator raises an infrastructure error, Harnest emits or writes the partial result before reporting the original command failure. Its top-level error excerpt looks like this:
+A failure during evaluation can produce a partial result.
 
 ```json
 {
@@ -445,7 +441,7 @@ Fields (`—` means no declared default):
 | `error_type` | `str \| None` | `None` | Error category, if the invocation failed. |
 | `content` | `Literal['omitted', 'redacted']` | `'omitted'` | `"omitted"` keeps structure only; `"redacted"` means your redactor ran on the content. |
 | `schema_version` | `int` | `1` | Record format version. |
-| `conversation_id` | `str \| None` | `None` | Keyed conversation reference when the capture policy sets `conversation_secret`, otherwise `None`. |
+| `conversation_id` | `str \| None` | `None` | Keyed conversation reference when the decorator sets `conversation_secret`, otherwise `None`. |
 
 ```python
 from harnest.evals import CaptureRecord
@@ -812,7 +808,7 @@ Fields (`—` means no declared default):
 | `retain_evidence` | `bool` | `False` |
 | `capture` | `Mapping[str, Any]` | `dict()` |
 
-<Accordion title="Parameters and example">
+<Accordion title="Parameters">
 
 | Parameter | Type | Default |
 |---|---|---|
@@ -824,12 +820,6 @@ Fields (`—` means no declared default):
 | `retain_evidence` | `bool` | `False` |
 | `capture` | `Mapping[str, Any]` | `...` |
 
-```python
-from harnest.evals import EvaluationDecision
-
-decision = EvaluationDecision(mode=..., metrics=..., reason=...)
-```
-
 </Accordion>
 
 ### EvaluationDecision.skip
@@ -840,17 +830,11 @@ EvaluationDecision.skip(*, reason: str = 'excluded') -> EvaluationDecision
 
 Exclude this turn from scoring without a sampling fallback.
 
-<Accordion title="Parameters and example">
+<Accordion title="Parameters">
 
 | Parameter | Type | Default |
 |---|---|---|
 | `reason` | `str` | `'excluded'` |
-
-```python
-from harnest.evals import EvaluationDecision
-
-decision = EvaluationDecision.skip()
-```
 
 </Accordion>
 
@@ -862,18 +846,12 @@ EvaluationDecision.evaluate(*, metrics: Sequence[str], reason: str = 'selected')
 
 Run every named metric on this turn.
 
-<Accordion title="Parameters and example">
+<Accordion title="Parameters">
 
 | Parameter | Type | Default |
 |---|---|---|
 | `metrics` | `Sequence[str]` | Required |
 | `reason` | `str` | `'selected'` |
-
-```python
-from harnest.evals import EvaluationDecision
-
-decision = EvaluationDecision.evaluate(metrics=...)
-```
 
 </Accordion>
 
@@ -893,19 +871,13 @@ Save pending metric names or a name-to-version mapping without running checks.
 Names inherit registered versions and otherwise default to "1". Retaining
 text also requires an explicit projection on the online selector.
 
-<Accordion title="Parameters and example">
+<Accordion title="Parameters">
 
 | Parameter | Type | Default |
 |---|---|---|
 | `metrics` | `Sequence[str] \| Mapping[str, str]` | Required |
 | `reason` | `str` | `'deferred'` |
 | `retain_evidence` | `bool` | `False` |
-
-```python
-from harnest.evals import EvaluationDecision
-
-decision = EvaluationDecision.defer(metrics=...)
-```
 
 </Accordion>
 
@@ -917,19 +889,13 @@ EvaluationDecision.sample(*, rate: float, metrics: Sequence[str], reason: str = 
 
 Choose this turn by a stable hash of agent and response ID.
 
-<Accordion title="Parameters and example">
+<Accordion title="Parameters">
 
 | Parameter | Type | Default |
 |---|---|---|
 | `rate` | `float` | Required |
 | `metrics` | `Sequence[str]` | Required |
 | `reason` | `str` | `'baseline'` |
-
-```python
-from harnest.evals import EvaluationDecision
-
-decision = EvaluationDecision.sample(rate=..., metrics=...)
-```
 
 </Accordion>
 
@@ -952,211 +918,7 @@ except EvaluationError as error:
 
 ## EvaluationEvent
 
-Bounded response facts with per-policy access to optional ownership references.
-
-```python
-EvaluationEvent(
-    *,
-    agent_name: str,
-    invocation_id: str,
-    status: str,
-    tool_calls: tuple[ToolActivity, ...] = (),
-    transport: str | None = None,
-    elapsed_ms: int | None = None,
-    total_tokens: int | None = None,
-    metadata: Mapping[str, Any] = ...,
-    evidence: Evidence | None = None,
-    trace_id: str | None = None,
-    span_id: str | None = None,
-    conversation_id: str | None = None,
-    observations: tuple[ToolObservation, ...] = (),
-    mcp_calls: tuple[ToolObservation, ...] = (),
-    model: str | None = None,
-    session_id: str | None = None,
-    user_id: str | None = None,
-) -> None
-```
-
-Fields (`—` means no declared default):
-
-| Field | Type | Default |
-|---|---|---|
-| `agent_name` | `str` | `—` |
-| `invocation_id` | `str` | `—` |
-| `status` | `str` | `—` |
-| `tool_calls` | `tuple[ToolActivity, ...]` | `()` |
-| `transport` | `str \| None` | `None` |
-| `elapsed_ms` | `int \| None` | `None` |
-| `total_tokens` | `int \| None` | `None` |
-| `metadata` | `Mapping[str, Any]` | `dict()` |
-| `evidence` | `Evidence \| None` | `None` |
-| `trace_id` | `str \| None` | `None` |
-| `span_id` | `str \| None` | `None` |
-| `conversation_id` | `str \| None` | `None` |
-| `observations` | `tuple[ToolObservation, ...]` | `()` |
-| `mcp_calls` | `tuple[ToolObservation, ...]` | `()` |
-| `model` | `str \| None` | `None` |
-| `session_id` | `str \| None` | `None` |
-| `user_id` | `str \| None` | `None` |
-
-<Accordion title="Parameters and example">
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `agent_name` | `str` | Required | Name of the agent or SubAgent involved. |
-| `invocation_id` | `str` | Required | ID of one agent invocation (one request or turn). |
-| `status` | `str` | Required | — |
-| `tool_calls` | `tuple[ToolActivity, ...]` | `()` | — |
-| `transport` | `str \| None` | `None` | — |
-| `elapsed_ms` | `int \| None` | `None` | — |
-| `total_tokens` | `int \| None` | `None` | — |
-| `metadata` | `Mapping[str, Any]` | `...` | — |
-| `evidence` | `Evidence \| None` | `None` | — |
-| `trace_id` | `str \| None` | `None` | — |
-| `span_id` | `str \| None` | `None` | — |
-| `conversation_id` | `str \| None` | `None` | — |
-| `observations` | `tuple[ToolObservation, ...]` | `()` | — |
-| `mcp_calls` | `tuple[ToolObservation, ...]` | `()` | — |
-| `model` | `str \| None` | `None` | — |
-| `session_id` | `str \| None` | `None` | ID of the Harnest session (one conversation), or `None` when there is none. |
-| `user_id` | `str \| None` | `None` | ID of the authenticated user who owns the data, or `None` for a trusted lookup that is not limited to one user. |
-
-```python
-from harnest.evals import EvaluationEvent
-
-event = EvaluationEvent(agent_name=..., invocation_id=..., status=...)
-```
-
-</Accordion>
-
-### EvaluationEvent.duration_ms
-
-Return elapsed response time in the same units as managed calls.
-
-<Accordion title="Example">
-
-```python
-from harnest.evals import EvaluationEvent
-
-event: EvaluationEvent
-value = event.duration_ms
-```
-
-</Accordion>
-
-### EvaluationEvent.sample
-
-```python
-EvaluationEvent.sample(rate: float) -> bool
-```
-
-Select a stable fraction of invocations independently of early sampling.
-
-<Accordion title="Parameters and example">
-
-| Parameter | Type | Default |
-|---|---|---|
-| `rate` | `float` | Required |
-
-```python
-from harnest.evals import EvaluationEvent
-
-event: EvaluationEvent
-result = event.sample(rate=...)
-```
-
-</Accordion>
-
-### EvaluationEvent.capture_enabled
-
-Expose the retention switch so migrated rules can skip work early.
-
-<Accordion title="Example">
-
-```python
-from harnest.evals import EvaluationEvent
-
-event: EvaluationEvent
-value = event.capture_enabled
-```
-
-</Accordion>
-
-### EvaluationEvent.capture_sample
-
-```python
-EvaluationEvent.capture_sample(rate: float | None = None) -> bool
-```
-
-Sample missed capture rules at the authored or environment fallback rate.
-
-<Accordion title="Parameters and example">
-
-| Parameter | Type | Default |
-|---|---|---|
-| `rate` | `float \| None` | `None` |
-
-```python
-from harnest.evals import EvaluationEvent
-
-event: EvaluationEvent
-result = event.capture_sample()
-```
-
-</Accordion>
-
-### EvaluationEvent.failed
-
-Report whether the response terminated in failure.
-
-<Accordion title="Example">
-
-```python
-from harnest.evals import EvaluationEvent
-
-event: EvaluationEvent
-value = event.failed
-```
-
-</Accordion>
-
-### EvaluationEvent.tool_error
-
-Report any tool error identified by the capture parser.
-
-<Accordion title="Example">
-
-```python
-from harnest.evals import EvaluationEvent
-
-event: EvaluationEvent
-value = event.tool_error
-```
-
-</Accordion>
-
-### EvaluationEvent.used_tool
-
-```python
-EvaluationEvent.used_tool(name: str) -> bool
-```
-
-Match the exact name of a tool observed during the turn.
-
-<Accordion title="Parameters and example">
-
-| Parameter | Type | Default |
-|---|---|---|
-| `name` | `str` | Required |
-
-```python
-from harnest.evals import EvaluationEvent
-
-event: EvaluationEvent
-result = event.used_tool(name=...)
-```
-
-</Accordion>
+Alias of [`Event`](#event).
 
 ## EvaluationExporter
 
@@ -2439,9 +2201,12 @@ Fields (`—` means no declared default):
 | `threshold` | `float \| None` | `None` |
 
 ```python
-from harnest.evals import Metric
+from harnest import evals
 
-metric = Metric(name=..., scorer=...)
+def short_turn(event: evals.Event):
+    return float(len(event.tool_calls) <= 4)
+
+efficient = evals.Metric("efficient", short_turn, version="1", threshold=1)
 ```
 
 </Accordion>
@@ -3850,9 +3615,9 @@ async evaluate_capture(
 | `timeout_seconds` | `float` | `10` | — |
 
 ```python
-from harnest.evals import evaluate_capture
+from harnest import evals
 
-result = await evaluate_capture(record=..., metrics=...)
+scores = await evals.evaluate_capture(turn, metrics=["completed", "tool_success"])
 ```
 
 </Accordion>
@@ -3877,11 +3642,11 @@ metric(function: Callable[[MetricContext], Any] | ScoringJudge) -> Callable[...,
 | `function` | `Callable[[MetricContext], Any] \| ScoringJudge` | Required | Your scorer. It receives a `MetricContext` and returns a `MetricScore`, one score per invocation, or a native ADK result. |
 
 ```python
-from harnest.evals import MetricScore, metric
+from harnest import evals
 
-@metric
-def mentions_order(context) -> MetricScore:
-    ...
+@evals.metric
+def one_turn(context: evals.MetricContext) -> evals.MetricScore:
+    return evals.MetricScore(float(len(context.actual) == 1))
 ```
 
 </Accordion>

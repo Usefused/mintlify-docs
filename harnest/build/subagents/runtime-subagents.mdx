@@ -5,57 +5,60 @@ sidebarTitle: "Runtime"
 description: "Create and run a short-lived SubAgent from code inside a tool, task, or cron job."
 ---
 
-Use [`SubAgent`](/harnest/reference/api/agent#subagent) when your code needs to build a short-lived specialist at runtime—for example, with an instruction, model, or tool list chosen from the current request. Keep static child agents in `subagents/`.
+Use [`SubAgent`](/harnest/reference/api/agent#subagent) to choose instructions, models or tools during a request. Keep static definitions in `subagents/`.
 
-```python tools/research.py
-from harnest.agent import Agent, SubAgent, tool
-from harnest.lib.research import search_web, specialist_model
+<Tabs>
+  <Tab title="Local">
+    ```python tools/research.py
+    from harnest.agent import Agent, SubAgent, tool
+    from harnest.lib.research import search_web, specialist_model
 
 
-@tool
-async def research(topic: str) -> str:
-    """Research a topic with a short-lived specialist."""
-    async with SubAgent(
-        Agent(
+    @tool
+    async def research(topic: str) -> str:
+        """Research a topic with a short-lived specialist."""
+        async with SubAgent(
+            Agent(
+                name="researcher",
+                model=specialist_model(),
+                instruction=f"Research {topic} and cite sources.",
+                tools=[search_web],
+            )
+        ) as researcher:
+            await researcher.run(f"Find three sources on {topic}")
+            reply = await researcher.run("Summarise them")
+        return reply.output_text
+    ```
+  </Tab>
+  <Tab title="Recoverable">
+    ```python tools/research.py
+    from harnest import durable
+    from harnest.agent import SubAgent, tool
+    from harnest.lib.research import search_web
+    from harnest.model import LiteLLMModel
+
+
+    @tool
+    async def research(topic: str) -> str:
+        """Research a topic with a recoverable specialist."""
+        specialist = durable.Agent(
             name="researcher",
-            model=specialist_model(),
+            model=LiteLLMModel("openai/your-model", temperature=0.2),
             instruction=f"Research {topic} and cite sources.",
             tools=[search_web],
         )
-    ) as researcher:
-        await researcher.run(f"Find three sources on {topic}")
-        reply = await researcher.run("Summarise them")
-    return reply.output_text
-```
+        async with SubAgent(specialist) as helper:
+            reply = await helper.run("Find three sources.")
+        return reply.output_text
+    ```
+  </Tab>
+</Tabs>
 
-Each call to `run()` returns an [`AgentResponse`](/harnest/reference/api/context#agentresponse). Repeated calls on the same open `SubAgent` share one private conversation.
+Calls to `run()` on an open handle share a private conversation and return an [`AgentResponse`](/harnest/reference/api/context#agentresponse).
 
 ## Recover a runtime SubAgent
 
-Build a `durable.Agent` inside the tool and configure [persistent storage](/harnest/runtime/durable-execution#enable-restart-recovery). Harnest saves the resolved instructions, model settings, tool references and nested agent configuration with the interrupted turn. The default in-memory store loses this state on restart.
-
-```python tools/research.py
-from harnest import durable
-from harnest.agent import SubAgent, tool
-from harnest.lib.research import search_web
-from harnest.model import LiteLLMModel
-
-
-@tool
-async def research(topic: str) -> str:
-    """Research a topic with a recoverable specialist."""
-    specialist = durable.Agent(
-        name="researcher",
-        model=LiteLLMModel("openai/your-model", temperature=0.2),
-        instruction=f"Research {topic} and cite sources.",
-        tools=[search_web],
-    )
-    async with SubAgent(specialist) as helper:
-        reply = await helper.run("Find three sources.")
-    return reply.output_text
-```
-
-The replacement process can resume the child without calling `research` again. A plain caller cannot deliver the reply after a restart. Make the caller durable as well if it needs to continue.
+With [persistent storage](/harnest/runtime/durable-execution#enable-restart-recovery), Harnest can reconstruct a `durable.Agent` from the interrupted turn. The child can finish independently. To continue through the parent after a restart, make the caller durable too.
 
 - Use a model ID or a `LiteLLMModel` with generation settings. Keep credentials and client connections out of the saved configuration. Harnest can also reuse a native model instance bound to an agent when the application loads.
 - Import the selected `@tool` functions when the application loads. Keep their source paths and names stable while turns are in progress. You can choose the subset of tools at runtime.

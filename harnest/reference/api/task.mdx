@@ -9,9 +9,7 @@ icon: "code"
 
 [All Python modules](/harnest/reference/api/overview) · [Import and compatibility guidance](/harnest/build/python-imports)
 
-Use [`task`](#task) to decorate application work. It returns a [`TaskCallable`](#taskcallable) whose direct call runs inline and whose [`defer`](#taskcallable-defer) method submits queued work. The returned [`TaskHandle`](#taskhandle) exposes status, cancellation, and result access.
-
-For discovery, storage setup, and durable waiting, see [Create and run Tasks](/harnest/build/queued-tasks), [Task and cron storage](/harnest/runtime/task-storage), and [Durable execution](/harnest/runtime/durable-execution).
+Use [`@task`](#task) for local jobs or [`@durable.task`](/harnest/reference/api/durable#task) for replay. Call [`.defer()`](#taskcallable-defer) to queue work. Direct calls run inline. See [queue and wait examples](/harnest/build/queued-tasks#decide-whether-to-wait).
 
 ## Task parameters
 
@@ -38,7 +36,7 @@ The names `idempotency_key` and `schedule_in` are options on `.defer()`; avoid u
 
 Handles belong to the compiled runtime that returned them. There is no public handle reconstruction or job-listing API. Calling `.defer()` without an active compiled runtime raises `TaskUnavailableError`; calling the decorated function directly does not require queue storage.
 
-Workers run locally by default. Use `@durable.task` or `@durable.cron` for independent replay. A [durability store](/harnest/runtime/task-storage) persists durable work. A waiting job releases its worker slot and keeps its retry budget. Use `timeout` to bound each attempt. Concurrency groups, rate limits and priority work locally and require a tier 3 store for durable execution.
+[Execution controls](/harnest/runtime/task-storage#control-task-execution) apply locally by default. For shared concurrency, rate limits or priority, use `@durable.task` with a tier 3 provider.
 
 ## Exports
 
@@ -2420,6 +2418,79 @@ result = store.framework_checkpointer()
 
 </Accordion>
 
+### PostgresTaskStore.session_active
+
+```python
+PostgresTaskStore.session_active(*, user_id: str, session_id: str) -> bool
+```
+
+Report local leases, including queued executions, to idle-session policies.
+
+<Accordion title="Parameters and example">
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `user_id` | `str` | Required | ID of the authenticated user who owns the data. Reads and writes are limited to this user. |
+| `session_id` | `str` | Required | ID of the Harnest session (one conversation). |
+
+```python
+from harnest.task import PostgresTaskStore
+
+store: PostgresTaskStore
+result = store.session_active(user_id=..., session_id=...)
+```
+
+</Accordion>
+
+### PostgresTaskStore.acquire
+
+```python
+PostgresTaskStore.acquire(*, session_id: str, user_id: str) -> AsyncIterator[SessionLease]
+```
+
+Track queued and parked work through release of the underlying lock.
+
+<Accordion title="Parameters and example">
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `session_id` | `str` | Required | ID of the Harnest session (one conversation). |
+| `user_id` | `str` | Required | ID of the authenticated user who owns the data. Reads and writes are limited to this user. |
+
+```python
+from harnest.task import PostgresTaskStore
+
+store: PostgresTaskStore
+async with store.acquire(session_id=..., user_id=...):
+    ...
+```
+
+</Accordion>
+
+### PostgresTaskStore.delete
+
+```python
+async PostgresTaskStore.delete(*, session_id: str, user_id: str) -> bool
+```
+
+Cancel only this session's local work, then serialize deletion at the backend.
+
+<Accordion title="Parameters and example">
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `session_id` | `str` | Required | ID of the Harnest session (one conversation). |
+| `user_id` | `str` | Required | ID of the authenticated user who owns the data. Reads and writes are limited to this user. |
+
+```python
+from harnest.task import PostgresTaskStore
+
+store: PostgresTaskStore
+result = await store.delete(session_id=..., user_id=...)
+```
+
+</Accordion>
+
 ### PostgresTaskStore.create
 
 ```python
@@ -2626,55 +2697,6 @@ from harnest.task import PostgresTaskStore
 
 store: PostgresTaskStore
 record = await store.update(session_id=..., user_id=..., state_delta=...)
-```
-
-</Accordion>
-
-### PostgresTaskStore.delete
-
-```python
-async PostgresTaskStore.delete(*, session_id: str, user_id: str) -> bool
-```
-
-Delete one tenant-scoped session and report whether it existed.
-
-<Accordion title="Parameters and example">
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `session_id` | `str` | Required | ID of the Harnest session (one conversation). |
-| `user_id` | `str` | Required | ID of the authenticated user who owns the data. Reads and writes are limited to this user. |
-
-```python
-from harnest.task import PostgresTaskStore
-
-store: PostgresTaskStore
-result = await store.delete(session_id=..., user_id=...)
-```
-
-</Accordion>
-
-### PostgresTaskStore.acquire
-
-```python
-PostgresTaskStore.acquire(*, session_id: str, user_id: str) -> AsyncIterator[SessionLease]
-```
-
-Hold a cross-replica advisory lock for one session execution.
-
-<Accordion title="Parameters and example">
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `session_id` | `str` | Required | ID of the Harnest session (one conversation). |
-| `user_id` | `str` | Required | ID of the authenticated user who owns the data. Reads and writes are limited to this user. |
-
-```python
-from harnest.task import PostgresTaskStore
-
-store: PostgresTaskStore
-async with store.acquire(session_id=..., user_id=...):
-    ...
 ```
 
 </Accordion>

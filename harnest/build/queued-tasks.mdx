@@ -5,81 +5,65 @@ sidebarTitle: "Create a Task"
 description: "Define, defer, inspect, cancel, and await retryable application work."
 ---
 
-Use Tasks for work that should run independently of a model call, such as generating a report, processing an upload, or calling a slow service with retries. An Agent Tool decides when to queue the work. The task itself is not model-visible.
-
-Use an ordinary function call when the caller can do the work immediately and does not need queueing or recovery. See the [`harnest.task` API reference](/harnest/reference/api/task) for parameters, return types, and methods.
-
-| Call | Behavior |
-|---|---|
-| `await build_report(...)` | Runs an async task body as an ordinary local Python call |
-| `await build_report.defer(...)` | Commits queue work and returns [`TaskHandle`](/harnest/reference/api/task#taskhandle) |
-| `await handle.result()` | Returns a terminal result or suspends a durable tool |
+Queue work such as report generation when a tool needs retries or a delayed start. Calling the decorated function directly runs it inline.
 
 ## Configure storage
 
-By default, queued work stays in the serving process. Use `@durable.task` to replay completed steps for that job. Choose a persistent [durability store](/harnest/runtime/task-storage) before deploying if you need restart recovery. For a single host, return `SQLiteDurabilityStore(path)` from `@lifecycle.storage.durability`. For replicas, share a PostgreSQL or Redis provider and use shared session storage.
-
-Use `timeout` for the maximum duration of each attempt. Add `concurrency_key`, `concurrency_limit`, `rate_limit` or `priority` to [control task execution](/harnest/runtime/task-storage#control-task-execution). A marked task can release its worker slot with [durable waits](/harnest/runtime/durable-execution).
+Use `@task` for local jobs or `@durable.task` for replay. To survive a restart, choose a [persistent provider](/harnest/runtime/task-storage#choose-a-provider). Set [timeouts, concurrency, rate limits and priority](/harnest/runtime/task-storage#control-task-execution) on the task.
 
 ## Define and call a task
 
-From the agent root, create a compilable task starter:
-
-```bash
-harnest add task build-report
-```
-
-Use `--project <agent-root>` when running the command from elsewhere. The generated file is suitable when no other module imports the task; use the shared-library pattern below when tools also import it.
-
-When a tool needs the task callable, define it once in `lib/` and re-export it from `tasks/`. The following three files work together:
-
-<Steps>
-<Step title="Define the shared task">
+Run `harnest add task build-report` from the agent root to scaffold a standalone task. If a tool also imports the task, define it in `lib/` and re-export it from a same-named file in `tasks/`.
 
 ```python lib/report_tasks.py
-from harnest.task import task
+from harnest import durable
 
-@task(queue="reports", max_retries=3)
+@durable.task(queue="reports", max_retries=3)
 async def build_report(account_id: str) -> dict:
     """Build one account report."""
 
     return {"account_id": account_id, "status": "ready"}
 ```
 
-</Step>
-<Step title="Make the task discoverable">
-
 ```python tasks/build_report.py
 from harnest.lib.report_tasks import build_report
 ```
 
-</Step>
-<Step title="Queue work from an Agent Tool">
-
-```python tools/request_report.py
-from harnest.lib.report_tasks import build_report
-from harnest import durable
-
-@durable.tool
-async def request_report(account_id: str) -> dict:
-    """Queue a report and return it when ready."""
-
-    handle = await build_report.defer(account_id=account_id)
-    return await handle.result()
-```
-
-</Step>
-</Steps>
-
-If nothing imports the task, you can define it directly in `tasks/<name>.py`. The file must export exactly one same-named [`@task`](/harnest/reference/api/task#task) callable.
-
-Tasks can be synchronous or asynchronous. Give each task a docstring and accept JSON-safe arguments; its result must also be JSON-safe. See the [task parameter contracts](/harnest/reference/api/task#task-parameters) for signature restrictions.
+Sync and async tasks need a docstring and JSON-safe inputs and results. See [signature restrictions](/harnest/reference/api/task#task-parameters).
 
 ## Decide whether to wait
 
-For fire-and-forget work, defer the task and return its ID to the caller. Wait for its result when the agent needs the output to continue. An unfinished result requires an async [`@durable.tool`](/harnest/reference/api/durable#tool). Mark the task separately if its steps need replay.
+<Tabs>
+  <Tab title="Return the job ID">
+    ```python tools/request_report.py
+    from harnest.agent import tool
+    from harnest.lib.report_tasks import build_report
 
-The returned [`TaskHandle`](/harnest/reference/api/task#taskhandle) lets managed code inspect status, cancel work, and access its result. It belongs to the active compiled runtime; there is no public API to reconstruct or list handles by ID.
+    @tool
+    async def request_report(account_id: str) -> dict:
+        """Queue a report for later delivery."""
+        handle = await build_report.defer(account_id=account_id)
+        return {"job_id": handle.id}
+    ```
+  </Tab>
+  <Tab title="Wait for the result">
+    ```python tools/request_report.py
+    from harnest.lib.report_tasks import build_report
+    from harnest import durable
+
+    @durable.tool
+    async def request_report(account_id: str) -> dict:
+        """Queue a report and return it when ready."""
+
+        handle = await build_report.defer(account_id=account_id)
+        return await handle.result()
+    ```
+
+    An unfinished job requires an async `@durable.tool`. To resume the agent too, [declare a durable entrypoint](/harnest/runtime/durable-execution#choose-what-to-recover).
+  </Tab>
+</Tabs>
+
+Use the [`TaskHandle`](/harnest/reference/api/task#taskhandle) to check status or cancel work in the active runtime. A job ID alone cannot reconstruct a handle.
 
 ## Make retries safe
 
@@ -89,25 +73,9 @@ Inside a durable tool, Harnest derives a replay-stable submission key when you o
 
 ## Runtime requirements
 
-| Requirement | Behavior |
-|---|---|
-| Queue backend | Ordinary jobs use a local queue. Workers claim durable jobs with a lease in the [durability store](/harnest/runtime/task-storage), which defaults to memory. |
-| Installation | `harnest_postgres` and `harnest_redis` are bundled with Harnest; declare custom adapter dependencies in your project |
-| Database | Optional. Use SQLite for a single host or PostgreSQL or Redis for replicas. |
-| Payloads and results | JSON-safe values only |
-| Credentials | Resolved at execution; never serialized into task state |
-| Runtime principal | Permission names and invocation identity are persisted separately; the principal object and credentials are not |
-| Defer boundary | Available only while the compiled Harnest runtime is active |
+Set your provider’s environment variables before serving. Managed environments include the PostgreSQL and Redis drivers. Declare custom dependencies in your project and resolve credentials at execution time.
 
-Run these commands from your agent folder. If your storage configuration references environment variables, set them before serving.
-
-```bash
-harnest env sync .
-harnest test .
-harnest serve .
-```
-
-Queued execution requires an active compiled runtime. Calling `.defer()` outside it raises [`TaskUnavailableError`](/harnest/reference/api/task#taskunavailableerror). Call the task body directly for database-free unit tests.
+Calling `.defer()` outside an active compiled runtime raises [`TaskUnavailableError`](/harnest/reference/api/task#taskunavailableerror).
 
 ## Start a fresh agent session
 
@@ -134,13 +102,7 @@ Deferred tasks inherit user identity and public metadata. Fixed schedules use th
 
 When `.defer()` runs under an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals), Harnest stores only its permission names and reconstructs a fresh principal for each worker attempt. Agent calls made by the Task inherit that restriction unless trusted task code passes a narrower principal. A Task deferred without an active principal preserves compatibility behavior.
 
-Durable external waits return a typed `in_progress` response. Human approvals and client tools fail closed because their continuation is process-local after the task returns.
-
-<Warning>
-  An async `@durable.tool` can await an unfinished `handle.result()` locally. To resume on another replica, configure shared session storage and a persistent Harnest checkpointer.
-</Warning>
-
-See [Durable execution](/harnest/runtime/durable-execution) for cross-replica resume behavior.
+An agent invoked by a task can return `in_progress` for external work. Avoid approvals and client tools in unattended turns because the task has no connected client to answer them.
 
 ## Test Task behavior
 

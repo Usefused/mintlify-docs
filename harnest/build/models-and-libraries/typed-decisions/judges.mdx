@@ -42,7 +42,7 @@ async def check(draft):
 
 ## Assign the same check to your evaluator
 
-If your team scores final replies elsewhere, [register a store](/harnest/build/evaluations/online-evaluation#register-a-store) and save the routing judge's name and version. The route runs the judge once. This selector records a pending assignment without calling the judge again.
+To reuse the routing judge’s identity without running it again, [register a store](/harnest/build/evaluations/online-evaluation#register-a-store) and defer the checks.
 
 ```python lifecycle/quality.py
 from harnest import evals
@@ -57,29 +57,49 @@ def invoice(event: evals.Event):
     )
 ```
 
-The second metric, `helpfulness`, lives entirely in your evaluator. [Read the assignments](/harnest/build/evaluations/online-evaluation#assign-metrics-for-your-own-evaluator) from the store with `mode="defer"`. A [pack or CLI override](/harnest/build/evaluations/components#select-for-one-invocation) that changes the configured judge's version also changes the version saved with the response.
+[Read pending assignments](/harnest/build/evaluations/online-evaluation#assign-metrics-for-your-own-evaluator) from the store. Your evaluator supplies `helpfulness`. A [pack or CLI override](/harnest/build/evaluations/components#select-for-one-invocation) can change the saved judge version.
 
 ## Score final replies
 
-Register `Metric.from_judge(invoice_judge, threshold=1.0)` in your [online selector](/harnest/build/evaluations/online-evaluation#use-a-model-judge). Select `invoice_judge.name` and supply an explicit projection that approves the text. The metric inherits the judge's name and version. Pass the same metric to `evaluate_capture` for retained turns.
+<Tabs>
+  <Tab title="Online">
+    [Register the quality store](/harnest/build/evaluations/online-evaluation#register-a-store) and supply a [text projection](/harnest/build/evaluations/online-evaluation#use-a-model-judge) in `lib/privacy.py`.
 
-For an offline suite, expose the check as a custom metric. It evaluates the actual input and final response of each turn. Missing text leaves that turn unscored. Harnest averages scored turns.
+    ```python lifecycle/quality.py
+    from harnest import evals
+    from harnest.lib.billing import invoice_steps
+    from harnest.lib.privacy import project
 
-```python lib/metrics.py
-from harnest.evals import metric
-from harnest.lib.billing import invoice_steps as invoice_judge
+    @evals.online(
+        store="quality",
+        metrics=(evals.Metric.from_judge(invoice_steps, threshold=1.0),),
+        project=project,
+    )
+    def invoice_quality(event: evals.Event):
+        if event.evidence is not None:
+            return evals.evaluate(metrics=[invoice_steps.name], reason="invoice")
+    ```
+  </Tab>
+  <Tab title="Offline">
+    The judge receives each turn’s input and final reply. Missing text leaves the turn unscored.
 
-check_invoice = metric(invoice_judge)
-```
+    ```python lib/metrics.py
+    from harnest.evals import metric
+    from harnest.lib.billing import invoice_steps as invoice_judge
 
-```json tests/evals/test_config.json
-{
-  "criteria": {"invoice_steps": 1.0},
-  "customMetrics": {
-    "invoice_steps": {"codeConfig": {"name": "harnest.lib.metrics.check_invoice"}}
-  }
-}
-```
+    check_invoice = metric(invoice_judge)
+    ```
+
+    ```json tests/evals/test_config.json
+    {
+      "criteria": {"invoice_steps": 1.0},
+      "customMetrics": {
+        "invoice_steps": {"codeConfig": {"name": "harnest.lib.metrics.check_invoice"}}
+      }
+    }
+    ```
+  </Tab>
+</Tabs>
 
 ## Change the implementation
 

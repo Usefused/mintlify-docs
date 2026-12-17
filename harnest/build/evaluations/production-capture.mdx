@@ -5,11 +5,11 @@ sidebarTitle: "Production capture"
 description: "Choose which invocations and MCP calls to keep, select references and approved evidence, and write to your own store."
 ---
 
-Use the return value of an [online evaluation function](/harnest/build/evaluations/online-evaluation) to choose the references and evidence to store. Each function writes to the store on its decorator. Return `None` to skip an event.
+[Register a store](/harnest/build/evaluations/online-evaluation#register-a-store) named `quality`. Return only the fields your reviewer or evaluator needs.
 
 ## Select invocations
 
-[Register a store](/harnest/build/evaluations/online-evaluation#register-a-store) named `quality`. This example keeps references for tool failures so your evaluator can fetch the original trace later.
+Keep references to tool failures for later investigation. Enable raw session IDs only when your trace system requires them.
 
 ```python lifecycle/failures.py
 from harnest import evals
@@ -19,27 +19,22 @@ from harnest import evals
 def review_failures(event: evals.Event):
     if not event.tool_error:
         return None
-    return evals.defer(
-        metrics={"tool_accuracy": "2"},
+    return evals.capture(
         reason="tool_error",
-        capture={
-            "trace_id": event.trace_id,
-            "span_id": event.span_id,
-            "session_id": event.session_id,
-            "tool_calls": event.tool_calls,
-        },
+        trace_id=event.trace_id,
+        span_id=event.span_id,
+        session_id=event.session_id,
+        tool_calls=event.tool_calls,
     )
 ```
 
-Read the saved references in `row.capture` when [pulling pending assignments](/harnest/build/evaluations/online-evaluation#assign-metrics-for-your-own-evaluator). Trace and span IDs can be absent when tracing is unavailable. Authorize access to both the evaluation store and the systems those references point to.
+Read references from `row.capture`. Trace and span IDs depend on tracing. Restrict access to the store and the systems those IDs identify.
 
 ## Match MCP tools from a registry
 
-Use `@evals.on_tool_call` to receive a managed call's outcome without waiting for the final answer. Use `@evals.online` to examine all calls together after a turn. Both decorators observe actual executions, including calls through managed MCP Clients and calls from Agent Tools.
+Managed calls have an invocation-local `id` and an optional provider `framework_id`. Check `dispatched` before counting executions. Suspended calls have no terminal event yet.
 
-A call's `id` is unique within its invocation. Its optional `framework_id` identifies the provider's request. Check `dispatched` to distinguish attempted calls from calls sent to a tool. A suspended call does not trigger a terminal call event.
-
-When one gateway routes to many servers, a client name alone cannot establish which server handled a call. Register your catalog connector with `@lifecycle.storage.custom`. It needs async `start()` and `close()` methods and a synchronous `resolve(call)` method. This example assumes your application provides a catalog with an authoritative historical lookup.
+For a gateway with multiple servers, resolve the destination at the time of the call. Supply a catalog with async `start()` and `close()` methods and a synchronous historical lookup.
 
 ```python lifecycle/catalog.py
 from harnest import evals, lifecycle
@@ -71,56 +66,61 @@ def catalog():
 
 Keep the catalog current in your connector to pick up new routes without changing the deployed function. Return `None` for ambiguous bindings. The evaluation process resolves MCP calls before invoking your function. A successful match supplies `server_id`, `tool_id`, `registry_revision` and `labels`.
 
-### Check each call as it finishes
+Choose when to inspect calls labeled `payments.refund`.
 
-This function checks calls labeled `payments.refund`. It keeps every failure and samples 5% of successes. No server names appear in the evaluation rule.
+<Tabs>
+  <Tab title="Each call">
+    Keep failures and sample 5% of successful calls.
 
-```python lifecycle/payments.py
-from harnest import evals
-
-
-@evals.on_tool_call(store="quality", registry="catalog")
-def payment_tools(call: evals.ToolCall):
-    if not call.dispatched or "payments.refund" not in call.labels:
-        return None
-    if not call.failed and not call.sample(0.05):
-        return None
-    return evals.evaluate(
-        metrics=["tool_success"],
-        reason="refund",
-        capture={
-            "trace_id": call.trace_id,
-            "server_id": call.server_id,
-            "tool_id": call.tool_id,
-            "duration_ms": call.duration_ms,
-        },
-    )
-```
-
-Unresolved calls have no attributed server or tool ID. Harnest cannot observe calls made through an unmanaged SDK or infer a destination hidden behind a gateway. You can still match a managed call by its observed client, name or failure status.
-
-### Save specific calls from a turn
-
-Use `event.mcp_calls` to select matching calls across the whole response. When you save specific managed observations, the result counts those calls and any attached metrics score that subset. This example stores only refund calls and the trace reference.
-
-```python lifecycle/refunds.py
-from harnest import evals
+    ```python lifecycle/payments.py
+    from harnest import evals
 
 
-@evals.online(store="quality", registry="catalog")
-def refunds(event: evals.Event):
-    matches = [
-        call for call in event.mcp_calls
-        if call.dispatched and "payments.refund" in call.labels
-    ]
-    if not matches:
-        return None
-    return evals.capture(reason="refund", trace_id=event.trace_id, refunds=matches)
-```
+    @evals.on_tool_call(store="quality", registry="catalog")
+    def payment_tools(call: evals.ToolCall):
+        if not call.dispatched or "payments.refund" not in call.labels:
+            return None
+        if not call.failed and not call.sample(0.05):
+            return None
+        return evals.evaluate(
+            metrics=["tool_success"],
+            reason="refund",
+            capture={
+                "trace_id": call.trace_id,
+                "server_id": call.server_id,
+                "tool_id": call.tool_id,
+                "duration_ms": call.duration_ms,
+            },
+        )
+    ```
+  </Tab>
+  <Tab title="Whole turn">
+    Retain only matching observations. Attached metrics score that subset.
+
+    ```python lifecycle/refunds.py
+    from harnest import evals
+
+
+    @evals.online(store="quality", registry="catalog")
+    def refunds(event: evals.Event):
+        matches = [
+            call for call in event.mcp_calls
+            if call.dispatched and "payments.refund" in call.labels
+        ]
+        if not matches:
+            return None
+        return evals.capture(reason="refund", trace_id=event.trace_id, refunds=matches)
+    ```
+  </Tab>
+</Tabs>
+
+Unresolved calls lack server and tool IDs. You can still filter by client, name or failure. Calls outside managed tools are invisible to Harnest.
 
 ## Choose what content to keep
 
-Pass a `capture={...}` mapping to `evals.evaluate()` or `evals.defer()`. For capture alone, pass the same data as keyword arguments to `evals.capture()`. Choose field names that match your downstream evaluator. Use up to 32 named fields containing bounded scalars, mappings, sequences, structural tool records or projected evidence. Harnest omits unavailable references. The encoded capture is limited to 128 KiB. Keep scalar strings within 512 characters and pass original call and evidence objects from the event.
+Pass `capture={...}` to `evals.evaluate()` or `evals.defer()`. For `evals.capture()`, pass fields as keyword arguments. Harnest omits unavailable references.
+
+Keep captures within 32 fields and 128 KiB encoded. Scalar strings can contain up to 512 characters. Use the original call and evidence objects from the event.
 
 | Data | How to retain it |
 | --- | --- |
@@ -170,31 +170,16 @@ Your `save_evaluation` method can be synchronous or asynchronous. Return `None` 
 
 ## Store a conversation for later evaluation
 
-Use [a capture-only function](/harnest/build/evaluations/online-evaluation#save-conversations-in-your-database) with a conversation secret and structural tool activity. Install `harnest[postgres]` to use this PostgreSQL factory.
+For [grouped turns](/harnest/build/evaluations/online-evaluation#save-conversations-in-your-database), choose the reader that matches the retained fields.
 
-```python lifecycle/storage.py
-import os
+| Stored data | Reader |
+| --- | --- |
+| Conversation ID, structural tool calls and approved text | SQL `list()` and `conversation()`, or `LocalCaptureStore.list()` |
+| Detailed MCP observations, metadata or raw identity references | `await store.evaluations("support", mode="capture")` for the `support` agent |
 
-from harnest import lifecycle
-from harnest.evals import PostgresEvalStore
-
-
-@lifecycle.storage.custom("quality")
-def quality() -> PostgresEvalStore:
-    return PostgresEvalStore(
-        os.environ["QUALITY_DATABASE_URL"],
-        namespace="support-prod",
-        retention_days=30,
-    )
-```
-
-Use a separate namespace per deployment or tenant. The first startup provisions the tables and indexes. Set `setup_schema=False` after provisioning if your runtime role cannot create tables. For a single host, use `SQLiteEvalStore("/var/lib/support/quality.db", namespace="support-prod")` from the same module. Expired rows disappear from reads immediately and are pruned in batches on writes.
-
-The SQL stores expose `list()` and `conversation()` for capture-only turns containing structural tool activity, approved text and conversation IDs. When you also retain detailed MCP observations, metadata or raw trace, session or user references, read the result with `await store.evaluations("support", mode="capture")` for the `support` agent. [Read and score saved turns](/harnest/build/evaluations/online-evaluation#run-checks-on-a-saved-conversation) with `evaluate_capture` without calling the agent again. A capture-only store such as `LocalCaptureStore` accepts conversation IDs, structural tool calls and approved evidence. Use an evaluation result store or custom writer for detailed MCP observations and raw identity references.
+[Score saved turns](/harnest/build/evaluations/online-evaluation#run-checks-on-a-saved-conversation) without invoking the agent again.
 
 ## Control load and retention
-
-Set `sample_rate` on the decorator to reduce traffic before your function runs. To capture failures and a sample of other eligible calls, check permissions first and then use `call.failed or call.sample(0.01)`.
 
 For invocation capture, `event.capture_sample()` uses `HARNEST_EVAL_CAPTURE_SAMPLE_RATE` as a fallback when an explicit rule misses. Pass a rate to override the environment setting. Apply consent checks before sampling.
 

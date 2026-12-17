@@ -1,6 +1,20 @@
+## Online evaluation
+
+| Function | Input or effect |
+| --- | --- |
+| [`@evals.online`](#online) | One [`Event`](#event) per selected response |
+| [`@evals.on_tool_call`](#on_tool_call) | One [`ToolCall`](#toolcall) per selected managed call |
+| [`evals.evaluate`](#evaluate) | Run built-in checks or registered [`Metric`](#metric) scorers |
+| [`evals.defer`](#defer) | Assign versioned metrics to an external evaluator |
+| [`evals.capture`](#capture) | Retain selected fields without scoring |
+
+Return `None` to skip. See [store setup](/harnest/build/evaluations/online-evaluation#register-a-store) and [capture limits](/harnest/build/evaluations/production-capture#choose-what-content-to-keep).
+
 
 
 ## Metric return values
+
+These return types apply to [offline scorers](#metric) registered in `tests/evals/test_config.json`.
 
 | Return value | Scoring policy |
 |---|---|
@@ -23,11 +37,9 @@ def required_location_terms(
     expected: list[Invocation] | None,
     scenario: ConversationScenario | None,
 ) -> EvaluationResult:
-    """Signature only; see Create custom evals for the complete implementation."""
+    """Score required location terms across a conversation."""
     ...
 ```
-
-The evaluator calls the function with four positional values:
 
 | Argument | Value |
 |---|---|
@@ -58,15 +70,6 @@ Keep aggregate and per-turn scores consistent: the CLI gate compares the mean of
 For final-turn scoring, mark earlier rows `NOT_EVALUATED` and use the last turn’s score as the overall score. Entirely unscored metrics cannot pass. See the [walkthrough](/harnest/build/evaluations/create-custom-evals) for mean-of-turns scoring.
 
 ## EvalRunResult envelope
-
-The current contract is identified by:
-
-```json
-{
-  "apiVersion": "harnest.dev/v1alpha1",
-  "kind": "EvalRunResult"
-}
-```
 
 Branch consumers on `apiVersion`. The result schema is versioned independently from the installed ADK's nested case models.
 
@@ -137,20 +140,11 @@ The abbreviated empty invocation and session objects above stand in for complete
 
 ### Case diagnostics
 
-Each `evalCaseResults` item preserves:
-
-- Overall result, score, criterion, and details for every metric.
-- Per-invocation metric results.
-- Complete actual invocations and optional expected invocations.
-- User content, final responses, intermediate events, tool evidence, and applicable rubrics carried by those invocations.
-- Evaluator session ID, user ID, and session details, including state and recorded events.
-- Rubric scores and rationales in each metric's `details.rubricScores` when the evaluator supplies them.
-
-Statuses are lowercase names. `not_evaluated` means no score; the CLI averages scored turns only.
+Read `overallEvalMetricResults` for case scores and `evalMetricResultPerInvocation` for turn-level evidence. Treat saved results as sensitive. They can include user IDs, session state, messages, tool calls and rubric rationales.
 
 ### Infrastructure errors
 
-If evaluation has started and a provider, adapter, or evaluator raises an infrastructure error, Harnest emits or writes the partial result before reporting the original command failure. Its top-level error excerpt looks like this:
+A failure during evaluation can produce a partial result.
 
 ```json
 {

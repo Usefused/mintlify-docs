@@ -8,53 +8,60 @@ Call your agent through the same HTTP API whether it uses ADK or LangGraph. The 
 
 ## Send your first request
 
-From your agent folder, run `harnest serve .`. In another terminal:
+Run `harnest serve .` from the agent folder. Send a request from another terminal.
 
-```bash
-curl --fail-with-body -sS http://127.0.0.1:1907/responses \
-  -H 'Content-Type: application/json' \
-  -d '{"input":"Hello! What can you help me with?"}'
-```
+<Tabs>
+  <Tab title="New session">
+    ```bash
+    curl --fail-with-body -sS http://127.0.0.1:1907/responses \
+      -H 'Content-Type: application/json' \
+      -d '{"input":"Hello! What can you help me with?"}'
+    ```
 
-Read `outputText` and keep `sessionId` for follow-up turns. A session is created automatically. Send `input`; model configuration belongs on the agent.
+    Read `outputText` and keep `sessionId` for follow-up turns.
+  </Tab>
+  <Tab title="Continue a session">
+    ```bash
+    curl --fail-with-body -sS http://127.0.0.1:1907/responses \
+      -H 'Content-Type: application/json' \
+      -d '{"input":"Tell me more.","sessionId":"REPLACE_WITH_RETURNED_SESSION_ID"}'
+    ```
+  </Tab>
+  <Tab title="Stream events">
+    ```bash
+    curl --fail-with-body -sS -N http://127.0.0.1:1907/responses \
+      -H 'Content-Type: application/json' \
+      -d '{"input":"Hello!","stream":true}'
+    ```
 
-See [response request fields](/harnest/reference/http-api#response-request) for session reuse, streaming, metadata, and typed input.
+    `-N` disables curl’s output buffering.
+  </Tab>
+</Tabs>
 
-Continue the conversation, replacing the placeholder with the returned ID:
-
-```bash
-curl --fail-with-body -sS http://127.0.0.1:1907/responses \
-  -H 'Content-Type: application/json' \
-  -d '{"input":"Tell me more.","sessionId":"REPLACE_WITH_RETURNED_SESSION_ID"}'
-```
-
-For streaming, `-N` disables curl's output buffering:
-
-```bash
-curl --fail-with-body -sS -N http://127.0.0.1:1907/responses \
-  -H 'Content-Type: application/json' \
-  -d '{"input":"Hello!","stream":true}'
-```
-
-Inspect `status`, not just the HTTP status code. A response can be `completed`, `in_progress`, or `requires_action`; see [response recovery](#response-status-and-recovery) and [approvals and client tools](/harnest/runtime/serving/approvals-and-client-tools).
+Check the [response status](#response-status-and-recovery) before displaying the answer. A turn can pause for [approval or client input](/harnest/runtime/serving/approvals-and-client-tools).
 
 <Note>
-  These commands target a local agent without authentication. For a protected deployment, use the authentication configured by its owner; for bearer authentication, add `-H "Authorization: Bearer $HARNEST_TOKEN"`. Do not put credentials in `metadata`.
+  For bearer authentication, add `-H "Authorization: Bearer $HARNEST_TOKEN"`. Keep credentials out of [request metadata](/harnest/reference/http-api#response-request).
 </Note>
 
 ## Discover the API
 
-```bash
-curl --fail-with-body -sS http://127.0.0.1:1907/agent
-curl --fail-with-body -sS http://127.0.0.1:1907/openapi.json
-curl --fail-with-body -sS http://127.0.0.1:1907/openapi.yaml
-```
+Fetch [`/agent`](http://127.0.0.1:1907/agent) for enabled routes. Resolve relative schema URIs against the server address. For typed input, check `POST /responses` in [Swagger UI](http://127.0.0.1:1907/docs) or download the schema.
 
-Fetch `/agent` for enabled routes and schema resources. Resolve resource URIs against the server address. JSON and YAML describe the same API; check `POST /responses` and its input schema before generating requests for a typed agent.
+<Tabs>
+  <Tab title="JSON">
+    ```bash
+    curl --fail-with-body -sS http://127.0.0.1:1907/openapi.json -o openapi.json
+    ```
+  </Tab>
+  <Tab title="YAML">
+    ```bash
+    curl --fail-with-body -sS http://127.0.0.1:1907/openapi.yaml -o openapi.yaml
+    ```
+  </Tab>
+</Tabs>
 
-Startup prints Swagger and schema URLs. Save YAML with `curl --fail-with-body -sS http://127.0.0.1:1907/openapi.yaml -o openapi.yaml`.
-
-In [Swagger UI](http://127.0.0.1:1907/docs), open **Send a message to the agent → Try it out → Execute**. Authentication still applies. Set [`server.openapi: false`](/harnest/runtime/serving/server-configuration#hide-api-documentation) to hide documentation routes.
+Set [`server.openapi: false`](/harnest/runtime/serving/server-configuration#hide-api-documentation) to hide documentation routes.
 
 ## Endpoints
 
@@ -78,7 +85,7 @@ See [Agent2Agent (A2A)](/harnest/runtime/a2a) for discovery, Tasks, streaming, a
 
 <Tabs>
   <Tab title="JSON">
-    Send one request to `POST /responses` and receive one completed response.
+    Read `status` and `output` from the response body.
   </Tab>
   <Tab title="SSE">
     Set `"stream": true`. The stream starts with `response.created` and ends with `response.completed` or `error`.
@@ -96,13 +103,7 @@ See [Agent2Agent (A2A)](/harnest/runtime/a2a) for discovery, Tasks, streaming, a
 
     Harnest waits for managed model and tool cleanup, then sends `response.completed` with `status: "cancelled"`. Partial deltas are not reported as committed output, and the socket remains ready for another `response.create`.
 
-    When Harnest sends `approval.requested`, answer on the same socket:
-
-    ```json
-    {"type":"approval.decision","responseId":"resp_...","approvalId":"approval_...","decision":"approve"}
-    ```
-
-    Harnest sends `approval.resolved` before resumed output. The HTTP approval endpoint remains available for approval interfaces that do not own the socket.
+    [Decide an approval](/harnest/runtime/serving/approvals-and-client-tools#decide-an-approval) on the same socket or over HTTP. The socket receives `approval.resolved` before output resumes.
 
     <Note>Cancellation is cooperative. It does not undo tool or external side effects that already completed.</Note>
   </Tab>
@@ -110,23 +111,13 @@ See [Agent2Agent (A2A)](/harnest/runtime/a2a) for discovery, Tasks, streaming, a
 
 ## Response status and recovery
 
-Harnest records the latest status for every neutral JSON, SSE, and WebSocket response. Use the server-issued response ID and the same session ID:
+Use the [response lookup](/harnest/runtime/durable-execution#poll-a-response) for JSON, SSE or WebSocket requests. The server returns `404` if the authenticated user or session differs from the original invocation.
 
-```http
-GET /responses/resp_...?sessionId=session_...
-```
-
-The authenticated user and session must both match the original invocation. Harnest returns `404` for a missing or mismatched scope so callers cannot probe another user's response IDs.
-
-With an in-memory store, receipts last for the serving process. A persistent Harnest checkpointer preserves terminal responses across restarts. A [persistent store with leases](/harnest/runtime/task-storage#implement-a-provider) also lets managed runs recover pending approvals and ordinary client tool requests. Private client input requires the original process.
-
-For a disconnected SSE client, [reconnect after the last sequence](/harnest/runtime/durable-execution#reconnect-to-a-stream) to read missed events.
+To poll or [replay events](/harnest/runtime/durable-execution#reconnect-to-a-stream) across processes, use a durable entrypoint with shared persistent storage. [Recover pending actions](/harnest/runtime/serving/approvals-and-client-tools#recover-a-response) from the original response. Private client input always requires the original process.
 
 Advanced mode keeps the same API where Harnest owns the neutral transport. Recovery is best effort when your application replaces the graph, checkpointer, transport, or tool wiring; Harnest leaves those user-owned boundaries alone.
 
-All modes use the same portable activity contract. JSON returns these items in `output`. SSE and WebSocket use the corresponding `response.*` frames.
-
-JSON, SSE, and WebSocket expose the same [portable activity types](/harnest/reference/http-api#activity-frames). [Output policy](/harnest/runtime/lifecycle/output-policy) controls which optional events callers receive.
+JSON carries [activity](/harnest/reference/http-api#activity-frames) in `output`. SSE and WebSocket deliver `response.*` frames. [Output policy](/harnest/runtime/lifecycle/output-policy) controls which events reach callers.
 
 <CodeGroup>
 
@@ -149,7 +140,7 @@ JSON, SSE, and WebSocket expose the same [portable activity types](/harnest/refe
 ]
 ```
 
-```json Stream frames
+```jsonl Stream frames
 {"type":"response.agent_activity","sequence":1,"responseId":"resp_123","sessionId":"session_123","agent":"researcher","activity":"started"}
 {"type":"response.thinking.delta","sequence":2,"responseId":"resp_123","sessionId":"session_123","agent":"researcher","delta":"Check the constraints"}
 {"type":"response.agent_metadata","sequence":3,"responseId":"resp_123","sessionId":"session_123","agent":"researcher","framework":"langgraph","model":"provider-model","finishReason":"stop","usage":{"inputTokens":42,"outputTokens":9,"totalTokens":51}}
@@ -157,20 +148,9 @@ JSON, SSE, and WebSocket expose the same [portable activity types](/harnest/refe
 
 </CodeGroup>
 
-Optional reasoning, decision, and metadata events follow [Output policy](/harnest/runtime/lifecycle/output-policy). See [activity payloads](/harnest/reference/http-api#activity-payloads) for fields and transport encoding.
+[Raw metadata](/harnest/runtime/lifecycle/output-policy#choose-agent-metadata) can persist in durable output. Native fields in structured output use the `adk` or `langgraph` namespace. See [activity payloads](/harnest/reference/http-api#activity-payloads).
 
-By default Harnest omits native metadata fields. Configure
-`OutputPolicy(agent_metadata=AgentMetadataMode.RAW)` to add a `raw` mapping to each metadata
-event. See [Output policy](/harnest/runtime/lifecycle/output-policy) for the ADK
-and LangGraph namespaces and the disclosure warning.
-
-Checkpointed completion output includes normalized metadata. Raw metadata persists only with the explicit output-policy opt-in.
-
-Native metadata that you explicitly declare in a structured output remains namespaced under `adk` or `langgraph`. Treat that metadata as framework-specific rather than part of the portable activity contract.
-
-A run waiting on a timer, named signal, external workflow or queued task returns `status: in_progress`. Poll the response ID with the same authenticated user and session until it is `completed` or `failed`. See [Durable execution](/harnest/runtime/durable-execution).
-
-Typed input, output, and media use the same contract in every mode. See [Accept multimodal data](/harnest/build/models-and-libraries/typed-multimodal-contracts).
+See [multimodal contracts](/harnest/build/models-and-libraries/typed-multimodal-contracts) for typed input, output and media.
 
 ## Collect feedback on an answer
 

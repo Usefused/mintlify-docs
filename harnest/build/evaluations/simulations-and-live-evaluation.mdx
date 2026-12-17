@@ -1,7 +1,7 @@
 ---
 icon: "flask"
-title: "Simulations and live evaluation"
-sidebarTitle: "Simulations & live"
+title: "Simulations and live inference"
+sidebarTitle: "Simulations & live inference"
 description: "Evaluate generated text or audio user turns and run ADK agents through bidirectional live inference."
 ---
 
@@ -34,89 +34,88 @@ Text scenarios work with ADK and LangGraph. Audio simulation and `liveModelConfi
 
 Write the plan as observable user intent. Include completion conditions, allowed follow-ups, and actions the simulator must avoid. The simulator receives conversation history on each turn.
 
-## Configure text simulation
+## Configure the simulator
 
-```json tests/evals/test_config.json
-{
-  "criteria": {
-    "per_turn_user_simulator_quality_v1": {
-      "threshold": 0.8,
-      "stopSignal": "</finished>",
-      "judgeModelOptions": {
-        "numSamples": 1
+<Tabs>
+  <Tab title="Text">
+    ```json tests/evals/test_config.json
+    {
+      "criteria": {
+        "per_turn_user_simulator_quality_v1": {
+          "threshold": 0.8,
+          "stopSignal": "</finished>",
+          "judgeModelOptions": {
+            "numSamples": 1
+          }
+        }
+      },
+      "userSimulatorConfig": {
+        "type": "llm_backed",
+        "maxAllowedInvocations": 4,
+        "includeFunctionCalls": true
       }
     }
-  },
-  "userSimulatorConfig": {
-    "type": "llm_backed",
-    "maxAllowedInvocations": 4,
-    "includeFunctionCalls": true
-  }
-}
-```
+    ```
 
-| Property | Default | Purpose |
-|---|---:|---|
-| `type` | Legacy fallback is `llm_backed` | Selects the simulator; write it explicitly |
-| `model` | Configured `OPENAI_MODEL` | Generates subsequent user turns; an explicit ADK model ID overrides the shared model |
-| `modelConfiguration` | ADK default generation config | Google GenAI generation options for the simulator |
-| `maxAllowedInvocations` | `20` | Stops a runaway conversation; includes the fixed starting prompt |
-| `includeFunctionCalls` | `false` | Includes tool calls and responses in history shown to the simulator |
-| `customInstructions` | ADK's built-in prompt | Replaces the simulator prompt template |
+    | Property | Default | Purpose |
+    |---|---:|---|
+    | `type` | Legacy fallback is `llm_backed` | Selects the simulator; write it explicitly |
+    | `model` | Configured `OPENAI_MODEL` | Generates subsequent user turns; an explicit ADK model ID overrides the shared model |
+    | `modelConfiguration` | ADK default generation config | Google GenAI generation options for the simulator |
+    | `maxAllowedInvocations` | `20` | Stops a runaway conversation; includes the fixed starting prompt |
+    | `includeFunctionCalls` | `false` | Includes tool calls and responses in history shown to the simulator |
+    | `customInstructions` | ADK's built-in prompt | Replaces the simulator prompt template |
 
-A custom instruction template must contain `{{ stop_signal }}`, `{{ conversation_plan }}`, and `{{ conversation_history }}`. Include `{{ persona }}` if the scenario uses a user persona. Harnest validates this through ADK before running the eval.
+    A custom instruction template must contain `{{ stop_signal }}`, `{{ conversation_plan }}`, and `{{ conversation_history }}`. Include `{{ persona }}` if the scenario uses a user persona. Harnest validates this through ADK before running the eval.
 
-An explicit `userSimulatorConfig.model` overrides `OPENAI_MODEL`. Otherwise, simulators use the shared model configuration, even when `userSimulatorConfig` is omitted. Compatible agent transports are reused; native providers need their own credentials.
+    An explicit `userSimulatorConfig.model` overrides `OPENAI_MODEL`. Otherwise, simulators use the shared model configuration, even when `userSimulatorConfig` is omitted. Compatible agent transports are reused; native providers need their own credentials.
 
-`per_turn_user_simulator_quality_v1` is optional, but it is the metric designed to verify that generated user messages followed the scenario. Its `stopSignal` should match the simulator stop signal; `</finished>` is the shared default.
+    `per_turn_user_simulator_quality_v1` is optional, but it is the metric designed to verify that generated user messages followed the scenario. Its `stopSignal` should match the simulator stop signal; `</finished>` is the shared default.
+  </Tab>
+  <Tab title="Audio (ADK)">
+    The `llm_audio` simulator synthesizes speech from each generated turn.
+
+    ```json tests/evals/test_config.json
+    {
+      "criteria": {
+        "per_turn_user_simulator_quality_v1": {
+          "threshold": 0.8,
+          "stopSignal": "</finished>",
+          "judgeModelOptions": {
+            "numSamples": 1
+          }
+        }
+      },
+      "userSimulatorConfig": {
+        "type": "llm_audio",
+        "maxAllowedInvocations": 4,
+        "audioModel": "cloud_tts",
+        "audioModelConfiguration": {
+          "speechConfig": {
+            "voiceConfig": {
+              "prebuiltVoiceConfig": {"voiceName": "en-US-Studio-O"}
+            },
+            "languageCode": "en-US"
+          }
+        },
+        "includeTextWithAudio": true
+      }
+    }
+    ```
+
+    | Property | Default | Purpose |
+    |---|---:|---|
+    | `audioModel` | `cloud_tts` | Google Cloud TTS adapter or another audio model ID resolved by ADK |
+    | `audioModelConfiguration` | US English Studio voice | Voice and response modality configuration |
+    | `includeTextWithAudio` | `true` | Emits text next to the synthesized audio part |
+
+    `cloud_tts` uses Application Default Credentials. `GOOGLE_CLOUD_PROJECT` is used as its quota project when present. If you select a native model such as a Gemini TTS model, provide that model provider's credentials and set its response modalities to audio.
+  </Tab>
+</Tabs>
 
 <Warning>
-  Set a finite `maxAllowedInvocations`. ADK accepts `-1` for no limit, but an agent and simulator can otherwise continue indefinitely and spend unbounded model capacity.
+  Set a finite `maxAllowedInvocations` to bound model costs. ADK accepts `-1` for unlimited turns.
 </Warning>
-
-## Configure audio simulation
-
-ADK 2.8 also exposes the `llm_audio` simulator. It first generates a text turn, then synthesizes audio through `audioModel`.
-
-```json tests/evals/test_config.json
-{
-  "criteria": {
-    "per_turn_user_simulator_quality_v1": {
-      "threshold": 0.8,
-      "stopSignal": "</finished>",
-      "judgeModelOptions": {
-        "numSamples": 1
-      }
-    }
-  },
-  "userSimulatorConfig": {
-    "type": "llm_audio",
-    "maxAllowedInvocations": 4,
-    "audioModel": "cloud_tts",
-    "audioModelConfiguration": {
-      "speechConfig": {
-        "voiceConfig": {
-          "prebuiltVoiceConfig": {"voiceName": "en-US-Studio-O"}
-        },
-        "languageCode": "en-US"
-      }
-    },
-    "includeTextWithAudio": true
-  }
-}
-```
-
-| Property | Default | Purpose |
-|---|---:|---|
-| `audioModel` | `cloud_tts` | Google Cloud TTS adapter or another audio model ID resolved by ADK |
-| `audioModelConfiguration` | US English Studio voice | Voice and response modality configuration |
-| `includeTextWithAudio` | `true` | Emits text next to the synthesized audio part |
-
-`cloud_tts` uses Application Default Credentials. `GOOGLE_CLOUD_PROJECT` is used as its quota project when present. If you select a native model such as a Gemini TTS model, provide that model provider's credentials and set its response modalities to audio.
-
-<Note>
-  Harnest passes audio simulation through to native ADK evaluation. LangGraph evaluation rejects the resulting non-text user content even when `includeTextWithAudio` is true, so it cannot silently score a text-only projection of an audio test.
-</Note>
 
 ## Select ADK live inference
 

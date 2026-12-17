@@ -5,9 +5,7 @@ sidebarTitle: "Custom metrics"
 description: "Use Harnest scoring helpers or native ADK metrics to evaluate agents with your own rules and hosted services."
 ---
 
-Use a custom metric for rules that built-in scoring cannot express. This page integrates a scoring service; [Create custom evals](/harnest/build/evaluations/create-custom-evals) provides a complete local scorer, test cases, and unit tests.
-
-Custom metrics work with both ADK and LangGraph.
+Score offline cases with a [local rule](/harnest/build/evaluations/create-custom-evals) or a hosted service. For production traffic, use [`evals.Metric`](/harnest/build/evaluations/online-evaluation#choose-responses-in-python).
 
 ## Reuse a judge
 
@@ -15,13 +13,11 @@ If you already use a [judge](/harnest/build/models-and-libraries/typed-decisions
 
 ## Harnest scoring helper
 
-Create a bare scorer with `harnest add eval company-quality --metric custom`. It creates `lib/company_quality.py` without changing evaluation config. Implement the stub before registering it below.
+Run `harnest add eval company-quality --metric custom` and add `httpx` to your dependencies. Set `EVAL_SERVICE_URL` and `EVAL_SERVICE_TOKEN` for a service that returns `{"score": 0.9, "reason": "All required facts are present"}`.
 
-Use [`@metric`](/harnest/reference/api/evals#metric) for sync or async scoring functions. Native ADK scorers still work without the decorator and can share the same configuration.
+Replace the generated stub with a sync or async [scorer](/harnest/reference/api/evals#metric).
 
-Add `httpx` to your dependencies and set `EVAL_SERVICE_URL` and `EVAL_SERVICE_TOKEN`. This example expects `{"score": 0.9, "reason": "All required facts are present"}`; adapt the payload to your service.
-
-```python lib/company_evals.py
+```python lib/company_quality.py
 import os
 import httpx
 from harnest.evals import MetricContext, MetricScore, metric
@@ -48,92 +44,57 @@ async def company_quality(context: MetricContext) -> MetricScore:
     return MetricScore(score=verdict["score"], evidence=verdict.get("reason"))
 ```
 
-```json tests/evals/test_config.json
-{
-  "criteria": {"company_quality": 0.85},
-  "customMetrics": {
-    "company_quality": {
-      "codeConfig": {"name": "harnest.lib.company_evals.company_quality"}
-    }
-  }
-}
-```
-
-```bash
-harnest test ./my-agent --evals --eval-output artifacts/eval-results.json
-```
-
-[`MetricContext`](/harnest/reference/api/evals#metriccontext) provides native ADK `metric`, `actual` and optional `expected` invocation tuples, optional `scenario`, and the configured `threshold`.
-
-Choose a [MetricScore return policy](/harnest/reference/api/evals#metric-return-values): one conversation score, one score per turn, or an explicitly unscored result.
-
-Scores pass at or above the threshold. Use finite numbers; declare ranges outside `0–1` with `metricInfo`. Invalid results and service errors fail the evaluation.
-
-Evidence is saved as ADK rubric rationale in the result JSON. Use the CLI for CI; the playground only scores the final turn.
-
-## Use a native ADK scorer
-
-Use the [native scorer contract](/harnest/reference/api/evals#native-scorer-contract) when an existing evaluator needs direct ADK inputs or result control. Both sync and async scorers are supported; use async I/O for network scoring. Actual and expected turn counts can differ, and simulations may have no golden response.
-
-Keep aggregate and turn-level scores consistent. The [native result contract](/harnest/reference/api/evals#native-result-contract) explains per-turn rows and unevaluated results; the [custom evaluation walkthrough](/harnest/build/evaluations/create-custom-evals) shows a complete implementation.
+[`MetricContext`](/harnest/reference/api/evals#metriccontext) includes the threshold and scenario. Simulations can omit expected turns, and turn counts can differ. Return a [conversation score, turn scores or an unscored result](/harnest/reference/api/evals#metric-return-values). ADK saves evidence as rubric rationale.
 
 ## Register the function
 
-Use the same name under `criteria` and `customMetrics`. Authored root `lib/` modules compile below `harnest.lib`, so `lib/eval_metrics.py` becomes `harnest.lib.eval_metrics` during evaluation.
+Use the compiled import path under `harnest.lib`. Match the threshold to the service’s scale. `metricInfo` describes the range without converting scores.
 
-```json tests/evals/test_config.json
-{
-  "criteria": {
-    "required_location_terms": 1.0
-  },
-  "customMetrics": {
-    "required_location_terms": {
-      "description": "Every answer contains Paris and France.",
-      "codeConfig": {
-        "name": "harnest.lib.eval_metrics.required_location_terms"
+<Tabs>
+  <Tab title="0–1">
+    ```json tests/evals/test_config.json
+    {
+      "criteria": {"company_quality": 0.85},
+      "customMetrics": {
+        "company_quality": {
+          "codeConfig": {"name": "harnest.lib.company_quality.company_quality"}
+        }
       }
     }
-  }
-}
-```
-
-Scores default to a `0–1` range. Set `metricInfo` for another range; it describes scores without rescaling them.
-
-```json
-{
-  "customMetrics": {
-    "required_location_terms": {
-      "codeConfig": {
-        "name": "harnest.lib.eval_metrics.required_location_terms"
-      },
-      "metricInfo": {
-        "metricName": "required_location_terms",
-        "description": "Product-specific verification score.",
-        "metricValueInfo": {
-          "interval": {
-            "minValue": 0.0,
-            "maxValue": 1.0
+    ```
+  </Tab>
+  <Tab title="0–100">
+    ```json tests/evals/test_config.json
+    {
+      "criteria": {"company_quality": 85.0},
+      "customMetrics": {
+        "company_quality": {
+          "codeConfig": {"name": "harnest.lib.company_quality.company_quality"},
+          "metricInfo": {
+            "metricName": "company_quality",
+            "description": "Percentage of required facts present.",
+            "metricValueInfo": {"interval": {"minValue": 0.0, "maxValue": 100.0}}
           }
         }
       }
     }
-  }
-}
-```
-
-ADK replaces `metricInfo.metricName` with the owning `customMetrics` map key when registering the metric. Keep the two names identical in authored JSON for clarity.
-
-## Design a reliable metric
-
-- Make the function deterministic unless model judgment is essential.
-- Read the threshold from `metric.criterion` so configuration remains the source of truth.
-- Return `NOT_EVALUATED` with no score when evidence is genuinely unavailable; do not silently pass. A known violation, such as a missing required answer, can instead receive an explicit failing score.
-- Preserve actual and expected invocations in per-turn results so failures remain diagnosable.
-- Keep network calls explicit and separately authenticated. Harnest's transport sharing applies to declared judge and simulator models, not arbitrary SDK calls inside a custom function. Your function must configure and clean up any clients it creates. It can read the same process environment as the agent; it should never return credentials in diagnostic evidence.
+    ```
+  </Tab>
+</Tabs>
 
 <Warning>
-  A custom metric is trusted application code. Harnest imports and executes the configured function. Do not run an eval configuration or agent repository from an untrusted source.
+  Run trusted configurations only. Scorers execute with access to the agent’s environment. Keep credentials out of diagnostic evidence.
 </Warning>
+
+```bash
+harnest test . --evals --eval-output artifacts/eval-results.json
+```
+
+Service errors and invalid scores fail the evaluation. Return an unscored result only when evidence is missing. A known violation should receive a failing score.
+
+## Use a native ADK scorer
+
+For direct control over [ADK inputs](/harnest/reference/api/evals#native-scorer-contract) and [result rows](/harnest/reference/api/evals#native-result-contract), register a native function without the decorator. Read the threshold from `metric.criterion` and preserve the invocation evidence in each row.
 
 ## Troubleshoot registration
 
