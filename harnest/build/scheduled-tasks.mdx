@@ -1,91 +1,106 @@
 ---
 icon: "clock"
-title: "Cron schedules"
-sidebarTitle: "Cron schedules"
-description: "Run recurring application work on a fixed UTC schedule."
+title: "Run work on a schedule"
+sidebarTitle: "Fixed schedules"
+description: "Do something every night, or every weekday at nine."
 ---
 
-Use a fixed UTC schedule for recurring application work. For user-controlled timing, choose [dynamic schedules](/harnest/build/dynamic-schedules). For a single future run, [delay a task](/harnest/build/queued-tasks#make-retries-safe).
+Use a fixed schedule for work that happens at the same time for everyone: a clean-up each night, or a report every weekday morning. You write it in the code, and it starts when you deploy.
 
-## Declare a schedule
+If each user picks their own time, use [user-created schedules](/harnest/build/dynamic-schedules). To run something once, later, [delay a task](/harnest/build/queued-tasks#do-it-later).
 
-Run `harnest add cron daily-report --schedule "0 9 * * 1-5"` from the agent root. Omit `--schedule` for daily execution at 09:00 UTC.
+## Example
 
-<Tabs>
-  <Tab title="Local">
-    ```python cron/daily_report.py
-    from harnest.cron import cron
-
-    @cron(
-        "0 9 * * 1-5",
-        arguments={"account_id": "acct_123"},
-        queue="reports",
-        max_retries=3,
-    )
-    async def daily_report(account_id: str) -> dict:
-        """Build one account report on the reports queue."""
-
-        return {"account_id": account_id, "status": "ready"}
-    ```
-  </Tab>
-  <Tab title="Recoverable">
-    ```python cron/daily_report.py
-    from harnest import durable
-
-    @durable.cron(
-        "0 9 * * 1-5",
-        arguments={"account_id": "acct_123"},
-        queue="reports",
-        max_retries=3,
-    )
-    async def daily_report(account_id: str) -> dict:
-        """Build one account report on the reports queue."""
-
-        return {"account_id": account_id, "status": "ready"}
-    ```
-
-    Use a [persistent provider](/harnest/runtime/task-storage) to keep the schedule cursor and queued occurrences across restarts.
-  </Tab>
-</Tabs>
-
-Export one function per `cron/<name>.py` with a matching name and docstring. Both sync and async functions accept JSON-safe keyword arguments. The decorator creates the queued task automatically. Harnest ignores files starting with `_` or `.`.
-
-## Reuse an existing Task
-
-Use [`Cron`](/harnest/reference/api/cron#cron) to schedule a [shared task](/harnest/build/queued-tasks#define-and-call-a-task).
+```bash
+harnest add cron daily-report --schedule "0 9 * * 1-5"
+```
 
 ```python cron/daily_report.py
+from harnest.cron import cron
+
+
+@cron("0 9 * * 1-5", max_retries=3)
+async def daily_report() -> dict:
+    """Build the report that the sales team reads in the morning."""
+    return {"status": "ready"}
+```
+
+The function has the same name as the file, and needs a docstring. Each time, it runs as a [background task](/harnest/build/queued-tasks), with its retries. So it should do no harm if it runs twice.
+
+## Write the time
+
+The five parts are minute, hour, day of the month, month, and day of the week:
+
+| Expression | When |
+|---|---|
+| `0 9 * * 1-5` | Every weekday at 9:00 |
+| `30 2 * * *` | Every day at 2:30 |
+| `*/15 * * * *` | Every 15 minutes |
+| `0 8 1 * *` | On the first day of each month at 8:00 |
+
+<Warning>
+  All times are in UTC. 9:00 UTC is 9:00 in London in winter and 10:00 in summer. Harnest does not adjust for this. If the local time matters, change the schedule when the clocks change, or run the job every hour and let the function check the time.
+</Warning>
+
+## Make it dependable
+
+With `@cron`, the schedule lives in one server's memory. If the server is down at nine, that day's report is not built. And with three servers, you get three reports.
+
+`@durable.cron` with a [shared database](/harnest/runtime/task-storage) solves both. All servers see the same schedule, and one of them does the work:
+
+```python cron/daily_report.py
+from harnest import durable
+
+
+@durable.cron("0 9 * * 1-5", max_retries=3)
+async def daily_report() -> dict:
+    """Build the report that the sales team reads in the morning."""
+    return {"status": "ready"}
+```
+
+Schedules run only while `harnest serve` is running.
+
+## Schedule a task you already have
+
+If a tool uses the same work, write the [task](/harnest/build/queued-tasks#example) once and schedule it:
+
+<CodeGroup>
+
+```python cron/monthly_report.py
 from harnest import cron
 from harnest.lib.report_tasks import build_report
 
-daily_report = cron.Cron(
-    "0 9 * * 1-5",
+monthly_report = cron.Cron(
+    "0 8 1 * *",
     task=build_report,
     arguments={"account_id": "acct_123"},
 )
 ```
 
-## Migrate an existing Cron declaration
+```python lib/report_tasks.py
+from harnest.task import task
 
-Keep `Cron(..., task=...)` for shared work. To move a dedicated task into a decorated function, use `harnest upgrade .` to locate candidates under **Optional migrations**. Conversion is manual.
 
-1. Check for callers, queued work and dynamic jobs that depend on the task.
-2. Move dedicated work into a [same-named cron function](#declare-a-schedule). Preserve the expression, arguments, queue, retries and recovery settings. The decorator creates its own task.
-3. Drain old workers before deploying. A replacement fixed schedule starts from deployment time with a new task identity. Existing dynamic jobs keep their original target. To move one, cancel or pause it and create a replacement with a new key.
-4. Run `harnest test .` and check the next occurrence. Remove the original task only after its callers and jobs have finished.
+@task(queue="reports", max_retries=3)
+async def build_report(account_id: str) -> dict:
+    """Build the monthly report of an account."""
+    return {"account_id": account_id, "file": f"reports/{account_id}.pdf"}
+```
 
-## Run the scheduler
+```python tasks/build_report.py
+from harnest.lib.report_tasks import build_report
+```
 
-Run `harnest serve .` continuously. `harnest run` leaves the scheduler inactive. To coordinate replicas, use `@durable.cron` with a shared provider. Each process runs local schedules independently.
+</CodeGroup>
 
-## Plan for retries and permissions
+To run it for several accounts, use one file for each, or write a function that starts a task for every account with `defer`.
 
-Schedules use five cron fields and **UTC only**. Account for daylight-saving changes if your users expect a fixed local time.
+## Who does the work?
 
-A scheduled occurrence queues a Task, and workers may retry it. Make the task's effects idempotent even though the shared provider atomically commits each occurrence. See [Make retries safe](/harnest/build/queued-tasks#make-retries-safe).
+There is no user behind a fixed schedule. It runs as Harnest's own automation user. If it asks the agent something, and the agent has tools with [restricted access](/harnest/runtime/agent-runtime-principals), give it a service identity with exactly the permissions it needs.
 
-Fixed schedules run with Harnest's automation identity. If a scheduled task invokes an agent that needs governed tools or MCP operations, supply an explicit [service principal](/harnest/runtime/agent-runtime-principals).
+## Change or stop it
 
-## Change a schedule
+A fixed schedule belongs to the code. Change the file and deploy. It cannot be paused while the agent runs.
 
-Edit the application declaration and deploy it through your normal workflow. A fixed [`Cron`](/harnest/reference/api/cron#cron) declaration has no runtime pause or cancel methods. For user-controlled schedules, create a [`CronJob`](/harnest/reference/api/cron#cronjob) through the [dynamic schedule API](/harnest/build/dynamic-schedules).
+If you replace an old `Cron(..., task=...)` with a decorated function, it counts as a new schedule. Let the old workers finish before you deploy. `harnest upgrade .` lists the places where this would make the code simpler, under **Optional migrations**.

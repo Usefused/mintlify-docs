@@ -19,7 +19,7 @@ These attributes are resolved at runtime rather than stored as module globals. U
 | `context.skills` | [`SkillAccess`](/harnest/reference/api/skills#skillaccess): current agent's skills. |
 | `context.decisions` | [`DecisionContext`](/harnest/reference/api/decisions#decisioncontext): registered typed decisions. |
 
-Identity properties such as `context.user_id`, `context.session_id`, and `context.invocation_id` read from the active `AgentContext`. See [Agent runtime principals](/harnest/runtime/agent-runtime-principals) for authorization and [Tasks](/harnest/build/queued-tasks#start-a-fresh-agent-session) for task-initiated agent calls.
+Identity properties such as `context.user_id`, `context.session_id`, and `context.invocation_id` read from the active `AgentContext`. See [Agent runtime principals](/harnest/runtime/agent-runtime-principals) for authorization and [Tasks](/harnest/build/queued-tasks#let-a-task-talk-to-the-agent) for task-initiated agent calls.
 
 ## Memory operations
 

@@ -1,75 +1,96 @@
 ---
 icon: "boxes-stacked"
-title: "Application resources"
-sidebarTitle: "App resources"
-description: "Start dependencies once, publish them to agent code, and close them safely."
+title: "Share a connection between tools"
+sidebarTitle: "Shared resources"
+description: "Open a client once when the server starts, use it everywhere, and close it at the end."
 ---
 
-Use lifecycle resources for database pools, service clients, caches, and other application-owned dependencies.
+Say that four tools call your catalog service. If each one opens a new connection for every call, the agent is slow, and the service may refuse you when many users are active. Open one client when the server starts, and let all tools use it.
 
-From the agent root, create an invocation-scoped provider starter:
+In Harnest, this is called a resource.
 
-```bash
-harnest add context catalog
-```
+## Example
 
-Use `--project <agent-root>` when running the command from elsewhere. Add [`@lifecycle.resource`](/harnest/reference/api/lifecycle#resource) when the value should be created once for the application instead of once per invocation.
+<CodeGroup>
 
-```python
+```python lifecycle/catalog.py
+import os
+
+import httpx
+
 from harnest import context, lifecycle
-from harnest.lib.catalog import CatalogClient
+
 
 @lifecycle.resource
 @context.provider("catalog")
 async def catalog():
-    client = CatalogClient()
+    client = httpx.AsyncClient(
+        base_url=os.environ.get("CATALOG_URL", "https://catalog.example.com"),
+        timeout=10,
+    )
     try:
         yield client
     finally:
-        await client.close()
+        await client.aclose()
 ```
 
-## Resource properties
+```python tools/search_catalog.py
+import httpx
 
-| Decorator | Lifetime | Visible to agent code? |
-|---|---|---:|
-| `@lifecycle.resource` | Application | No |
-| Both decorators | Application | Yes |
-| [`@context.provider("name")`](/harnest/reference/api/context#provider) | Invocation | Yes |
+from harnest import context
+from harnest.agent import tool
 
-Harnest starts application resources by ascending `order`, then source location, and closes them in reverse order.
 
-## Read a resource
+@tool
+async def search_catalog(query: str) -> list[dict]:
+    """Search the product catalog."""
+    client = context.resource("catalog", httpx.AsyncClient)
+    response = await client.get("/products", params={"q": query})
+    response.raise_for_status()
+    return response.json()
+```
 
-```python
+</CodeGroup>
+
+What comes before `yield` runs once, when the server starts. What comes after runs when it stops. If the first part fails, the server does not start, so you notice at once.
+
+Passing the class to `context.resource` is optional. It gives you completion in your editor, and an error if the object has the wrong type.
+
+## Two decorators, two meanings
+
+| You write | The object is created | Tools can get it |
+|---|---|---|
+| `@lifecycle.resource` and `@context.provider("name")` | Once, for the whole server | Yes |
+| Only `@context.provider("name")` | For each request | Yes |
+| Only `@lifecycle.resource` | Once | No. For something that only has to run, such as a background refresh |
+
+An object for each request is useful when it depends on the user:
+
+```python lifecycle/customer.py
 from harnest import context
 
-def search_catalog(query: str):
-    catalog = context.resource("catalog")
-    return catalog.search(query)
+
+@context.provider("customer")
+async def customer():
+    return {"id": context.user_id, "country": "GB"}
 ```
 
-| Rule | Result |
+It uses `return`. `yield`, with a part that cleans up, works only together with `@lifecycle.resource`.
+
+`harnest add context customer` creates a file like this one.
+
+## Rules
+
+- Each name can exist only once in the project. SubAgents use the same resources.
+- `context.resource` works only during a request, not when a file is imported.
+- Harnest starts resources by `order`, and stops them in reverse. Set it if one needs another: `@lifecycle.resource(order=10)`.
+- Do not share tokens of a user this way. A shared object is the same for everyone. Use [credentials](/harnest/runtime/authentication-and-credentials).
+
+## Is it a resource?
+
+| You need | Use |
 |---|---|
-| Unique name | Duplicate context resources fail compilation |
-| Active invocation | Access outside an invocation fails |
-| Root ownership | SubAgents use the root binding |
-| No credentials | Resolve secrets through [`context.credentials`](/harnest/reference/api/credentials#credentialcontext) |
-
-## Resource or tool?
-
-| Need | Choose |
-|---|---|
-| Dependency used by trusted Python | Resource |
-| Capability the model can invoke | Agent Tool |
-| Downstream secret or user token | Credential provider |
-| Session or checkpoint persistence | Storage factory |
-
-<CardGroup cols={2}>
-  <Card title="Agent Tools" icon="wrench" href="/harnest/build/agent-tools">
-    Expose typed capabilities to the model.
-  </Card>
-  <Card title="Auth and credentials" icon="key" href="/harnest/runtime/authentication-and-credentials">
-    Resolve private credentials inside an invocation.
-  </Card>
-</CardGroup>
+| A client or connection for your own code | A resource |
+| Something that the model can call | A [tool](/harnest/build/agent-tools) |
+| A database with your business data | A [custom store](/harnest/runtime/session-storage#register-a-domain-repository). It is like a resource, with a class |
+| A place for conversations | [Session storage](/harnest/runtime/session-storage) |

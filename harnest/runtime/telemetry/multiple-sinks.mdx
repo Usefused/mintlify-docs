@@ -1,75 +1,65 @@
 ---
-icon: "chart-line"
-title: "Configure multiple telemetry sinks"
-sidebarTitle: "Multiple sinks"
-description: "Fan out Harnest traces and logs to multiple OTLP destinations."
+icon: "arrows-split-up-and-left"
+title: "Send traces and logs to several places"
+sidebarTitle: "Several destinations"
+description: "Use one system for debugging and another for audits."
 ---
 
-Create one [`@lifecycle.telemetry_exporter`](/harnest/reference/api/lifecycle#telemetry_exporter) factory for each destination:
+Your developers look at traces in one tool. Your compliance team needs the logs in an archive. Environment variables can name only one address, so you write each destination as a function.
+
+<CodeGroup>
 
 ```python lifecycle/telemetry.py
 import os
 
-from harnest.telemetry import TelemetryExporter
-from harnest import lifecycle
 from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-@lifecycle.telemetry_exporter(order=10)
-def primary_observability():
-    """Send traces and logs to the primary backend."""
+from harnest import lifecycle
+from harnest.telemetry import TelemetryExporter
 
-    headers = {"Authorization": f"Bearer {os.environ['PRIMARY_OTLP_TOKEN']}"}
+
+@lifecycle.telemetry_exporter
+def developers() -> TelemetryExporter:
+    """Traces and logs for debugging."""
+    url = os.environ["DEBUG_OTLP_URL"]
+    headers = {"Authorization": f"Bearer {os.environ['DEBUG_OTLP_TOKEN']}"}
     return TelemetryExporter(
-        name="primary-observability",
-        traces=OTLPSpanExporter(
-            endpoint=os.environ["PRIMARY_OTLP_TRACES_ENDPOINT"],
-            headers=headers,
-        ),
-        logs=OTLPLogExporter(
-            endpoint=os.environ["PRIMARY_OTLP_LOGS_ENDPOINT"],
-            headers=headers,
-        ),
+        name="developers",
+        traces=OTLPSpanExporter(endpoint=f"{url}/v1/traces", headers=headers),
+        logs=OTLPLogExporter(endpoint=f"{url}/v1/logs", headers=headers),
     )
 
-@lifecycle.telemetry_exporter(order=20)
-def compliance_logs():
-    """Send logs to the compliance backend."""
 
+@lifecycle.telemetry_exporter
+def audit_archive() -> TelemetryExporter:
+    """Only logs, kept for audits."""
+    url = os.environ["AUDIT_OTLP_URL"]
     return TelemetryExporter(
-        name="compliance-logs",
-        logs=OTLPLogExporter(
-            endpoint=os.environ["COMPLIANCE_OTLP_LOGS_ENDPOINT"],
-            headers={
-                "Authorization": f"Bearer {os.environ['COMPLIANCE_OTLP_TOKEN']}"
-            },
-        ),
+        name="audit-archive",
+        logs=OTLPLogExporter(endpoint=f"{url}/v1/logs"),
     )
 ```
 
-From the agent folder, configure complete OTLP/HTTP signal URLs:
-
-```bash
-export PRIMARY_OTLP_TRACES_ENDPOINT=https://primary.example.com/v1/traces
-export PRIMARY_OTLP_LOGS_ENDPOINT=https://primary.example.com/v1/logs
-export PRIMARY_OTLP_TOKEN=primary-secret
-export COMPLIANCE_OTLP_LOGS_ENDPOINT=https://compliance.example.com/v1/logs
-export COMPLIANCE_OTLP_TOKEN=compliance-secret
+```bash Start it
+export DEBUG_OTLP_URL=https://debug.example.com
+export DEBUG_OTLP_TOKEN=your-token
+export AUDIT_OTLP_URL=https://archive.example.com
 harnest serve .
 ```
 
-## Factory contract
+</CodeGroup>
 
-Give each [TelemetryExporter](/harnest/reference/api/telemetry#telemetryexporter) a unique name and define a synchronous, zero-argument factory. See the [factory contract](/harnest/reference/api/telemetry#exporter-factory-contract) for ordering, supported signals, and startup failures.
+Each destination has its own name. It can take traces, logs, or both. If one of them does not answer, the others still work, and so does the agent.
 
-Harnest batches each configured signal, flushes one-shot runs, and shuts exporters down with the server.
+The exporters for OTLP over HTTP are included. If your system needs a different one, add its package to `pyproject.toml` and return it here.
 
-OTLP/HTTP exporters are included. Add the exporter package to `pyproject.toml` when using another backend-specific exporter type.
+## Together with the environment variables
 
-## Combine environment and authored sinks
+These functions are *added* to the address in `OTEL_EXPORTER_OTLP_ENDPOINT`. If you set both, everything in it is sent there too. `HARNEST_OTEL_ENABLED=false` turns off only the one from the environment.
 
-The standard environment sink is additive. If `OTEL_EXPORTER_OTLP_ENDPOINT` is set alongside these factories, it receives signals too.
+## Or let a collector do it
 
-`HARNEST_OTEL_ENABLED=false` disables only the environment sink. Authored factories remain active.
+If several agents send to the same places, you may not want this in each project. Run an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/), send everything [there](/harnest/runtime/telemetry/single-sink), and let it pass the data on. You can then add a destination without changing an agent.
 
-Use an OpenTelemetry Collector instead when routing and fan-out should be managed outside the agent process.
+See the [telemetry reference](/harnest/reference/api/telemetry#exporter-factory-contract) for the details.

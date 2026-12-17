@@ -1,110 +1,92 @@
 ---
 icon: "clock-rotate-left"
-title: "Review plans and recover changes"
-sidebarTitle: "Plans and recovery"
-description: "Use the planning API, track company schema versions, and handle conflicts or interrupted applies."
+title: "Review and recover"
+sidebarTitle: "Review and recover"
+description: "Understand why an upgrade is blocked, and restore an agent if something goes wrong."
 ---
 
-Use the planner to review core and company changes together before modifying a project, or integrate it into your own interface or automation. `harnest init` and `harnest upgrade` with `--pack` use the same planner.
+`acme init` and `acme upgrade` either make all their changes or none. This page is for the times when they refuse, and for the rare time when they are interrupted.
 
-## Plan through Python
+## Read a plan
 
-```python
-from harnest.authoring import ProjectPlanner, apply_project_plan, load_pack
-
-loaded = load_pack("./acme-pack")
-if loaded.project is None:
-    raise ValueError("This pack has no project hooks")
-planner = ProjectPlanner(packs=[loaded.project])
-plan = planner.plan_upgrade("support-bot")
-print(plan.render())
-
-if not plan.blockers:
-    backup = apply_project_plan(plan)
+```text
+Project plan: /work/sales
+  update: acme-agent.yaml (acme)
+  update: docs/team-guide.md (acme)
+  update: harnest-packs.lock (harnest)
 ```
 
-Create a new project with `planner.plan_init("support-bot", options={"acme": {"team": "support"}})`. Options are grouped by pack name. This method also accepts `framework="adk"` or `"langgraph"` and `minimal=True` for the built-in scaffold. If omitted, the built-in framework defaults to ADK.
+Each line is one file, and the name in brackets is who wants to change it: a pack, or Harnest itself.
 
-To initialize from your team's preferred template, pass `template` instead of scaffold options:
+Harnest makes the plan in a temporary copy of the agent. First it updates its own files, then it runs the packs in the order you gave them, then it checks each pack's settings file. Your real files are not touched until you apply.
 
-```python
-plan = planner.plan_init(
-    "sales",
-    template="acme-sales",
-    options={"acme": {"team": "sales"}},
-)
-print(plan.render())
-if not plan.blockers:
-    apply_project_plan(plan)
+## When the plan is blocked
+
+A line that starts with `BLOCKED` stops everything. The message says which file and why.
+
+| Message | What to do |
+|---|---|
+| `local modifications or unowned content` | The team edited a file that the pack wants to replace. Copy the pack's new text into the file by hand, or agree with the pack's owner to leave the file alone in this migration |
+| `validation failed (team: missing)` | The settings file is not complete. Add the value, or pass it with `--option` |
+| `overlapping changes owned by …` | Two packs want to write the same thing. One of them must stop |
+| `project schema is newer than the installed pack` | You have an old `acme` command. Install the newest one |
+| A pack is missing | The agent was made with a pack that you did not name. Add it with `--pack`, or use the company command |
+| A migration step is missing | The pack no longer has a step that this agent needs. Use a version of the pack that still has it |
+| The plan is out of date | A file changed after the plan was made. Run the command again |
+
+## Undo an upgrade
+
+The easiest way back is Git. Commit before you upgrade, and `git checkout .` restores everything.
+
+Without Git, look in `.harnest/project-backups/`. Harnest saves the old version of every file that it changes, and prints the folder:
+
+```text
+Applied. Backup: /work/sales/.harnest/project-backups/dfa61b46c35e4ca2ae592ffd9deebf15
 ```
 
-Templates accept a project name, slug, or HTTPS wheel URL; use `template_sha256` to pin a wheel. Template framework and mode take precedence, so do not combine a template with `framework` or `minimal=True`. Pack hooks run against the rendered files.
-
-Inspect [ProjectPlan](/harnest/reference/api/authoring#projectplan) before applying. It exposes proposed changes and blockers, plus readable and JSON-safe summaries; see [plan results](/harnest/reference/api/authoring#plan-results).
-
-The JSON summary is for display, not an executable plan format. Keep the original [`ProjectPlan`](/harnest/reference/api/authoring#projectplan) object when applying a reviewed plan programmatically. [`apply_project_plan`](/harnest/reference/api/authoring#apply_project_plan) rejects blockers and stale inputs; it returns the backup directory or `None` when nothing changed.
-
-## Planning order
-
-<Steps>
-  <Step title="Snapshot project source">
-    Read the project's regular source files. Exclude runtime and cache directories such as `.harnest`, `.venv`, and `.git`; reject source symlinks.
-  </Step>
-  <Step title="Prepare Harnest changes">
-    Generate the built-in scaffold, render the selected template, or apply core migrations in a disposable copy. The live project remains unchanged.
-  </Step>
-  <Step title="Run company hooks">
-    Run packs in their supplied order and migrations in schema order. Each hook reads the current staged state and returns operations. Validate each pack's resulting company configuration.
-  </Step>
-  <Step title="Review the combined result">
-    Report final changed paths, owners, and blockers. A failure can leave partial proposals in the preview, but prevents applying the entire plan.
-  </Step>
-</Steps>
-
-The planner runs explicitly selected packs. Callbacks execute during previews; return changes through `ChangePlan` and avoid external side effects.
-
-## Track versions and ownership
-
-Commit both lock files:
-
-| File | Tracks |
-|---|---|
-| `harnest.lock` | Harnest project schema and framework metadata. |
-| `harnest-packs.lock` | Pack schema versions, ownership hashes, and Studio resource installation receipts in lock version 2. |
-
-`harnest-packs.lock` records project schema versions in `packs`, file and field ownership in `claims`, and Studio installation receipts in `resources`.
-
-Ownership hashes detect local edits to managed content. Harnest advances recorded schema versions after applying migrations; option values are excluded from the lock.
-
-## Resolve blockers
-
-| Blocker | Next step |
-|---|---|
-| Generated content has local edits | Merge the local edit with the pack's proposed change, then replan. |
-| Two packs own overlapping fields or files | Narrow or redesign their ownership boundaries, then replan. |
-| Core migration touches pack-owned content | Review the core and company changes together and resolve ownership explicitly. |
-| Missing installed pack | Supply the installed pack recorded by the project. |
-| Missing migration step | Install a pack release that includes every required consecutive migration. |
-| Project schema is newer than the installed pack | Use a compatible newer pack. Downgrades are not supported. |
-| Pack has no version in this project | Design an explicit adoption workflow. Automatic adoption is not provided. |
-| Invalid company configuration | Correct the migration or configuration to satisfy the pack's model. |
-| Stale plan | Generate and review a fresh plan after any source edit. |
-
-## Apply and recover
-
-Apply rechecks the source, locks against other pack applies, and backs up changed files under `.harnest/project-backups/`. Handled write failures restore those originals.
+`source/` in that folder has the old files, and `plan.json` lists what was done.
 
 <Warning>
-Backups can contain the original configuration contents. Treat them with the same access controls as the project source.
+  Backups contain whatever was in the files, including anything private. Do not share the folder, and do not commit `.harnest/`.
 </Warning>
 
-A process crash or disk failure can require manual recovery:
+If writing a file fails, Harnest puts the old files back by itself. If the computer loses power halfway, do this:
 
-1. Ensure the original apply process is no longer running.
-2. Inspect the backup's `plan.json` and `source/` files. Restore affected originals and reconcile files that the interrupted plan created or deleted.
-3. If `.harnest/project-apply.lock` remains, remove it only after recovering the interrupted operation.
-4. Generate a fresh plan and review it before applying again.
+1. Make sure that no `acme` or `harnest` command is still running.
+2. Copy the files from `source/` in the newest backup back to the agent. Use `plan.json` to find files that were created, and delete them.
+3. Delete `.harnest/project-apply.lock`, if it is there.
+4. Run the upgrade again.
 
-The apply lock coordinates project-pack operations; it does not stop unrelated editors from writing. Keep the project free of concurrent edits while applying.
+## Files to commit
 
-YAML operations preserve values but not comments or formatting. File/directory conversions require manual migration. Run `harnest test` after applying changes.
+| File | What it records |
+|---|---|
+| `harnest.lock` | Which version of Harnest's file layout the agent has |
+| `harnest-packs.lock` | Which packs it uses, which version of each, and a fingerprint of what they wrote |
+
+Commit both. Without `harnest-packs.lock`, Harnest cannot tell the team's edits from the pack's text. It does not contain the values that people typed for `--option`.
+
+## Make a plan from Python
+
+To build your own tool, for example one that upgrades many repositories, use the same planner. The `harnest` command must be installed, because the planner calls it.
+
+```python upgrade_all.py
+from pathlib import Path
+
+from harnest.authoring import ProjectPlanner, apply_project_plan, load_pack
+
+acme = load_pack("./acme-pack")
+planner = ProjectPlanner(packs=[acme.project])
+
+for agent in Path("agents").iterdir():
+    plan = planner.plan_upgrade(agent)
+    if plan.blockers:
+        print(agent.name, "needs a person:", plan.blockers)
+        continue
+    backup = apply_project_plan(plan)
+    print(agent.name, "updated" if backup else "already up to date")
+```
+
+`planner.plan_init("billing", options={"acme": {"team": "billing"}})` plans a new agent. `acme.project` is `None` if the pack has no `pack.py`.
+
+Apply the `plan` object that you reviewed. If a file changes in the meantime, `apply_project_plan` refuses it, and you make a new plan. See [`ProjectPlan`](/harnest/reference/api/authoring#projectplan) for everything it contains.

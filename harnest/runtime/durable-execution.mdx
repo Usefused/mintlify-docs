@@ -1,11 +1,99 @@
 ---
-icon: "rotate-right"
+icon: "arrows-spin"
 title: "Durable execution"
-sidebarTitle: "Durable execution"
-description: "Recover interrupted runs, reuse completed steps and resume a workflow after a timer, signal or approval."
+sidebarTitle: "Overview"
+description: "Let agents, tools, and tasks continue after a crash, a long wait, or a deployment."
 ---
 
-Use `from harnest import durable` to choose which work can resume. A durable child can finish independently. To continue the conversation after a restart, make the caller recoverable too.
+Normally, work lives in the memory of one server process. If the process stops halfway through, the work is gone. The user has to ask again, and any step that already ran, such as charging a card, may run twice.
+
+Durable work is saved as it happens. If the process stops, another one picks the work up from the last saved point. This also makes long waits possible: an agent can wait three days for a customer to confirm, without using memory or a worker.
+
+## When you need it
+
+| Situation | Without it | With it |
+|---|---|---|
+| You deploy while an agent is working | The run is lost | It continues on the new version |
+| A tool charged a card, then the server crashed | The retry may charge again | The saved result is used |
+| The agent waits for an approval overnight | A restart loses the question | The question is still open in the morning |
+| A report has five slow steps and the fourth fails | All five run again | The retry starts at the fourth |
+
+If a run takes a few seconds and has no side effects, you do not need this. Ordinary `Agent`, `@tool`, and `@task` are simpler.
+
+## See it work
+
+This tool creates an account, waits up to three days for the customer to verify it, then sends a welcome message.
+
+<CodeGroup>
+
+```python tools/onboard.py
+from datetime import timedelta
+
+from harnest import durable
+from harnest.lib.accounts import create_account, send_welcome
+
+@durable.tool
+async def onboard(email: str) -> dict:
+    """Open an account for a new customer and wait until they verify it."""
+    account = await durable.step("create", create_account, email)
+    await durable.wait_for_signal("verified", timeout=timedelta(days=3))
+    await durable.step("welcome", send_welcome, account["id"])
+    return {"account": account["id"], "status": "active"}
+```
+
+```python lib/accounts.py
+async def create_account(email: str) -> dict:
+    """Replace this with your own account service."""
+    return {"id": "acct_1", "email": email}
+
+async def send_welcome(account_id: str) -> None:
+    """Replace this with your email service."""
+```
+
+```python agent.py
+from harnest import durable
+from harnest.model import LiteLLMModel
+
+root_agent = durable.Agent(
+    name="support",
+    model=LiteLLMModel.from_openai_environment(),
+)
+```
+
+```python lifecycle/storage.py
+import os
+
+from harnest import lifecycle
+from harnest.store import PostgresStore
+
+@lifecycle.storage.sessions
+@lifecycle.storage.durability
+def storage():
+    """Keep conversations and unfinished work in one database."""
+    return PostgresStore(os.environ["DATABASE_URL"])
+```
+
+```bash Send the signal
+curl -sS "https://agent.example.com/responses/RESPONSE_ID/signals/verified?sessionId=SESSION_ID" \
+  -H 'Content-Type: application/json' \
+  -d '{"payload": {"verified": true}}'
+```
+
+</CodeGroup>
+
+What each part does:
+
+- **`durable.step`** runs a function once and saves the result. If the tool starts again, the account is not created twice.
+- **`durable.wait_for_signal`** pauses the tool. Nothing runs while it waits. Your verification service sends the signal when the customer is done.
+- **`durable.Agent`** saves the conversation in progress, so the agent itself can continue after the tool finishes.
+- **`lifecycle/storage.py`** decides where all of this is saved.
+
+## Two things to switch on
+
+Durability has two separate parts, and you usually need both:
+
+1. **Mark the work.** Use the `durable` version of an agent, graph, tool, task, or schedule. Anything you do not mark stays ordinary.
+2. **Choose storage.** Without a storage file, durable work is kept in memory. Steps and waits still work, but a restart loses them. See [Enable restart recovery](#enable-restart-recovery).
 
 ## Choose what to recover
 
@@ -64,7 +152,7 @@ Use `from harnest import durable` to choose which work can resume. A durable chi
         return {"account_id": account_id, "report": result}
     ```
 
-    Queue the job with [`.defer()`](/harnest/build/queued-tasks#define-and-call-a-task). Direct calls run inline. A waiting job releases its worker slot and keeps its retry budget.
+    Queue the job with [`.defer()`](/harnest/build/queued-tasks#example). Direct calls run inline. A waiting job releases its worker slot and keeps its retry budget.
   </Tab>
   <Tab title="Schedule">
     ```python cron/daily_report.py
@@ -108,160 +196,37 @@ root_agent = Graph(
 
 If the process stops during research, the researcher can resume from persistent storage. The plain graph loses its place before formatting. Use `durable.Graph` for the parent to continue through the final step.
 
-The same rule applies to nested graphs, delegated agents and [runtime SubAgents](/harnest/build/subagents/runtime-subagents#recover-a-runtime-subagent).
+The same rule applies to nested graphs, delegated agents and [runtime SubAgents](/harnest/build/subagents/runtime-subagents#survive-a-restart).
 
 ## Enable restart recovery
 
-The default memory store supports replay until the process exits. Choose a [persistent provider](/harnest/runtime/task-storage#choose-a-provider) to keep checkpoints, steps and waits across restarts. To preserve committed conversations too, configure [session storage](/harnest/runtime/session-storage) or [share a provider](/harnest/runtime/task-storage#share-a-python-provider).
+Add a storage factory. Use one that also keeps conversations, so the answer ends up in the right chat after a restart.
 
-## Record work and wait for a signal
+| Where you run | Use |
+|---|---|
+| Your laptop and tests | Nothing. Memory is the default |
+| One server | [`SQLiteDurabilityStore`](/harnest/reference/api/durability#sqlitedurabilitystore), plus a [session store](/harnest/runtime/session-storage) |
+| Several servers | [`PostgresStore`](/harnest/runtime/task-storage#share-a-python-provider) for both |
 
-```python tools/onboard.py
-from datetime import timedelta
-from harnest import context, durable
-from harnest.lib.accounts import create_account
-
-@durable.tool
-async def onboard(customer_id: str) -> dict:
-    """Create an account and wait for verification."""
-    account = await durable.step(
-        "create", create_account, customer_id,
-        idempotency_key=context.idempotency_key,
-    )
-    verified = await durable.wait_for_signal("verified", timeout=timedelta(days=3))
-    return {"account": account, "verification": verified}
-```
-
-Replay skips completed steps and returns their saved JSON results. Keep step order deterministic. A crash before a result commits can repeat an operation, so pass a stable idempotency key to each external service. Use a distinct suffix for each effect within a call.
-
-A signal timeout raises `TimeoutError`. For a delay without an external event, use `await durable.sleep(timedelta(minutes=10))`. Both timers accept positive seconds or a `timedelta`.
-
-## Resume a waiting run
-
-Answer an open wait as the original user. For a queued task, use its handle ID in the Python call.
-
-<Tabs>
-  <Tab title="HTTP">
-    ```http
-    POST /responses/{responseId}/signals/verified?sessionId={sessionId}
-    Content-Type: application/json
-
-    {"payload": {"verified": true}}
-    ```
-
-    An accepted signal returns `{"id": "...", "status": "accepted"}`. Missing, expired, answered or inaccessible waits return `404`.
-  </Tab>
-  <Tab title="Python">
-    ```python
-    from harnest import durable
-
-    accepted = await durable.signal(run_id, "verified", {"verified": True})
-    ```
-
-    Call from a tool, task, schedule or channel handler. The result is `False` if no matching wait is open.
-  </Tab>
-</Tabs>
-
-[Poll the original response](#poll-a-response) for the result. Across restarts this requires a durable entrypoint and persistent storage. [Approvals and client tools](/harnest/runtime/serving/approvals-and-client-tools) use separate endpoints.
-
-## Choose what to record
-
-Set these options on `durable.Agent`, `durable.Graph` or `durable.Agent.advanced`.
-
-| Option | Default | Effect |
-|---|---|---|
-| `journal_tools` | `True` | Reuse successful tool results. Set `@tool(journal=False)` for fresh reads. Explicit durable tools can still record results when automatic recording is off. |
-| `journal_models` | `False` | Reuse model responses during replay. |
-| `retention` | `"7d"` | Keep completed records for a positive duration in seconds, minutes, hours or days. |
-| `max_attempts` | `3` | Limit crash recovery attempts. Zero disables retries. |
-| `lease_seconds` | `30` | Set how long a worker owns a run between renewals. |
-
-Explicit steps work independently of the journal settings. Keep each JSON record within 4 MiB. For [multi-language tools](/harnest/build/agent-tools/multi-language), use Go `.Durable()` or JavaScript and TypeScript `durable: true` to record the reply before effects or approval.
-
-Keep sensitive data out of step names. **Playground**, **Studio** and the [steps endpoint](/harnest/reference/http-api#routes) expose completed names and times.
-
-## Recover after a worker stops
-
-During a durable run, a worker renews its lease. If it stops, a healthy replica can claim the abandoned run after `lease_seconds` expires. Harnest uses the saved request and the framework checkpoint to resume execution. A run waiting for a signal stays suspended until its wait resolves.
-
-If the request or checkpoint cannot be recovered, or attempts run out, Harnest fails the run and releases the session. Check the [response status](#poll-a-response) and reconcile any external writes before retrying.
-
-## Wait for an external workflow
-
-Use `@durable.tool` to await an unfinished task or extension workflow. Make the parent durable if it must continue after a restart. Ordinary async tools inside a durable run can use steps, timers and signals directly.
-
-The [Hatchet example](/harnest/build/extensions#source-examples) checks for suspension support before submitting work.
-
-### External workflow resume sequence
-
-<Steps>
-  <Step title="Submit work">
-    The tool submits with framework and invocation identity. Harnest supplies a replay-stable submission key to durable adapters.
-  </Step>
-  <Step title="Persist and arm">
-    Harnest stores an opaque continuation, commits the framework checkpoint, then marks the wait resumable.
-  </Step>
-  <Step title="Complete externally">
-    A task worker or Harnest Extension validates and persists the result. Provider and checkpoint completion may arrive in either order.
-  </Step>
-  <Step title="Claim and resume">
-    One replica atomically claims the wait, resumes the framework, and commits the transcript.
-  </Step>
-</Steps>
-
-### External workflow behavior by framework
-
-<Tabs>
-  <Tab title="ADK">
-    Harnest lowers the function to an ADK long-running tool. Resume injects the persisted `FunctionResponse`. The original Python frame ends at the wait. Keep the wait at the tool's return boundary.
-  </Tab>
-  <Tab title="LangGraph">
-    Harnest checkpoints an interrupt identity. LangGraph re-enters the tool node on resume, so code before the wait and external submission must be idempotent.
-  </Tab>
-</Tabs>
+See [Durability providers](/harnest/runtime/task-storage) for Redis, encryption, and custom stores.
 
 <Warning>
-  Only recorded state survives a restart. Local variables, threads and coroutines disappear with the process.
+  Saved work starts again from the top of the function and skips the saved steps. Code between steps runs again, so keep it free of side effects and make it give the same result each time.
 </Warning>
 
-## Run multiple replicas
+## Next steps
 
-Use the same application identity, [shared session and durability stores](/harnest/runtime/task-storage#share-a-python-provider) and external provider account on each replica. [Native framework storage](/harnest/runtime/checkpoints#configure-advanced-framework-ownership) can limit cross-replica recovery.
-
-## Poll a response
-
-A wait returns `in_progress` or `requires_action`. Poll with the same authenticated user and session.
-
-```http
-GET /responses/{responseId}?sessionId={sessionId}
-```
-
-| Status | Meaning |
-|---|---|
-| `in_progress` | A timer, signal, external job or queued task is pending |
-| `requires_action` | Submit an approval decision or client tool result |
-| `completed` | Agent execution and transcript commit finished |
-| `failed` | The durable run reached a sanitized terminal failure |
-
-Cross-user and cross-session lookups return the same not-found response as an unknown ID. Any healthy replica can reconstruct a durable response from shared storage. [Private client input](/harnest/build/agent-tools/client-tools#private-client-input) requires the original live process.
-
-A Harnest-owned checkpointer saves the completed response before marking the run terminal, so another replica can recover its output and usage. Snapshots are JSON-validated and limited to 4 MiB.
-
-To retain raw provider metadata, enable both [raw output and persistence](/harnest/runtime/lifecycle/output-policy) for the run.
-
-## Reconnect to a stream
-
-For a durable run, reconnect as the original user with the last processed `sequence`.
-
-```http
-GET /responses/{responseId}/events?sessionId={sessionId}&after=17
-Accept: text/event-stream
-```
-
-Harnest replays later frames and follows the response while it runs. Omit `after` or use `-1` to start from the first retained frame. A missing, inaccessible or expired stream returns `404`. Harnest batches text and thinking deltas in groups of up to 64 frames, with a one-second flush interval.
-
-Event replay requires a [tier 2 or higher store](/harnest/runtime/task-storage#implement-a-provider). For a resumed approval, poll the original response for its decision and result.
-
-## API reference
-
-See [durable steps and waits](/harnest/reference/api/durable), [storage contracts](/harnest/reference/api/durability) and [HTTP endpoints](/harnest/reference/http-api#routes).
+<CardGroup cols={2}>
+  <Card title="Steps and signals" icon="shoe-prints" href="/harnest/runtime/durable-execution/steps-and-signals">
+    Save results, sleep, and wait for outside events.
+  </Card>
+  <Card title="Recover and reconnect" icon="plug-circle-check" href="/harnest/runtime/durable-execution/recover-and-reconnect">
+    Find a result after a crash or a lost connection.
+  </Card>
+  <Card title="Durability providers" icon="database" href="/harnest/runtime/task-storage">
+    Choose storage, set limits, and encrypt records.
+  </Card>
+  <Card title="Durable API" icon="code" href="/harnest/reference/api/durable">
+    Every durable decorator and function.
+  </Card>
+</CardGroup>

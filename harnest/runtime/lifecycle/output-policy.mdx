@@ -1,99 +1,77 @@
 ---
 icon: "filter"
-title: "Output policy"
-description: "Control SubAgent narration, tool activity, decision results, provider reasoning, and metadata disclosure."
+title: "Choose what clients see"
+sidebarTitle: "Output policy"
+description: "Show or hide tool calls, thinking, and what SubAgents say along the way."
 ---
 
-Output policy changes which events and metadata Harnest publishes. It does not
-change prompts or model responses.
+While an agent works, a lot happens: it calls tools, asks a SubAgent, and may think out loud. Your internal tool may want to show all of it. Your public chat should not: a tool call can reveal how your systems work, and a tool result can contain more than the user should see.
 
-Define one policy in `lifecycle/output.py`. See [OutputPolicy](/harnest/reference/api/output#outputpolicy) for every option and default.
+The output policy decides what leaves the server. It changes nothing for the agent itself.
 
-## Choose SubAgent narration
+## Example
 
-| Value | Behavior |
-|---|---|
-| `False` | Hide provisional SubAgent narration; the default |
-| `True` | Publish that narration to neutral transports and the playground |
+A public chat that shows only the answers:
 
-```python
+```python lifecycle/output.py
 from harnest import lifecycle
 from harnest.output import AgentMetadataMode, OutputPolicy
 
+
 @lifecycle.output_policy
-def output_policy():
+def output_policy() -> OutputPolicy:
     return OutputPolicy(
-        subagent_messages=True,
-        tool_activity=True,
-        agent_metadata=AgentMetadataMode.NORMALIZED,
+        tool_activity=False,
+        agent_metadata=AgentMetadataMode.SUPPRESS,
     )
 ```
 
-## Choose provider reasoning
+An internal tool that shows the work:
 
-Set `thinking=True` only when callers may receive provider-exposed reasoning and provisional narration.
+```python lifecycle/output.py
+from harnest import lifecycle
+from harnest.output import OutputPolicy
 
-This controls readable ADK thought parts and LangGraph reasoning content. It
-does not enable model reasoning or expose provider signatures.
 
-## Choose tool activity
+@lifecycle.output_policy
+def output_policy() -> OutputPolicy:
+    return OutputPolicy(subagent_messages=True, thinking=True)
+```
 
-Set `tool_activity=False` to hide tool progress while keeping execution enabled.
+There is one policy for the whole project. It applies to the HTTP API, streams, WebSockets, AG-UI, and the playground.
 
-The default publishes `tool_call` and `tool_result` events. A2A always keeps tool arguments and results private.
+## Settings
 
-## Choose decision results
+| Setting | Default | What it shows |
+|---|---|---|
+| `tool_activity` | On | Which tools are called, with their input and result |
+| `subagent_messages` | Off | What SubAgents say before the final answer. The agent may still change its mind |
+| `thinking` | Off | The model's thinking, if the provider sends it. This does not turn thinking on |
+| `decision_results` | Off | The results of [typed decisions](/harnest/build/models-and-libraries/typed-decisions) made with `context.decisions` |
+| `agent_metadata` | `NORMALIZED` | Model name, provider, and token counts |
 
-Decision results stay private by default. Set `decision_results=True` to publish results from [`context.decisions.evaluate(...)`](/harnest/reference/api/decisions#decisioncontext-evaluate) separately from the final answer.
+The final answer is always shown. So if the agent copies something secret from a tool into its answer, hiding the tool does not help. Return only what the agent may say.
 
-Published events include typed answers, policy outcomes, and timing, excluding request state and raw provider payloads. See [decision event details](/harnest/reference/api/output#decision-events).
+[A2A](/harnest/runtime/a2a) is stricter: it never sends tool inputs and results to the other agent.
 
-Visibility does not redact values copied into tool results, final responses, or model text, or delete earlier disclosures. Opted-in events can persist in durable output. Direct [`Decisions.evaluate(...)`](/harnest/reference/api/decisions#decisions-evaluate) calls do not publish events.
+## Model and token information
 
-See the [Jev example](/harnest/build/models-and-libraries/typed-decisions/jev)
-for a decision followed by an LLM reply.
-
-## Choose agent metadata
-
-Choose an `agent_metadata` mode on [`OutputPolicy`](/harnest/reference/api/output#outputpolicy).
-
-| Mode | Published fields |
-| --- | --- |
-| `AgentMetadataMode.NORMALIZED` (default) | Reported model, provider, finish reason and token counts |
-| `AgentMetadataMode.SUPPRESS` | Hides provider metadata and aggregate usage, including in completion snapshots |
-| `AgentMetadataMode.RAW` | Normalized fields plus the [native provider payload](/harnest/reference/api/output#raw-metadata) |
-
-For a durable run, completion snapshots follow the declaration’s [retention period](/harnest/runtime/durable-execution#choose-what-to-record) and are limited to 4 MiB. To retain raw metadata, set both `agent_metadata=AgentMetadataMode.RAW` and `persist_raw_agent_metadata=True`.
-
-<Warning>
-  Raw metadata can include provider identifiers and reasoning annotations. Every enabled neutral transport can expose it, and remote A2A stores can retain it. Restrict access to authorized callers. Playground trace history excludes raw values.
-</Warning>
-
-## What remains visible
-
-| Event | Default | Suppression control |
-|---|---:|---|
-| Root-agent messages | Visible | Always visible |
-| Tool calls and results | Visible | `tool_activity=False` |
-| Final answer or structured result | Visible | Always visible |
-| Intermediate SubAgent narration | Hidden | `subagent_messages=False` |
-| Decision results | Hidden | `decision_results=False` |
-| Provider-exposed reasoning | Hidden | `thinking=False` |
-| Model/provider metadata and usage | Visible, normalized | `agent_metadata=AgentMetadataMode.SUPPRESS` |
-
-<Warning>
-  Intermediate narration may be provisional and later revised. Use
-  `True` only when your product deliberately presents progress.
-</Warning>
-
-Use keyword arguments, booleans, and [`AgentMetadataMode`](/harnest/reference/api/output#agentmetadatamode) values. For older positional or string forms, run `harnest upgrade AGENT_DIR --apply`.
-
-## Scope
-
-| Property | Rule |
+| `agent_metadata` | Clients get |
 |---|---|
-| Factory | Synchronous and zero-argument |
-| Allowed | Zero or one per root agent |
-| Frameworks | Managed and advanced roots through neutral routes |
-| Native routes | Framework-owned |
-| Tests | Does not change authored fixtures |
+| `AgentMetadataMode.NORMALIZED` | Model, provider, why it stopped, and token counts |
+| `AgentMetadataMode.SUPPRESS` | Nothing |
+| `AgentMetadataMode.RAW` | Also everything that the provider sent |
+
+<Warning>
+  `RAW` can contain internal IDs and parts of the model's thinking. Use it only where every caller may see that.
+</Warning>
+
+By default, raw data is sent but not saved with [durable runs](/harnest/runtime/durable-execution). To save it as well, set `persist_raw_agent_metadata=True`.
+
+## Good to know
+
+- To change or block an answer, use a [hook](/harnest/runtime/lifecycle/invocation-hooks). The policy can only show or hide.
+- Traces are separate. See [telemetry](/harnest/runtime/telemetry).
+- If you open ADK's own routes in advanced mode, the policy does not apply to them.
+
+See [`OutputPolicy`](/harnest/reference/api/output#outputpolicy) for all fields.

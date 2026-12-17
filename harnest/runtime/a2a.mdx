@@ -1,33 +1,89 @@
 ---
-icon: "comments"
+icon: "arrow-right-arrow-left"
 title: "Agent2Agent (A2A)"
 sidebarTitle: "Overview"
-description: "Expose a Harnest agent through A2A and call remote A2A agents through a bounded client."
+description: "Let agents on different servers, from different teams or companies, work together."
 ---
 
-Harnest supports both sides of the A2A 1.0 protocol. An authored Agent Card can expose the compiled agent, while [`A2AClient`](/harnest/reference/api/a2a#a2aclient) and [`RemoteAgent`](/harnest/reference/api/a2a#remoteagent) let trusted application code call another agent.
+Your support agent gets a question about stock. Another team already has an inventory agent that knows the answer. It runs on their server, and perhaps they did not build it with Harnest. You want to ask it, not copy it.
 
-| Goal | Harnest boundary |
+[A2A](https://a2a-protocol.org) is an open standard for this. An agent publishes a small description of itself, called an Agent Card. Other agents read the card, see what it can do and where it is, and send it messages.
+
+Harnest does both sides. Your agent can answer other agents, and your agent can ask them.
+
+## When to use it
+
+| The other agent | Use |
 |---|---|
-| Make this agent discoverable and callable | Declare an HTTP+JSON or JSON-RPC interface in `agent-card.yaml` |
-| Control which Apps and agents can call your deployment | [Register the HTTP+JSON interface with Fused](/agents/register-an-agent) |
-| Make a direct outbound request | Use `A2AClient` from trusted Python |
-| Add a remote agent to a portable graph | Use `RemoteAgent` as a graph node |
-| Expose a remote agent as a model-selected capability | Convert `RemoteAgent` to an Agent Tool |
+| Is on another server, or belongs to another team | **A2A** |
+| Is part of your own project | A [SubAgent](/harnest/build/subagents), which is faster and shares the user and session |
+| Is not an agent but a set of functions | An [MCP server](/harnest/build/mcp-client) |
 
-Completed blocking requests return a `Message`. Streaming, asynchronous execution, and suspended interactions use an A2A `Task`.
+## Example
 
-Task lookup, listing, cancellation, and subscription happen only when the client asks for them. The outbound client does not list or monitor unrelated Tasks in the background.
+One agent answers questions about stock. Another asks it. They are two separate projects.
+
+<CodeGroup>
+
+```yaml Inventory: agent-card.yaml
+name: Inventory agent
+description: Answers questions about stock.
+version: 1.0.0
+supportedInterfaces:
+  - url: https://inventory.example.com/a2a
+    protocolBinding: HTTP+JSON
+    protocolVersion: "1.0"
+capabilities:
+  streaming: true
+  pushNotifications: false
+defaultInputModes:
+  - text/plain
+defaultOutputModes:
+  - text/plain
+skills:
+  - id: check-stock
+    name: Check stock
+    description: Says how many of a product are available.
+    tags: [stock]
+```
+
+```python Support: tools/inventory.py
+from harnest.a2a import RemoteAgent
+from harnest.agent import tool
+
+inventory = tool(
+    RemoteAgent(
+        name="inventory",
+        description="Ask how many of a product are in stock.",
+        card_url="https://inventory.example.com/.well-known/agent-card.json",
+    ).as_tool()
+)
+```
+
+</CodeGroup>
+
+`supportedInterfaces` in the card is what opens the inventory agent to others. There is no Python to write on that side.
+
+In the support agent, the other agent looks like any tool. The model reads the `description`, decides to ask, and gets the answer as text. Each question goes over the network, so it takes as long as the other agent needs.
+
+## What crosses the border
+
+Only the question goes out, and only the answer comes back. The other agent does not see your conversation, your tools, or your user's details. You do not see its tool calls.
+
+This also means that the other agent does not know *who* is asking, unless you [send a credential](/harnest/runtime/a2a/client#sign-in-to-the-other-agent).
+
+Treat the answer as something a stranger said. It may be wrong, and it may contain text that tries to give your agent orders. Do not let it start anything important without a [check](/harnest/build/human-in-the-loop).
+
+## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Serve an agent through A2A" icon="tower-broadcast" href="/harnest/runtime/a2a/serve">
-    Publish an Agent Card, mount a binding, and choose durable Task storage.
+  <Card title="Let others call your agent" icon="tower-broadcast" href="/harnest/runtime/a2a/serve">
+    Write the Agent Card, test it, and protect it.
   </Card>
-  <Card title="Call a remote agent" icon="arrow-right-arrow-left" href="/harnest/runtime/a2a/client">
-    Send, stream, poll, cancel, subscribe, or compose a remote agent.
+  <Card title="Call another agent" icon="phone" href="/harnest/runtime/a2a/client">
+    Use it as a tool, as a step in a graph, or from your own code.
+  </Card>
+  <Card title="Control who may call" icon="shield" href="/agents/register-an-agent">
+    Register the agent with Fused to manage which apps and agents can reach it.
   </Card>
 </CardGroup>
-
-<Note>
-  Harnest A2A uses the same agent, tools, durable Tasks, sessions, authentication, lifecycle, and telemetry as the neutral API. It is a transport adapter, not a second agent runtime.
-</Note>

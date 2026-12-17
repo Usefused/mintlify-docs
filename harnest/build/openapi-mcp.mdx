@@ -1,86 +1,92 @@
 ---
 icon: "file-code"
-title: "Connect to OpenAPI at runtime"
-sidebarTitle: "OpenAPI to MCP"
-description: "Use MCPClient.from_openapi to turn an OpenAPI specification into a runtime MCP connection."
+title: "Use an API with an OpenAPI document"
+sidebarTitle: "OpenAPI"
+description: "Turn the operations of a web API into tools, without writing each one."
 ---
 
-Use [`MCPClient.from_openapi(...)`](/harnest/reference/api/mcp#mcpclient-from_openapi) to connect directly to an API described by OpenAPI. Harnest loads the spec and constructs a local FastMCP bridge when the MCP connection opens. There is no client-generation command or provisioning step.
+Many web APIs have an OpenAPI document that describes every operation. Harnest can read it and give the agent one tool for each. You write no request code.
 
-## Declare a client
+Choose the operations, though. A large API has hundreds, and a model with hundreds of tools chooses badly. Five good ones beat the whole API.
 
-<Tabs>
-  <Tab title="Bundled file">
-    ```python mcp/crm.py
-    from pathlib import Path
+## Example
 
-    from harnest.mcp import MCPClient
+<CodeGroup>
 
-    def client() -> MCPClient:
-        """Connect to CRM through its OpenAPI specification."""
-        return MCPClient.from_openapi(
-            Path(__file__).parent / "_specs" / "crm.yaml",
-            headers={"Authorization": "Bearer ${CRM_API_TOKEN}"},
-        )
-    ```
+```python mcp/crm.py
+from harnest.mcp import MCPClient
 
-    The `_specs` directory is excluded from Python capability discovery and copied into the compiled agent. Resolving the path beside `__file__` keeps it valid after deployment. A relative string path resolves against the runtime working directory.
-  </Tab>
-  <Tab title="Remote URL">
-    ```python mcp/crm.py
-    from harnest.mcp import MCPClient
 
-    def client() -> MCPClient:
-        return MCPClient.from_openapi(
-            "https://crm.example.com/openapi.json",
-            base_url="https://api.example.com/v1",
-            headers={"X-API-Key": "${CRM_API_KEY}"},
-            tools=["get_customer", "list_orders"],
-            prefix="crm",
-        )
-    ```
-
-    Remote specs are fetched at startup and reconnection, so their tools can change. Bundle a local spec for fixed deployments. Downloads do not follow redirects or receive API headers; download protected specs separately.
-  </Tab>
-</Tabs>
-
-`base_url` overrides the first top-level OpenAPI server URL. Supply it when a local spec has a relative server, lacks a server, or uses server variables. A relative server in a remote spec resolves against that spec's URL.
-
-Each `from_openapi` call creates one local bridge for one spec. For a second API, add another file such as `mcp/billing.py` with its own `client()` factory, spec and credentials. Use distinct tool prefixes if operation names overlap.
-
-If you already have an MCP server, including one hosted on Fused, connect to its endpoint with [`MCPClient.streamable_http()`](/harnest/build/mcp-client).
-
-## Runtime dependency
-
-Add the optional extra to the agent's existing dependency list:
+def client() -> MCPClient:
+    return MCPClient.from_openapi(
+        "https://crm.example.com/openapi.json",
+        headers={"X-API-Key": "${CRM_API_KEY}"},
+        tools=["get_customer", "list_orders"],
+        prefix="crm",
+    )
+```
 
 ```toml pyproject.toml
 [project]
-# Keep your existing project name, version, and dependencies.
+# Keep the other settings that you have here.
 dependencies = ["harnest[openapi]"]
 ```
 
-Run `harnest env sync .` to update the managed environment and its lock. If you manage your own interpreter, install `harnest[openapi]` alongside your framework's MCP adapter.
-
-## Credentials and policies
-
-`headers` supports the same `${VARIABLE}` references as other MCP connections. Values resolve when the connection opens and are sent only to the API. The spec's `securitySchemes` do not automatically provision credentials or perform OAuth consent.
-
-The standard stdio client options apply, including `tools`, `prefix`, `permission`, `tool_permissions`, and `timeout_seconds`. Omit `tools` to expose all operations. See [MCP Client](/harnest/build/mcp-client) for runtime permissions and trusted-code access.
-
-## Inspect and compile
-
-```bash
+```bash Check it
+harnest env sync .
+export CRM_API_KEY=your-key
 harnest mcp inspect crm
-harnest compile . --output .harnest/compiled
 ```
 
-Inspection starts the connection; compilation does not load the spec or contact services. The connection owns a FastMCP stdio subprocess using Harnest’s Python environment.
+</CodeGroup>
 
-For discovery without invoking an agent, use `harnest mcp inspect crm --project AGENT_DIR --json`. Inside an invocation, call tools through [`context.mcp("crm").call_tool(...)`](/harnest/reference/api/mcp#mcpcontext). Custom connections use argument-free `client.connect()` within Harnest's compilation or invocation context; they do not select a default framework in a standalone script.
+- `tools` lists the operations you want, by their `operationId` in the document. Leave it out to get all of them, for example to look around.
+- `prefix` puts `crm_` in front of each name. This avoids a clash if two APIs have an operation called `search`.
+- `${CRM_API_KEY}` is replaced with the environment variable when the connection opens. The key goes only to the API.
 
-## Supported specifications
+`harnest mcp inspect crm` connects and lists the tools. Do this before you run the agent. If the names or descriptions are poor, the model will have trouble as well. Then write a [tool](/harnest/build/agent-tools/server-tools) by hand for the important operations.
 
-The bridge supports OpenAPI 3.0 and 3.1 in JSON or YAML through FastMCP. Bundle external `$ref` files or URLs into one document first; internal `#/...` references are retained. Input documents are limited to 16 MiB. Source and operation validation happens when the connection starts.
+## Use a file instead of an address
 
-Swagger 2.0, OpenAPI 3.2, and automatic OAuth flows are not supported by this bridge.
+With an address, the document is loaded each time the agent starts. If the API changes, your tools change too. For a fixed version, use a file:
+
+```python mcp/crm.py
+import os
+from pathlib import Path
+
+from harnest.mcp import MCPClient
+
+SPEC = os.environ.get("CRM_SPEC", str(Path(__file__).parent / "_specs" / "crm.yaml"))
+
+
+def client() -> MCPClient:
+    return MCPClient.from_openapi(
+        SPEC,
+        base_url="https://api.example.com/v1",
+        headers={"Authorization": "Bearer ${CRM_API_TOKEN}"},
+        tools=["get_customer"],
+    )
+```
+
+While you build, Harnest reads `mcp/_specs/crm.yaml`. Folders that start with `_` are not searched for clients.
+
+<Warning>
+  In version 0.4.0, [`harnest compile`](/harnest/build/compile) does not copy this file into the compiled agent, and the connection fails in production. Copy the file to the server yourself and set `CRM_SPEC` to its path, as this example allows. Or use an address.
+</Warning>
+
+`base_url` is the address of the API. You need it if the document has none, or one that is relative or contains variables.
+
+For a document behind a login, download it first. Harnest sends your key only to the API, not to the address of the document.
+
+## Be careful with operations that change things
+
+Operations such as `delete_customer` become tools as well. Leave them out of `tools`, or ask for [approval](/harnest/build/mcp-client/permissions). All options of [MCP clients](/harnest/build/mcp-client) work here: permissions, time limits, and calling a tool from code with `context.mcp("crm")`.
+
+## What is supported
+
+- OpenAPI 3.0 and 3.1, in JSON or YAML, up to 16 MiB. Swagger 2.0 and OpenAPI 3.2 are not.
+- One document for each file in `mcp/`. Add a second file for a second API.
+- If your document refers to other files, combine them into one first.
+- Harnest does not log in for you. It does not act on the security section of the document, so send the key in `headers`.
+
+A mistake in the document appears when the agent connects, not when you compile. If the API already has an MCP server, [connect to that](/harnest/build/mcp-client) instead.

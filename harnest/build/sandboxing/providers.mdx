@@ -1,0 +1,135 @@
+---
+icon: "plug"
+title: "Connect your own sandbox"
+sidebarTitle: "Your own provider"
+description: "Use your company's isolation service, or a hosted one, in place of Docker."
+---
+
+Harnest does not run untrusted code itself. It passes the code to a provider, and the provider keeps it apart from everything else. The [Docker example](/harnest/build/sandboxing#run-code-in-docker) is one. If your company has another system for this, or you want to use a hosted service, write a small class that talks to it.
+
+<Warning>
+  The provider is what makes this safe. Running the code with `exec()` or in a normal subprocess on your server is not a sandbox, because the code can then read your keys and files.
+</Warning>
+
+## Example
+
+This one sends the code to a service over HTTP:
+
+<CodeGroup>
+
+```python sandbox/research.py
+from harnest.lib.runner import Runner
+from harnest.sandbox import Sandbox
+
+research = Sandbox.provider(Runner, name="runner", timeout_seconds=60)
+```
+
+```python lib/runner.py
+import os
+
+import httpx
+
+from harnest.sandbox import SandboxRequest, SandboxResult, SandboxStatus
+
+
+class Runner:
+    """Run code in the company's isolation service."""
+
+    def __init__(self) -> None:
+        self._client = httpx.Client(
+            base_url=os.environ["RUNNER_URL"],
+            headers={"Authorization": f"Bearer {os.environ['RUNNER_TOKEN']}"},
+        )
+
+    def execute(self, request: SandboxRequest) -> SandboxResult:
+        seconds = request.timeout_seconds or 60
+        response = self._client.post(
+            "/run",
+            json={
+                "code": request.code,
+                "user": request.context.user_id,
+                "seconds": seconds,
+            },
+            timeout=seconds + 5,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if data["timed_out"]:
+            return SandboxResult(status=SandboxStatus.TIMED_OUT)
+        return SandboxResult(
+            stdout=data["stdout"],
+            stderr=data["stderr"],
+            exit_code=data["exit_code"],
+            status=(
+                SandboxStatus.SUCCEEDED
+                if data["exit_code"] == 0
+                else SandboxStatus.FAILED
+            ),
+        )
+```
+
+</CodeGroup>
+
+List `"research"` in `sandboxes` of your agent, and your tools can use it [like any other](/harnest/build/sandboxing). `Runner` is created when it is first used, and not when the server starts.
+
+Always set `status`. The default is "succeeded", so a class that forgets it reports every crash as a success.
+
+## What the provider must do
+
+Harnest checks which agent may use the sandbox, and passes on the limits. It cannot look inside your service. The service itself must:
+
+- keep the code of one user apart from that of another, also in files that stay behind
+- stop the code when its time is over, or when the request is cancelled
+- limit memory and the amount of output
+- limit the network
+
+`request.context` has `user_id`, `session_id`, and `agent_name`, so that you can keep them apart. `request.input_files` has files for the code, and you can return some as `output_files`.
+
+If you close a container or a connection yourself, see [clean up](/harnest/build/sandboxing/failures#clean-up-in-a-provider).
+
+## Promise network rules
+
+A tool may rely on "no network". So Harnest must know whether your provider can keep that promise. Say what it can do:
+
+<CodeGroup>
+
+```python lib/runner.py
+from harnest.sandbox import SandboxNetworkMode, SandboxProviderCapabilities
+
+
+class Runner:
+    sandbox_capabilities = SandboxProviderCapabilities(
+        network_modes=frozenset({SandboxNetworkMode.NONE, SandboxNetworkMode.ALLOWLIST}),
+        host_allowlist=True,
+        port_allowlist=True,
+        private_network_blocking=True,
+    )
+
+    # __init__ and execute as above. Send request.network_policy to your service.
+```
+
+```python sandbox/research.py
+from harnest.lib.runner import Runner
+from harnest.sandbox import Sandbox, SandboxNetworkPolicy
+
+research = Sandbox.provider(
+    Runner,
+    name="runner",
+    timeout_seconds=60,
+    network_policy=SandboxNetworkPolicy.allowlist(
+        "api.example.com", ports=(443,), block_private_networks=True
+    ),
+)
+```
+
+</CodeGroup>
+
+If a sandbox asks for something that the provider does not promise, the first use fails, and no code runs. Promise only what is enforced *outside* of the code, for example by a firewall. Checking addresses in Python is not enough. The allowed names are exact, without `*`, and must also hold after a redirect.
+
+Without `sandbox_capabilities`, leave out `network_policy`. The network is then up to your service.
+
+## Extra information
+
+`Sandbox.provider(..., metadata={"region": "eu"})` sends fixed values to `request.metadata`. With `SandboxResult(metadata=...)`, you can return values such as the cost. They reach your tool. Do not pass them to the model without looking at them.
+
+To share a provider between projects, make it an [extension](/harnest/build/extensions/create) with the `sandbox.provider` capability.

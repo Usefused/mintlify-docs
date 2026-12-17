@@ -2,50 +2,230 @@
 icon: "comments"
 title: "Connect a messaging channel"
 sidebarTitle: "Channels"
-description: "Bind a messaging platform to an agent, check incoming events and deliver replies through your own adapter."
+description: "Let people talk to your agent in Slack or another chat platform."
 ---
 
-A [channel binding](/harnest/reference/api/channels) identifies a platform, a transport adapter and the installations and conversations that may reach your agent. Your integration supplies the adapter and authenticates incoming events.
+Your users may already be in Slack or Teams all day. A channel brings the agent to them: someone mentions it in a conversation, and it answers in the same thread.
 
-## Declare a binding
+Chat platforms are easy to get almost right. They send the same message twice when you are slow to answer. They send messages from channels and people you did not expect. And if your server restarts between getting the answer and posting it, the answer is lost. Harnest provides the part that handles this: a worker that saves each message, checks who sent it, calls the agent once, and saves the reply before sending it.
 
-Run the following command from your agent folder. Replace `direct` with the name of your registered adapter.
+Harnest does not include a ready-made Slack or Teams connection. You write a small adapter for your platform and a small server that receives its messages. This page has both for Slack.
 
-```bash
-harnest add channel slack --via direct
-```
+## How a message travels
 
-Edit the generated binding to allow specific installations and conversations. Empty allowlists deny access.
+1. Slack sends an event to your gateway, a small web server that you run next to the agent.
+2. The gateway checks Slack's signature, saves the message, and answers Slack straight away.
+3. The worker picks up the message and calls the agent over HTTP.
+4. The worker saves the answer, then posts it in the thread.
+
+## A Slack bot
+
+The gateway below answers when someone mentions your Slack app in a channel. It talks to an agent that is already running with `harnest serve`.
+
+<CodeGroup>
 
 ```python channels/slack.py
-from harnest.channels import ChannelBinding
+import httpx
+
+from harnest.channels import (
+    ChannelAdapter,
+    ChannelBinding,
+    ChannelEvent,
+    ChannelReply,
+    register_channel_adapter,
+)
+
+
+class _SlackAdapter(ChannelAdapter):
+    platform = "slack"
+
+    def __init__(self, config) -> None:
+        self._token = config.get("token", "")
+        self._client = None
+
+    async def start(self) -> None:
+        self._client = httpx.AsyncClient(
+            base_url="https://slack.com/api/",
+            headers={"Authorization": f"Bearer {self._token}"},
+        )
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    def normalize_event(self, raw) -> ChannelEvent:
+        event = raw["event"]
+        return ChannelEvent(
+            platform="slack",
+            installation_id=raw["team_id"],
+            provider_event_id=raw["event_id"],
+            kind=event["type"],
+            sender_id=event["user"],
+            conversation_id=event["channel"],
+            message_id=event["ts"],
+            thread_id=event.get("thread_ts"),
+            occurred_at=float(event["ts"]),
+            content=event["text"],
+        )
+
+    async def send_reply(self, reply: ChannelReply):
+        response = await self._client.post(
+            "chat.postMessage",
+            json={
+                "channel": reply.conversation_id,
+                "thread_ts": reply.reply_to["thread_id"],
+                "text": reply.content,
+            },
+        )
+        result = response.raise_for_status().json()
+        if not result["ok"]:
+            raise RuntimeError(result["error"])
+        return {"ts": result["ts"]}
+
+
+register_channel_adapter("slack_api", _SlackAdapter)
+
 
 def binding() -> ChannelBinding:
     return ChannelBinding(
         platform="slack",
-        extension="direct",
-        allowed_installations=("T1",),
-        allowed_conversations=("C1",),
+        extension="slack_api",
+        allowed_installations=("T0123",),
+        allowed_conversations=("C0456",),
     )
 ```
 
-## Verify the adapter
+```python slack_gateway.py
+import asyncio
+import hashlib
+import hmac
+import os
+import time
+from contextlib import asynccontextmanager
 
-Register your adapter factory with `register_channel_adapter` when your integration loads. Import the registration code from the binding module so the CLI can find it. The adapter’s `normalize_event` method converts a verified payload into a `ChannelEvent`. Keep normalization offline and send replies through `send_reply`.
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from harnest.channels import ChannelHTTPInvoker, ChannelWorker, create_channel_adapter
+from harnest.durability import SQLiteDurabilityStore
 
-```bash
-harnest channels inspect .
-harnest channels test . --platform slack --fixture ./mention.json
+from channels.slack import binding
+
+
+def check_signature(request: Request, body: bytes) -> None:
+    """Refuse any request that Slack did not sign."""
+    sent_at = request.headers.get("X-Slack-Request-Timestamp", "0")
+    secret = os.environ["SLACK_SIGNING_SECRET"].encode()
+    expected = "v0=" + hmac.new(
+        secret, f"v0:{sent_at}:".encode() + body, hashlib.sha256
+    ).hexdigest()
+    fresh = abs(time.time() - float(sent_at)) < 300
+    if not fresh or not hmac.compare_digest(
+        expected, request.headers.get("X-Slack-Signature", "")
+    ):
+        raise HTTPException(401)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    policy = binding()
+    adapter = create_channel_adapter(
+        policy.extension, {"token": os.environ["SLACK_BOT_TOKEN"]}
+    )
+    store = SQLiteDurabilityStore("slack-gateway.db")
+    agent = httpx.AsyncClient(base_url=os.environ["AGENT_URL"], timeout=120)
+    await adapter.start()
+    await store.start()
+    app.state.adapter = adapter
+    app.state.worker = ChannelWorker(
+        application_id="support",
+        binding_id="slack",
+        binding=policy,
+        store=store,
+        invoke=ChannelHTTPInvoker(agent, lambda actor: {"X-Channel-User": actor}),
+        send=adapter.send_reply,
+        allowed_senders=("U0789",),
+    )
+    stop = asyncio.Event()
+    running = asyncio.create_task(app.state.worker.run(stop))
+    yield
+    stop.set()
+    await running
+    await agent.aclose()
+    await store.close()
+    await adapter.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.post("/slack/events")
+async def slack_events(request: Request):
+    check_signature(request, await request.body())
+    payload = await request.json()
+    if payload["type"] == "url_verification":
+        return {"challenge": payload["challenge"]}
+    await app.state.worker.admit(app.state.adapter.normalize_event(payload))
+    return {"ok": True}
 ```
 
-Check that `extension_registered` is `true`. The fixture command normalizes a sample payload without delivering a reply. Use synthetic data because the command prints the normalized event.
+</CodeGroup>
 
-## Process messages
+**`channels/slack.py`** describes Slack. `normalize_event` turns Slack's message into a `ChannelEvent`, and `send_reply` posts an answer. `binding` says which workspaces and channels the bot serves. `harnest add channel slack --via slack_api` creates this file with only the binding.
 
-Run a `ChannelWorker` with a started tier 2 or higher [durability store](/harnest/reference/api/durability), an explicit sender allowlist and callbacks for invoking the agent and sending replies. Keep the application and binding IDs stable across restarts.
+**`slack_gateway.py`** receives messages and runs the worker. Change the example IDs (`T0123`, `C0456`, `U0789`) to your own. All three lists must contain something. The worker ignores messages from any other workspace, channel, or person.
 
-1. Authenticate the event at the provider boundary, then normalize it.
-2. Pass it to `await worker.admit(event)`. A returned job ID means the store accepted the event. `None` means the event failed policy checks. If persistence fails, leave the delivery available for retry.
-3. Run `await worker.run(stop)` to process queued work. The worker persists the reply before delivery and deduplicates repeated provider event IDs within the binding and installation.
+## Run it
 
-Reconcile interrupted invocations or sends with the provider before retrying when the outcome is uncertain.
+<Steps>
+  <Step title="Create a Slack app">
+    In Slack, create an app with the `app_mentions:read` and `chat:write` permissions and subscribe it to the `app_mention` event. Install it in your workspace and invite it to a channel. Set the request URL to `https://your-address/slack/events` once the gateway is running.
+  </Step>
+  <Step title="Test the adapter without Slack">
+    Save an example event as `mention.json`, with invented names, then run:
+
+    ```bash
+    harnest channels inspect .
+    harnest channels test . --platform slack --fixture mention.json
+    ```
+
+    The first command should show `"extension_registered": true`. The second prints the event as the agent will see it. Neither sends anything.
+  </Step>
+  <Step title="Start the agent and the gateway">
+    ```bash
+    harnest serve .
+    ```
+
+    In a second terminal, from the same folder:
+
+    ```bash
+    export AGENT_URL=http://127.0.0.1:1907
+    export SLACK_BOT_TOKEN=xoxb-your-token
+    export SLACK_SIGNING_SECRET=your-secret
+    python -m uvicorn slack_gateway:app --port 8080
+    ```
+  </Step>
+  <Step title="Mention the bot">
+    Write `@your-app hello` in the channel. The answer appears in a thread under your message.
+  </Step>
+</Steps>
+
+## Conversations and users
+
+Each person has their own conversation with the agent in each thread. Follow-up messages in the thread continue it. If a second person writes in the same thread, they get a separate conversation, so one user's details do not reach another.
+
+The worker passes a private ID for the person to your `headers_for_actor` function, here as `X-Channel-User`. While you develop, the agent ignores it and treats everyone as one user. Before you go live, add an [authenticator](/harnest/runtime/authentication-and-credentials) that checks a secret shared with the gateway and then uses this header as the user ID. Never trust the header without the secret.
+
+## When something goes wrong
+
+| What happens | What the worker does |
+|---|---|
+| Slack sends the same event twice | Answers once |
+| The gateway restarts before the agent was called | Continues with the saved message |
+| The gateway restarts before the reply was posted | Posts the saved reply, without calling the agent again |
+| The agent call or the post fails halfway | Stops, and marks the job `execution_unknown` or `delivery_unknown` |
+| The agent needs [approval](/harnest/build/human-in-the-loop) | Stops. The bundled connection cannot ask for approval in chat |
+
+The worker does not try again when it cannot know whether the message got through, because a second try could repeat an action. Check the conversation in Slack, then decide.
+
+Keep `application_id` and `binding_id` the same between releases. They identify the saved messages. With more than one gateway, use [`PostgresDurabilityStore`](/harnest/reference/api/durability#postgresdurabilitystore) in place of the SQLite file so that they share the work.
+
+See the [channels API](/harnest/reference/api/channels) for every class.

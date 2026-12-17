@@ -1,53 +1,44 @@
 ---
 icon: "arrows-rotate"
-title: "Development reload"
-sidebarTitle: "Development reload"
-description: "Recompile authored changes and replace the local agent process without mutating a running graph."
+title: "Reload while you build"
+sidebarTitle: "Reload while you build"
+description: "Save a file, and the running agent changes."
 ---
 
-Use reload while editing a local agent:
-
 ```bash
-harnest serve AGENT_DIR --reload
+harnest serve . --reload
 ```
 
-Reload builds and validates a fresh artifact for each stable source change. It reuses compiler dependencies, never modifies a running graph.
+Now keep the playground open and change a tool, the instructions, or a skill. When you save, Harnest builds the agent again and starts it with the change. The old one answers until the new one is ready.
 
-## Reload sequence
+If your change has an error, Harnest prints it and keeps the old agent running. Fix the file and save again.
 
-<Steps>
-  <Step title="Detect a stable change">
-    Harnest fingerprints authored files and debounces consecutive writes. Generated environments, compiled output, caches, bytecode, and `.env` files do not trigger reloads.
-  </Step>
-  <Step title="Prepare a generation">
-    Dependency changes synchronize a fingerprinted environment first and replace the warm compiler when its interpreter or configured environment changes. Harnest then validates and compiles a new immutable artifact while the current server remains available.
-  </Step>
-  <Step title="Replace the process">
-    After compilation succeeds, Harnest asks the current process to shut down gracefully and starts the new generation. Lifecycle resources, Harnest Extensions, MCP Clients, and storage connections close and reopen through their normal hooks.
-  </Step>
-</Steps>
+## What happens to my conversation?
 
-| Outcome | Running server |
-|---|---|
-| Dependency resolution or compilation succeeds | Replaced with the new generation |
-| Dependency resolution or compilation fails | Previous generation stays active |
-| New process exits during startup | Previous artifact is restored |
-| Reload command stops | Active process receives graceful shutdown |
+It depends on where [sessions](/harnest/runtime/session-storage) are kept. A new project keeps them in memory, and each reload starts a new process, so they are gone. To keep a conversation while you work on the agent, use a database, also on your own machine.
 
-Ordinary requests drain during shutdown. A process that does not close within 10 seconds is stopped so reload cannot hang indefinitely.
+An answer that is being written has ten seconds to finish before the old process stops.
 
-## State across reloads
+If you change the steps of a [graph](/harnest/build/agents/graphs), start a new conversation. A saved run may point to a step that no longer exists.
 
-| State | Behavior |
-|---|---|
-| External session and checkpoint stores | Available to the replacement process |
-| `MemoryStore` | Process-local state is lost |
-| Dynamic [`SkillSource`](/harnest/reference/api/skills#skillsource) content | Already updates at runtime; no process reload required |
-| In-flight non-durable request | Drains during graceful shutdown or is stopped at the timeout |
-| Durable execution | Can recover from shared storage when the changed code remains compatible |
+## New packages
 
-<Warning>
-  Reload is a local development feature. It forces a loopback host, rejects `--allow-remote`, and cannot be combined with `--output`. Production changes must compile a new artifact and use the deployment platform's rollout strategy.
-</Warning>
+To add a package while the server runs:
 
-Changing graph structure may make existing framework-specific checkpoints incompatible. Start a new development session after structural graph changes.
+```bash
+uv add --no-sync httpx
+```
+
+This changes `pyproject.toml`. Harnest sees it, installs the package, and restarts. Without `--no-sync`, `uv` would change the packages under the running process.
+
+## What does not trigger a reload
+
+Environment variables. The server has the ones from the moment when you started it. To use a new value, stop it and start it again. Harnest does not read `.env` files.
+
+Changes in `.harnest/` are ignored too.
+
+[Skills from a database](/harnest/build/agent-skills/sources) need no reload at all. Harnest asks for them while the agent runs.
+
+<Note>
+  This is for your own machine. It works only on `127.0.0.1`. To update an agent in production, compile and deploy it again.
+</Note>

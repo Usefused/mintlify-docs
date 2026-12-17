@@ -1,0 +1,95 @@
+---
+icon: "filter"
+title: "Choose skills automatically"
+sidebarTitle: "Automatic selection"
+description: "Give the agent the right skills before it starts, so that it does not have to look for them."
+---
+
+Normally, the agent looks for skills itself. It reads the list, loads one, and then answers. That takes extra model calls, and with fifty skills, it sometimes does not look at all.
+
+With automatic selection, a small model reads the question and the descriptions first. It picks the skills that fit, and the agent starts with their text already there.
+
+Try it when you have many skills and see in the [traces](/harnest/runtime/telemetry) that the agent misses the right one. With five skills, you do not need it.
+
+## Example
+
+<CodeGroup>
+
+```python agent.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+from harnest.skills import DecisionSkillSelector
+
+root_agent = Agent(
+    name="support",
+    model=LiteLLMModel.from_openai_environment(),
+    skill_selection=DecisionSkillSelector(
+        instructions="Select the skills that are needed to answer this question.",
+        max_skills=3,
+    ),
+)
+```
+
+```python lifecycle/decisions.py
+from harnest import context, lifecycle
+from harnest.decisions import Decisions
+from harnest.judges import Judge
+
+
+@lifecycle.resource
+@context.provider("decisions")
+async def decisions():
+    yield Decisions(providers={"model": Judge(max_tokens=1000)}, bindings=())
+```
+
+</CodeGroup>
+
+`lifecycle/decisions.py` says which model chooses. `Judge` is the model that your agent uses. `max_tokens` is important here: the answer contains a word for each skill, and the default of 64 tokens is enough for only a few. A smaller one is usually good enough, and faster: see [providers](/harnest/build/models-and-libraries/typed-decisions/providers). If you already use [typed decisions](/harnest/build/models-and-libraries/typed-decisions), you have this file, and nothing to add.
+
+The model is asked one question for each skill: select or skip? It sees the name and the description, and not the text. So improve the description if it picks the wrong ones.
+
+## Settings
+
+| Setting | Default | |
+|---|---|---|
+| `instructions` | | What to look for |
+| `max_skills` | 3 | At most this many are loaded |
+| `max_candidates` | 30 | How many skills are considered |
+| `timeout_seconds` | 10 | For finding, choosing, and loading together |
+| `fallback` | `DISCOVERY` | What happens if it fails |
+| `provider` | | The name of the provider, if you have several |
+
+If the choice fails or takes too long, the agent looks for skills itself, as if you had not turned this on. With `fallback=DecisionSkillSelector.ERROR`, the request fails instead. Use that only if an answer without the skill would be worse than no answer.
+
+## Give it more to go on
+
+By default, only the user's message is sent. If your app knows more, for example which product the user has open, add it:
+
+```python agent.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+from harnest.skills import DecisionSkillSelector, SkillContext
+
+
+def question(context: SkillContext) -> dict:
+    return {"task": context.task, "product": context.state.get("product")}
+
+
+root_agent = Agent(
+    name="support",
+    model=LiteLLMModel.from_openai_environment(),
+    skill_selection=DecisionSkillSelector(
+        instructions="Select the skills for this question and this product.",
+        input=question,
+    ),
+)
+```
+
+`context.task` is the user's message, and `context.state` is the data of the conversation. What you return is all that the model gets, so leave out what it should not see. The function may be `async`.
+
+## Good to know
+
+- If the user writes `$late-delivery`, that skill is loaded first.
+- The agent can still look for more skills itself.
+- The choice is made again for each request. Nothing is added to the saved conversation.
+- It chooses only from skills that this agent and this user may see. It gives no new tools or permissions.

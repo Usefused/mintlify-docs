@@ -1,0 +1,116 @@
+---
+icon: "scale-balanced"
+title: "Score answers with a model"
+sidebarTitle: "Judges and results"
+description: "Ask a second model whether an answer was good, limit what it sees and costs, and read the scores."
+---
+
+A rule can check whether a tool failed. It cannot tell whether an answer was helpful. For that, use a judge: a second model that reads the question and the answer and scores them by your instructions.
+
+A judge reads what real people wrote. So you decide first which text it may see, and then how many times a day it may be asked.
+
+## Add a judge
+
+<CodeGroup>
+
+```python lib/helpful.py
+from harnest.judges import Judge
+
+HELPFUL = Judge.llm(
+    "helpful",
+    rubric=(
+        "Score 1 if the answer tells the user exactly what to do next. "
+        "Score 0.5 if it is correct but has no next step. Otherwise score 0."
+    ),
+    version="1",
+)
+```
+
+```python lib/privacy.py
+import re
+
+from harnest.evals import Evidence
+
+PRIVATE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\d{6,}")
+
+
+def project(text: Evidence) -> Evidence | None:
+    """Keep conversations with an email address or a long number away from the judge."""
+    if PRIVATE.search(text.input_text) or PRIVATE.search(text.output_text):
+        return None
+    return text
+```
+
+```python lifecycle/quality.py
+from harnest import evals
+from harnest.lib.helpful import HELPFUL
+from harnest.lib.privacy import project
+
+
+@evals.online(
+    store="quality",
+    revision="support-v3",
+    metrics=(evals.Metric.from_judge(HELPFUL, threshold=0.5),),
+    project=project,
+    max_calls_per_day=100,
+)
+def helpful(event: evals.Event):
+    if event.evidence is None:
+        return None
+    return evals.evaluate(metrics=["helpful"], reason="helpful")
+```
+
+</CodeGroup>
+
+You also need a [store](/harnest/build/evaluations/online-evaluation#choose-a-store) called `quality`.
+
+**`rubric`** is the instruction for the judge. Say what earns each score. "Rate the quality" gives a different answer every time.
+
+**`project`** decides what the judge may read. It gets the question and the answer, and returns them, a changed copy, or `None`. With `None`, `event.evidence` is empty and the text goes nowhere. Harnest does not look for personal data by itself, so this function is your privacy rule. The example is only a start. Your rule depends on what your users write.
+
+**`max_calls_per_day`** limits the cost. It counts for the agent as a whole, on all servers, and starts again at midnight UTC. Failed calls count too.
+
+The judge uses the same `OPENAI_MODEL`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY` as your agent. Pass `model="team/better-model"` to use another model at the same address.
+
+## Do you need a model?
+
+A check in code is free, and always gives the same answer. Use `Judge.function` if you can write the rule down:
+
+```python lib/billing.py
+from harnest.judges import Judge
+
+
+@Judge.function("invoice_steps", version="1", metered=False)
+def invoice_steps(state) -> bool:
+    """The answer says where to find an invoice."""
+    answer = state["answer"].casefold()
+    return "billing" in answer and "invoices" in answer
+```
+
+Use it in the same way, with `Metric.from_judge`. `metered=False` means that it costs nothing, so no daily limit is needed. See [judges](/harnest/build/models-and-libraries/typed-decisions/judges) for using the same check in other places.
+
+## Check the judge
+
+A judge can be wrong. Before you trust it, score 20 real answers yourself and compare. If you disagree often, make the rubric clearer and raise its `version`. Do this again when you change the judge's model.
+
+## Read the scores
+
+Scores show how the agent treats customers, so only people you choose may see them. Give them the claim `harnest:evals:review` with the value `True` in your [authenticator](/harnest/runtime/authentication-and-credentials).
+
+<Tabs>
+  <Tab title="Playground">
+    Click **Evals → Online**. Filter by revision or reason, and compare the scores with their thresholds. To see whether a release made things better, choose its `revision` and then the one before.
+  </Tab>
+  <Tab title="HTTP">
+    ```bash
+    curl -H "Authorization: Bearer $REVIEWER_TOKEN" \
+      "https://support.example.com/evaluations/online?revision=support-v3&limit=25"
+    ```
+
+    You can filter by `configuration` (the name of your function), `mode`, `reason`, `revision`, and `policy_version`. A page has at most 100 results. Pass `next_cursor` as `cursor` to get the next one.
+  </Tab>
+</Tabs>
+
+Reviewers see scores, reasons, and tool names. They do not see what people wrote, even if you save it.
+
+To put the scores on another dashboard, use an [exporter](/harnest/build/evaluations/components#send-scores-somewhere).

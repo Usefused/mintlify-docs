@@ -1,0 +1,143 @@
+---
+icon: "database"
+title: "Load skills from a database or API"
+sidebarTitle: "Skills from a database"
+description: "Let other people write skills, and change them without a new deployment."
+---
+
+Skills in the `skills/` folder are part of your agent. To change one, you deploy again. That is fine while developers write them. It is not fine when the support team wants to correct a sentence, or when each customer has their own rules.
+
+With a skill source, you keep skills wherever you like, and Harnest asks your code for them. The agent uses them like the ones in the folder.
+
+## Example
+
+This one reads skills from a web API. Two methods are enough: `list` says what there is, and `load` returns one.
+
+<CodeGroup>
+
+```python lib/handbook.py
+import os
+
+import httpx
+
+from harnest.skills import (
+    SkillDescriptor,
+    SkillDocument,
+    SkillNotFoundError,
+    SkillPage,
+    SkillSource,
+)
+
+
+class HandbookSkills(SkillSource):
+    """Skills that the support team writes in the company handbook."""
+
+    def __init__(self) -> None:
+        self._url = os.environ.get("HANDBOOK_URL", "https://handbook.example.com")
+
+    async def list(self, context, *, query=None, cursor=None, limit=50) -> SkillPage:
+        params = {"team": context.claims.get("team_id"), "limit": limit}
+        if query:
+            params["q"] = query
+        if cursor:
+            params["cursor"] = cursor
+        data = await self._get("/skills", params)
+        return SkillPage(
+            items=tuple(describe(item) for item in data["items"]),
+            next_cursor=data.get("next"),
+        )
+
+    async def load(self, skill_id, context, *, version=None) -> SkillDocument:
+        params = {"team": context.claims.get("team_id")}
+        if version:
+            params["version"] = version
+        data = await self._get(f"/skills/{skill_id}", params)
+        if data is None:
+            raise SkillNotFoundError(skill_id)
+        return SkillDocument(describe(data), data["text"])
+
+    async def _get(self, path, params):
+        params = {key: value for key, value in params.items() if value is not None}
+        async with httpx.AsyncClient(base_url=self._url, timeout=5) as client:
+            response = await client.get(path, params=params)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
+
+def describe(item: dict) -> SkillDescriptor:
+    return SkillDescriptor(
+        id=item["id"],
+        name=item["name"],
+        description=item["description"],
+        version=item["version"],
+    )
+```
+
+```python lifecycle/skills.py
+from harnest import lifecycle
+from harnest.lib.handbook import HandbookSkills
+
+
+@lifecycle.skills.source("handbook")
+def handbook() -> HandbookSkills:
+    return HandbookSkills()
+```
+
+```json What the API returns
+{
+  "items": [
+    {
+      "id": "late-delivery",
+      "name": "late-delivery",
+      "description": "What to offer when a parcel is late.",
+      "version": "7"
+    }
+  ],
+  "next": null
+}
+```
+
+</CodeGroup>
+
+Harnest calls your code during a request, and not when you compile. So the agent always gets the current skills.
+
+The agent sees the list with names and descriptions. It loads a skill only when it needs it. So the **description** matters most: it should say when the skill is useful.
+
+## Who may see a skill?
+
+This is up to you. `context` tells you who is asking: `context.user_id`, `context.claims` (the facts from [sign-in](/harnest/runtime/authentication-and-credentials)), and `context.agent_name`. Return only what this person may see, in `list` *and* in `load`. Never use a team name from the conversation.
+
+To open a connection once and share it, use a [resource](/harnest/runtime/lifecycle/application-resources) and get it with `context.resource("name")`.
+
+## Versions
+
+Give a skill a new `version` whenever its text changes. The first version that a request loads stays the same until the end of that request, so the rules do not change halfway. Harnest asks for exactly this version again. If it is gone, raise `SkillNotFoundError`.
+
+## Files that belong to a skill
+
+A skill can refer to other texts, such as a price table. If yours do, add a third method, `load_resource`, that returns a [`SkillResource`](/harnest/reference/api/skills#skillresource):
+
+```python
+async def load_resource(self, skill_id, path, context, *, version=None):
+    data = await self._get(f"/skills/{skill_id}/files/{path}", {"version": version})
+    if data is None:
+        raise SkillNotFoundError(path)
+    return SkillResource(skill_id, data["version"], path, data["text"])
+```
+
+## Search
+
+When there are many skills, the agent searches instead of reading the whole list. Its words arrive as `query`. Use the search of your database, and put the best match first. Searching by meaning often works better than searching for words.
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Caching" icon="bolt" href="/harnest/build/agent-skills/caching">
+    If your system is slow or far away.
+  </Card>
+  <Card title="Automatic selection" icon="filter" href="/harnest/build/agent-skills/selection">
+    Pick the right skills before the agent starts.
+  </Card>
+</CardGroup>

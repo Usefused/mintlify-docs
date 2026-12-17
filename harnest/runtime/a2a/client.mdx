@@ -1,94 +1,184 @@
 ---
-icon: "plug"
-title: "Call a remote A2A agent"
-sidebarTitle: "Call an agent"
-description: "Use the lazy A2A client directly or compose a remote agent as a graph node or Agent Tool."
+icon: "phone"
+title: "Call another agent"
+sidebarTitle: "Call another agent"
+description: "Use a remote agent as a tool, as a step in a graph, or from your own Python code."
 ---
 
-[`A2AClient`](/harnest/reference/api/a2a#a2aclient) discovers the remote Agent Card on first use. Choose a JSON-RPC or HTTP+JSON interface.
+To call an agent, you need the address of its Agent Card. It usually ends in `/.well-known/agent-card.json`. The other agent can be built with anything, as long as it speaks A2A.
 
-## Choose an explicit client operation
+There are three ways to use it. They differ in who decides to call.
 
 <Tabs>
-  <Tab title="Single response">
-    ```python lib/remote_support.py
-    from harnest.a2a import A2AClient
+  <Tab title="As a tool">
+    The model decides when to ask. This is the usual choice.
 
-    async def ask_support(question: str) -> dict:
-        """Send one blocking request to the approved support agent."""
+    ```python tools/inventory.py
+    from harnest.a2a import RemoteAgent
+    from harnest.agent import tool
 
-        async with A2AClient(
-            "https://support.example/.well-known/agent-card.json",
-            allowed_hosts=("support.example",),
-        ) as client:
-            result = await client.send(question)
-        return result.as_dict()
+    inventory = tool(
+        RemoteAgent(
+            name="inventory",
+            description="Ask how many of a product are in stock.",
+            card_url="https://inventory.example.com/.well-known/agent-card.json",
+        ).as_tool()
+    )
     ```
 
-    [`send`](/harnest/reference/api/a2a#a2aclient-send) waits for completion, interruption or timeout. Pass `return_immediately=True, wait=False` to manage a returned Task yourself.
+    The file, the variable, and `name` must all be `inventory`. The model reads your `description`, not the one in the card, so say when to use it.
   </Tab>
-  <Tab title="Stream updates">
-    ```python lib/remote_support.py
-    from harnest.a2a import A2AClient
+  <Tab title="As a step in a graph">
+    The call happens every time, at a fixed place.
 
-    async def stream_support(question: str):
-        """Yield normalized updates from one explicitly streamed request."""
+    ```python agent.py
+    from harnest.a2a import RemoteAgent
+    from harnest.graph import START, Edge, Event, Graph
 
-        async with A2AClient(
-            "https://support.example/.well-known/agent-card.json",
-            streaming=True,
-            allowed_hosts=("support.example",),
-        ) as client:
-            async for update in client.stream(question):
-                yield update
+    inventory = RemoteAgent(
+        name="inventory",
+        description="Says how many of a product are in stock.",
+        card_url="https://inventory.example.com/.well-known/agent-card.json",
+    )
+
+
+    def reply(stock: str) -> Event:
+        return Event(message=f"Our warehouse says: {stock}")
+
+
+    root_agent = Graph(
+        name="shop",
+        nodes={"inventory": inventory, "reply": reply},
+        edges=(Edge(START, "inventory"), Edge("inventory", "reply")),
+    )
     ```
+
+    The text from the remote agent is the input of the next step. On ADK, the user also sees the remote agent's own answer before yours. On LangGraph they see only `reply`.
+  </Tab>
+  <Tab title="From your code">
+    Your Python code decides. Use this in a tool that does more than pass on a question.
+
+    ```python tools/can_ship.py
+    from harnest.a2a import A2AClient
+    from harnest.agent import tool
+
+    INVENTORY = "https://inventory.example.com/.well-known/agent-card.json"
+
+
+    @tool
+    async def can_ship(sku: str) -> str:
+        """Check whether a product can ship today."""
+        async with A2AClient(INVENTORY, timeout=30) as client:
+            result = await client.send(f"How many {sku} are left?")
+        if result.state != "completed":
+            return "The inventory agent did not answer."
+        return result.text
+    ```
+
+    `result.text` has the answer, and `result.data` has structured data if the agent sent any. To ask a follow-up, pass `context_id=result.context_id` to the next `send`.
   </Tab>
 </Tabs>
 
-Use the [Task operations](/harnest/reference/api/a2a#client-operations) to inspect, subscribe to or cancel a known Task. If `send` times out or you cancel it, the client attempts remote cancellation only when it has an active Task ID.
+## Show the answer as it arrives
 
-## Add a remote agent to a graph
+`stream` gives you updates while the other agent works:
 
-[`RemoteAgent`](/harnest/reference/api/a2a#remoteagent) retains only opaque A2A context and Task references in graph state. It can run as a portable graph node:
+```python lib/inventory.py
+from harnest.a2a import A2AClient
 
-```python agent.py
-from harnest.graph import START, Edge, Graph
+INVENTORY = "https://inventory.example.com/.well-known/agent-card.json"
+
+
+async def follow(question: str) -> None:
+    async with A2AClient(INVENTORY, streaming=True) as client:
+        async for update in client.stream(question):
+            print(update.state, update.text)
+```
+
+```text
+submitted
+working
+working There are 7 left.
+completed There are 7 left.
+```
+
+`update.text` is the whole text so far, not only the new part.
+
+## Start a long job and come back later
+
+```python lib/reports.py
+from harnest.a2a import A2AClient
+
+REPORTS = "https://reports.example.com/.well-known/agent-card.json"
+
+
+async def start(question: str) -> str:
+    async with A2AClient(REPORTS) as client:
+        result = await client.send(question, return_immediately=True, wait=False)
+    return result.task_id
+
+
+async def check(task_id: str) -> str:
+    async with A2AClient(REPORTS) as client:
+        result = await client.get_task(task_id)
+    return result.text if result.state == "completed" else result.state
+```
+
+Save the task ID where you can find it again. `cancel_task` stops the job, and `subscribe` follows it. Not every agent answers with a task. If it finished at once, `task_id` is `None` and the answer is in `text`.
+
+Without `wait=False`, `send` waits until the job is done, for up to 300 seconds. Change that with `timeout`. If the time runs out, the client asks the other agent to stop.
+
+## Sign in to the other agent
+
+Name what you need, and Harnest gets it from your [credential provider](/harnest/runtime/authentication-and-credentials) for the user who is asking:
+
+<CodeGroup>
+
+```python RemoteAgent
 from harnest.a2a import RemoteAgent
 
 inventory = RemoteAgent(
     name="inventory",
-    description="Checks availability with the inventory agent.",
-    card_url="https://inventory.example/.well-known/agent-card.json",
-    allowed_hosts=("inventory.example",),
-)
-
-root_agent = Graph(
-    name="inventory_flow",
-    nodes={"inventory": inventory},
-    edges=(Edge(START, "inventory"),),
+    description="Says how many of a product are in stock.",
+    card_url="https://inventory.example.com/.well-known/agent-card.json",
+    audience="inventory-agent",
+    scopes=("stock:read",),
 )
 ```
 
-When model-led delegation is a better fit, expose the same boundary as a discovered Agent Tool:
-
-```python tools/inventory_agent.py
-from harnest.a2a import RemoteAgent
+```python A2AClient, inside a tool
+from harnest import context
+from harnest.a2a import A2AClient
 from harnest.agent import tool
 
-inventory_agent = tool(
-    RemoteAgent(
-        name="inventory_agent",
-        description="Ask the inventory agent about product availability.",
-        card_url="https://inventory.example/.well-known/agent-card.json",
-        allowed_hosts=("inventory.example",),
-    ).as_tool()
+
+@tool
+async def ask_inventory(question: str) -> str:
+    """Ask the inventory agent."""
+    credential = await context.credentials.resolve("inventory-agent", scopes=("stock:read",))
+    card = "https://inventory.example.com/.well-known/agent-card.json"
+    async with A2AClient(card) as client:
+        result = await client.send(question, credential=credential)
+    return result.text
+```
+
+</CodeGroup>
+
+The credential goes only into the request. It is not logged and the model does not see it.
+
+## Which addresses are allowed
+
+A card says where its agent lives. A changed or malicious card could point somewhere else and collect your questions and credentials. So Harnest calls an agent only on the same host as its card. If the agent really is on another host, allow it by name:
+
+```python
+RemoteAgent(
+    name="inventory",
+    description="Says how many of a product are in stock.",
+    card_url="https://cards.example.com/inventory.json",
+    allowed_hosts=("inventory.example.com",),
 )
 ```
 
-## Keep network and credentials explicit
+Addresses must use HTTPS, except on your own machine. `allow_insecure=True` permits plain HTTP, for a private network where you accept the risk.
 
-HTTPS is the default. Plain HTTP is accepted automatically for loopback development; another HTTP host requires `allow_insecure=True`. A discovered interface may stay on the Agent Card host or one of `allowed_hosts`, which prevents an Agent Card from silently redirecting authority elsewhere.
-
-For an authenticated remote agent, set `audience` and `scopes` on `RemoteAgent`, or resolve a [`Credential`](/harnest/reference/api/credentials#credential) and pass it to an explicit `A2AClient` operation. Credentials enter only the final request headers. See [Authentication and credentials](/harnest/runtime/authentication-and-credentials).
-
-[`A2AResult`](/harnest/reference/api/a2a#a2aresult) normalizes text and structured DataPart content into `text` and `data`. Raw protocol messages, Tasks, file parts, and URL parts remain available through `result.message` or `result.task` when trusted code needs the official A2A representation.
+See [`A2AClient`](/harnest/reference/api/a2a#a2aclient) and [`RemoteAgent`](/harnest/reference/api/a2a#remoteagent) for every option.

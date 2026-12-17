@@ -1,94 +1,119 @@
 ---
-icon: "user-check"
-title: "Approvals and client tools"
-sidebarTitle: "Approvals & tools"
-description: "Handle required actions and resume suspended invocations over JSON, SSE, or WebSocket."
+icon: "reply"
+title: "Respond from your app"
+sidebarTitle: "Respond from your app"
+description: "The agent needs a yes, or something from the browser. Show it to the user, and send the answer back."
 ---
 
-Approvals and client-hosted tools suspend the current invocation before external input is needed.
+Sometimes the agent cannot finish by itself. A tool needs a [person's approval](/harnest/build/agent-tools/human-approvals), or it [runs in the user's browser](/harnest/build/agent-tools/client-tools). Then the response has the status `requires_action`, and `requiredAction` says what your app has to do.
 
-| Required action | JSON | SSE or WebSocket | Resume with |
-|---|---|---|---|
-| Human approval | `requires_action` | `approval.requested` | HTTP decision or `approval.decision` frame |
-| Client-hosted tool | `requires_action` | `client_tool.requested` | HTTP result or `client_tool.result` frame |
+If you use [AG-UI](/harnest/runtime/ag-ui), the library does this for you. This page is for your own client.
+
+## Example
+
+<CodeGroup>
+
+```js chat.js
+const tools = {
+  // Tools that run in the browser, by name
+  current_page: async () => ({ title: document.title, url: location.href }),
+};
+
+async function post(path, body) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error((await response.json()).detail);
+  return response.json();
+}
+
+export async function ask(input, sessionId) {
+  let response = await post("/responses", { input, sessionId });
+
+  while (response.status === "requires_action") {
+    const action = response.requiredAction;
+    if (action.type === "human_approval") {
+      const decision = confirm(action.message) ? "approve" : "deny";
+      response = await post(`/approvals/${action.id}`, { decision });
+    } else {
+      const output = await tools[action.name](action.arguments);
+      response = await post(`/client-tools/${action.id}`, { output });
+    }
+  }
+  return response;
+}
+```
+
+```json An approval
+{
+  "id": "resp_7fb54e9f",
+  "sessionId": "f3b43705",
+  "status": "requires_action",
+  "requiredAction": {
+    "type": "human_approval",
+    "id": "approval_89e2bb8f",
+    "action": "tool:refund_order",
+    "message": "Refund order A-100?",
+    "expiresAt": "2026-12-17T17:22:12+00:00"
+  }
+}
+```
+
+```json A browser tool
+{
+  "id": "resp_7fb54e9f",
+  "sessionId": "f3b43705",
+  "status": "requires_action",
+  "requiredAction": {
+    "type": "client_tool",
+    "id": "client_tool_5c21",
+    "name": "current_page",
+    "arguments": {},
+    "expiresAt": "2026-12-17T17:22:12+00:00"
+  }
+}
+```
+
+</CodeGroup>
+
+When you send the answer, you get the same response back, continued. It may be complete, or ask for the next thing. That is why the example uses `while` and not `if`.
 
 ## Decide an approval
 
-<Tabs>
-  <Tab title="HTTP approve">
-    ```http
-    POST /approvals/{approvalId}
-    Content-Type: application/json
-
-    {"decision":"approve"}
-    ```
-  </Tab>
-  <Tab title="HTTP deny">
-    ```http
-    POST /approvals/{approvalId}
-    Content-Type: application/json
-
-    {"decision":"deny"}
-    ```
-  </Tab>
-  <Tab title="WebSocket">
-    Reply on the active `/live` connection with the response and approval IDs issued by Harnest:
-
-    ```json
-    {"type":"approval.decision","responseId":"resp_...","approvalId":"approval_...","decision":"approve"}
-    ```
-
-    Harnest commits the decision, sends `approval.resolved`, and only then resumes execution on that socket. Use `decision: "deny"` to reject the action.
-  </Tab>
-</Tabs>
-
-The HTTP endpoint remains available when the approving interface does not own the live socket. Both paths apply the same user, response, approval, expiry, and one-time-use checks.
-
-## Approval outcomes
-
-| Outcome | Runtime behavior |
+| With | Send |
 |---|---|
-| Approved | Resume the suspended task |
-| Denied or expired | Do not run protected code |
-| Reused decision | Reject the consumed approval |
-| Binding changed | Reject the mismatched approval |
-| Later protected block | Create another request |
+| HTTP | `POST /approvals/{id}` with `{"decision": "approve"}` or `{"decision": "deny"}` |
+| WebSocket | `{"type": "approval.decision", "responseId": "...", "approvalId": "...", "decision": "approve"}` |
 
-A live suspension continues at the protected block. When resuming a durable wait, Harnest can re-enter the tool. Use [recorded steps](/harnest/runtime/durable-execution#record-work-and-wait-for-a-signal) and idempotency keys for earlier writes.
+After "deny", the protected code does not run. The same happens when nobody answers before `expiresAt`.
 
-## Recover a response
+Each approval works once, for one action, and only for the user it was made for. A second click gets an error, usually `409`. If the model wants to make another refund, the user is asked again.
 
-[Poll the original response](/harnest/runtime/durable-execution#poll-a-response) with the same authenticated user and session. For `requires_action`, use the returned approval or client-tool ID.
-
-With a managed `durable.Agent` or `durable.Graph` and a [persistent provider with leases](/harnest/runtime/task-storage#implement-a-provider), poll the original response after a restart. Submit the decision or result using the recovered action ID. The response can stay `in_progress` while Harnest resumes execution.
-
-Other runs need the original serving process. Advanced mode depends on the native components you supply.
+In a stream, the question arrives as `approval.requested`. After it, the stream ends with `response.completed` and the status `requires_action`. Send the decision over HTTP. On a WebSocket, send it on the same connection, and the answer goes on there.
 
 ## Submit a client-tool result
 
-<Tabs>
-  <Tab title="HTTP">
-    ```http
-    POST /client-tools/{requestId}
-    Content-Type: application/json
+| With | Send |
+|---|---|
+| HTTP | `POST /client-tools/{id}` with `{"output": ...}` |
+| WebSocket | `{"type": "client_tool.result", "requestId": "...", "output": ...}` |
 
-    {"output":{"title":"Harnest documentation"}}
-    ```
-  </Tab>
-  <Tab title="WebSocket">
-    Reply to `client_tool.requested` with a `client_tool.result` frame using the same request ID.
-  </Tab>
-</Tabs>
+The output must match what the tool [declares as its result](/harnest/build/agent-tools/client-tools). Harnest checks it before the agent continues.
 
-Submitted output is identity-bound, consumed once, and validated before execution resumes.
+If the action has `privateInput: true`, show a form with the fields from `inputSchema` and send the values the same way. They go to your code and not to the model. Do not save them in your chat history or your logs. See [private input](/harnest/build/agent-tools/private-input).
 
-For [`@client_input`](/harnest/build/agent-tools/client-tools#private-client-input), the original process must still be running. The action includes `privateInput: true` and `inputSchema`. Send the private form through the same HTTP `output` field or WebSocket result frame. Harnest delivers it only to the application handler and returns the separately authored public response. Keep the submitted value out of client transcripts and telemetry. [AG-UI clients](/harnest/runtime/ag-ui/interactions#private-client-input) use an explicit interrupt resume.
+## Recover a response
 
-<CardGroup cols={2}>
-  <Card title="Human approval authoring" icon="user-check" href="/harnest/build/agent-tools/human-approvals">
-    Choose always-on or dynamic approval and bind it to the exact operation.
-  </Card>
-  <Card title="Client-hosted tools" icon="display" href="/harnest/build/agent-tools/client-tools">
-    Declare typed work owned by the connected client.
-  </Card>
-</CardGroup>
+The user closes the laptop and comes back an hour later. Ask for the response again:
+
+```http
+GET /responses/{id}?sessionId={sessionId}
+```
+
+If it still has the status `requires_action`, `requiredAction` is there again, and you can show the question.
+
+For this to work after the *server* has restarted, the agent must be [durable and have a database](/harnest/runtime/durable-execution#enable-restart-recovery). Private input is the exception: it always needs the same server, because the values are never saved.
+
+When a durable tool continues, it may start again from the top. What it did before the approval can happen twice, so protect it with a [recorded step](/harnest/runtime/durable-execution/steps-and-signals).

@@ -1,4 +1,4 @@
-Use [`@task`](#task) for local jobs or [`@durable.task`](/harnest/reference/api/durable#task) for replay. Call [`.defer()`](#taskcallable-defer) to queue work. Direct calls run inline. See [queue and wait examples](/harnest/build/queued-tasks#decide-whether-to-wait).
+Use [`@task`](#task) for local jobs or [`@durable.task`](/harnest/reference/api/durable#task) for replay. Call [`.defer()`](#taskcallable-defer) to queue work. Direct calls run inline. See [queue and wait examples](/harnest/build/queued-tasks#wait-for-the-result).
 
 ## Task parameters
 

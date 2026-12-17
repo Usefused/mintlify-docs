@@ -1,45 +1,77 @@
 ---
-icon: "arrows-rotate"
-title: "SubAgent framework behavior"
-sidebarTitle: "Framework behavior"
-description: "Choose portable graph composition, recursive ADK discovery, or an advanced child target."
+icon: "code-branch"
+title: "SubAgents on ADK and LangGraph"
+sidebarTitle: "ADK and LangGraph"
+description: "How each framework hands work to a SubAgent, and how to write one that works on both."
 ---
 
-Use explicit graph nodes when the multi-agent flow must move between ADK and LangGraph.
+The files are the same on both frameworks. What differs is who decides when a SubAgent is used.
 
-| Need | Use |
-|---|---|
-| Portable multi-agent flow | Explicit root graph nodes |
-| Dynamic runtime specialist | [`SubAgent`](/harnest/build/subagents/runtime-subagents) in managed ADK or LangGraph |
-| Recursive folder discovery | ADK folder SubAgents |
-| Nested LangGraph agents | Root graph topology |
-| Native child target | [`Agent.advanced(...)`](/harnest/reference/api/agent#agent-advanced) as a node or SubAgent |
+| | ADK | LangGraph |
+|---|---|---|
+| SubAgents in `subagents/` | The main agent chooses one by its `description` | You must connect them in a [graph](/harnest/build/agents/graphs) |
+| SubAgents under SubAgents | Yes, in folders | No. Put all agents in the main graph |
+| [SubAgents started from code](/harnest/build/subagents/runtime-subagents) | Yes | Yes |
 
-## Portable composition
+If a LangGraph project has an `Agent` in `agent.py` and files in `subagents/`, compiling fails and says so. Harnest does not ignore the files, because you would wonder why your specialist never answers.
 
-A portable graph names the SubAgent as a node. Harnest lowers the same topology to the selected framework.
+## Write it for both
 
-| Benefit | Result |
-|---|---|
-| Explicit routing | The graph shows when each child runs |
-| Framework portability | No recursive discovery dependency |
-| Testability | Unit tests can target the compiled graph |
+A graph works on both frameworks, and you can see exactly who gets which question:
 
-## Native children
+<CodeGroup>
 
-An `Agent.advanced(...)` wrapper can appear as a managed SubAgent or graph node.
+```python agent.py
+from harnest.graph import START, Edge, Event, Graph
 
-| Constraint | Rule |
-|---|---|
-| Root adapters | Embedded targets cannot use root input/output adapters |
-| ADK target | Must be `BaseAgent`, not `App` |
-| ADK name | Wrapper name must match the native agent name |
-| Native capabilities | Framework-owned and migrated manually |
 
-<Note>
-  A nested LangGraph [`Agent`](/harnest/reference/api/agent#agent) cannot consume a discovered sibling `subagents/` folder. Express that topology in the root graph. Runtime [`SubAgent`](/harnest/build/subagents/runtime-subagents) works in managed ADK and LangGraph, and is not available in advanced mode.
-</Note>
+def choose(request: str) -> Event:
+    money = any(word in request.lower() for word in ("invoice", "refund", "charge"))
+    return Event(output=request, route="billing" if money else "general")
 
-<Card title="ADK and LangGraph" icon="arrows-rotate" href="/harnest/runtime/adk-and-langgraph">
-  Review the complete managed and advanced portability boundary.
-</Card>
+
+def general(request: str) -> Event:
+    return Event(message="A colleague will help you with that.")
+
+
+root_agent = Graph(
+    name="support",
+    nodes={"choose": choose, "billing": "billing", "general": general},
+    edges=(
+        Edge(START, "choose"),
+        Edge("choose", "billing", route="billing"),
+        Edge("choose", "general", route="general"),
+    ),
+)
+```
+
+```python subagents/billing.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+
+billing = Agent(
+    name="billing",
+    model=LiteLLMModel.from_openai_environment(),
+    description="Answers questions about invoices and refunds.",
+    instruction="You handle questions about money. Always say the currency.",
+)
+```
+
+</CodeGroup>
+
+`"billing"` in `nodes` is the name of the SubAgent. To let a model choose instead of a list of words, use a [typed decision](/harnest/build/models-and-libraries/typed-decisions).
+
+## Use an agent you already have
+
+If you have an agent written directly for ADK or LangGraph, wrap it and use it as a SubAgent or as a step in a graph:
+
+```python subagents/legacy.py
+from harnest.agent import Agent
+from harnest.lib.legacy_agent import build_agent
+
+legacy = Agent.advanced(build_agent(), name="legacy")
+```
+
+It keeps its own tools and settings. Harnest does not add any to it. On ADK, it must be an agent (`BaseAgent`) and not an `App`, and its name must be the same as the wrapper's. An agent like this works only on its own framework. See [`Agent.advanced`](/harnest/reference/api/agent#agent-advanced).
+
+For all other differences, see [ADK and LangGraph](/harnest/runtime/adk-and-langgraph).

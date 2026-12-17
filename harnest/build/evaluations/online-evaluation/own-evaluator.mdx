@@ -1,0 +1,122 @@
+---
+icon: "share-from-square"
+title: "Use your own scorer"
+sidebarTitle: "Your own scorer"
+description: "Let Harnest choose the replies, and score them in a separate service or a nightly job."
+---
+
+Scoring does not have to happen in the agent's server. Perhaps your data team has a service for it, or it needs a large machine, or people do it by hand. In this case, Harnest puts the chosen replies in a queue. Your scorer takes them, works in its own time, and writes the scores back.
+
+## Put replies in the queue
+
+Return `evals.defer` instead of `evals.evaluate`:
+
+```python lifecycle/review.py
+from harnest import evals
+
+
+@evals.online(store="quality", name="external")
+def review_tools(event: evals.Event):
+    if not event.tool_error:
+        return None
+    return evals.defer(
+        metrics={"tool_accuracy": "2", "helpfulness": "1"},
+        reason="tool_failure",
+        capture={"trace_id": event.trace_id},
+    )
+```
+
+`metrics` lists the scores you want, each with its version. Harnest does not know what they mean. Your scorer does. `capture` gives the scorer what it needs, here a trace ID to look up the details.
+
+## Score them
+
+This worker takes one job at a time and writes the scores back. It needs the same [store](/harnest/build/evaluations/online-evaluation#choose-a-store), so use PostgreSQL if it runs on another machine.
+
+<CodeGroup>
+
+```python score_worker.py
+import asyncio
+import os
+
+from harnest import evals
+from harnest.evals import PostgresEvalStore
+
+from scoring import score_reply
+
+
+async def main() -> None:
+    store = PostgresEvalStore(os.environ["QUALITY_DATABASE_URL"], namespace="support-prod")
+    await store.start()
+    try:
+        while True:
+            leases = await store.claim_evaluations(
+                "support", configuration="external", limit=1, lease_seconds=60
+            )
+            if not leases:
+                await asyncio.sleep(10)
+                continue
+            lease = leases[0]
+            scores = [
+                evals.Score(
+                    metric=check.metric,
+                    version=check.version,
+                    status="scored",
+                    score=await score_reply(lease.result.capture, check.metric),
+                )
+                for check in lease.result.assignment.metrics
+            ]
+            await store.complete_evaluation(lease, scores=scores)
+    finally:
+        await store.close()
+
+
+asyncio.run(main())
+```
+
+```python scoring.py
+async def score_reply(capture: dict | None, metric: str) -> float:
+    """Replace this with your service. Return a number from 0 to 1."""
+    return 1.0
+```
+
+</CodeGroup>
+
+`"support"` is the agent's name and `"external"` is the `name` in the decorator. `namespace` must be the same as in the agent.
+
+A worker *claims* a job for 60 seconds. Other workers do not see it during that time, so you can run several. If a worker crashes, the job becomes free again after the 60 seconds.
+
+| Situation | What to do |
+|---|---|
+| A check takes longer than the claim | Call `await store.renew_evaluation(lease, lease_seconds=60)` in time and continue with the claim it returns. `None` means that you lost it, so stop |
+| Your service is down for a moment | Call `await store.retry_evaluation(lease, delay_seconds=30)` |
+| `complete_evaluation` returns `False` | Someone else finished the job, or your claim ran out. Nothing was written |
+
+All scores of a job are saved together. They then appear next to the others in the [Playground](/harnest/build/evaluations/online-evaluation/judges-and-results#read-the-scores).
+
+## Only read the queue
+
+If your system keeps its own list of what is done, you can read the jobs without claiming them. They stay in the queue until they expire:
+
+```python export_pending.py
+async def pending_checks(store):
+    cursor = None
+    while True:
+        page = await store.evaluations(
+            "support", configuration="external", mode="defer", cursor=cursor
+        )
+        for row in page.items:
+            for check in row.assignment.metrics:
+                yield row.record_id, row.capture, check.metric, check.version
+        cursor = page.next_cursor
+        if cursor is None:
+            return
+```
+
+## Give the scorer the conversation
+
+By default, the scorer does not see what people wrote. To include it:
+
+1. Add a [`project` function](/harnest/build/evaluations/online-evaluation/judges-and-results#add-a-judge) that decides which text may leave the agent.
+2. Pass `retain_evidence=True` to `evals.defer`.
+
+The text is then in `lease.result.assignment.evidence`. Anyone who can read the database can read it. To see which jobs belong to the same conversation, set a [`conversation_secret`](/harnest/build/evaluations/online-evaluation/saved-conversations#save-whole-conversations).

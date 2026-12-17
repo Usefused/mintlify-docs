@@ -1,0 +1,67 @@
+---
+icon: "bolt"
+title: "React to feedback"
+sidebarTitle: "React to votes"
+description: "Refuse a vote that breaks your rules, or tell another system about a bad one."
+---
+
+When a customer is unhappy, someone should know today, and not when they next open the inbox. With a hook, your code runs for each vote.
+
+## Example
+
+<CodeGroup>
+
+```python lifecycle/feedback_hooks.py
+from harnest import lifecycle
+from harnest.feedback import FeedbackRejected
+from harnest.lib.tickets import open_ticket
+from harnest.logging import get_logger
+
+logger = get_logger("feedback")
+
+
+@lifecycle.feedback.before
+def no_email_addresses(_context, vote):
+    """Refuse comments that contain an email address."""
+    if vote.comment and "@" in vote.comment:
+        raise FeedbackRejected()
+
+
+@lifecycle.feedback.after
+async def tell_support(context, event):
+    """Open a ticket for each bad answer."""
+    if event.kind == "created" and event.rating == "negative":
+        await open_ticket(reason=event.reason, idempotency_key=context.event_id)
+
+
+@lifecycle.feedback.on_error
+def log_problem(_context, failure):
+    logger.warning("feedback.failed", phase=failure.phase, error=failure.error_type)
+```
+
+```python lib/tickets.py
+async def open_ticket(*, reason: str | None, idempotency_key: str) -> None:
+    """Open a ticket in your support system."""
+```
+
+</CodeGroup>
+
+| Hook | Runs | Use it to |
+|---|---|---|
+| `before` | Before a vote is saved | Refuse it with `FeedbackRejected`. The app gets `422` |
+| `after` | After it is saved, changed, or withdrawn | Tell another system |
+| `on_error` | When saving or one of your hooks fails | Write a log entry |
+
+A hook takes two arguments and returns nothing. It can be a normal or an `async` function.
+
+## `after` is dependable
+
+The vote is safe before `after` runs, so a problem in your ticket system never loses a vote. Harnest tries your hook up to five times, also after a restart.
+
+This means that it can run twice for the same vote. Use `context.event_id` as the idempotency key, as above, and your ticket system ignores the second one.
+
+The event has the rating and the reason, but not the comment. Comments may contain private information, so they are not sent around. You can read them in the [inbox](/harnest/runtime/user-feedback/review).
+
+Keep the name of the file and the function while there may be open retries. Harnest finds your hook by them.
+
+Withdrawing a vote does not go through `before`. Users can always take back what they said.

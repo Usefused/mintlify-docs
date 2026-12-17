@@ -1,77 +1,145 @@
 ---
 icon: "server"
-title: "Server tools"
-description: "Run typed, validated capabilities inside the agent server."
+title: "Write server tools"
+sidebarTitle: "Server tools"
+description: "Describe a tool well, validate its result, and use the current request safely."
 ---
 
-Use [`@tool`](/harnest/reference/api/agent#tool) when the capability should execute inside the agent server.
+A server tool is a Python function with the [`@tool`](/harnest/reference/api/agent#tool) decorator. It runs inside the agent server, so it can use your databases, clients, and libraries.
 
-For Go, JavaScript or TypeScript, see [Multi-language tools (Beta)](/harnest/build/agent-tools/multi-language). To record expensive steps or pause for a signal in a Python tool, see [Durable execution](/harnest/runtime/durable-execution).
+## Describe the tool for the model
 
-For isolated Python execution, call an assigned [Sandbox](/harnest/build/sandboxing) through [`context.sandboxes["<name>"].execute(code)`](/harnest/reference/api/context#sandboxhandle) or async `aexecute(code)`. Your tool validates inputs and selects the result to return; its surrounding code runs on the agent server.
+The model never sees your code. It sees three things: the function name, the description, and the argument types. The docstring is the description, so use it to say *when* to call the tool, not only what it does.
 
 ```python tools/lookup_order.py
-from harnest.models.orders import OrderStatus
 from harnest.agent import tool
 
-@tool(
-    output_schema=OrderStatus,
-    description="""Look up an existing order when the user asks for its status.
-    Ask for the order ID if missing; never guess it.
+@tool
+def lookup_order(order_id: str, include_items: bool = False) -> dict:
+    """Look up one order when the customer asks about its status or contents.
+
+    Ask for the order ID if it is missing. Never guess it.
 
     Args:
-        order_id: The exact order ID supplied by the user.
-    """,
-)
-def lookup_order(order_id: str):
+        order_id: The exact ID the customer gave, such as A-100.
+        include_items: Set to true only when the customer asks what they bought.
+    """
     return {"order_id": order_id, "status": "processing"}
 ```
 
-`description` tells the model what the tool does and when to call it. It replaces the function docstring; omit it to use the docstring instead. Include argument descriptions in whichever you use. This works with ADK and LangGraph.
+To keep the docstring for developers, pass the text for the model as `@tool(description="...")`. It replaces the docstring.
 
-## Tool properties
+<Tip>
+  If the model calls a tool at the wrong time, change the description first. It fixes the problem more often than changing the agent instructions.
+</Tip>
 
-Export a typed function from `tools/<name>.py`, with a clear description and validated return type. See [tool declaration options](/harnest/reference/api/agent#tool-declaration) for schema and permission settings. You can call the decorated function directly in unit tests.
+## Check the result
 
-Arguments and results must be structured. Convert unsupported custom objects to a Pydantic model or mapping at the tool boundary.
+Return a dictionary, a list, a string, a number, or a Pydantic model. Add `output_schema` when the result must always have the same shape. Harnest then refuses a result that does not fit, so a change in your data cannot quietly confuse the model.
 
-Declare filters, pagination, and ordering as typed parameters or separate tools. Both frameworks reject unknown arguments and return repair guidance without echoing their values.
+<CodeGroup>
 
-## Runtime access
+```python tools/lookup_order.py
+from harnest.agent import tool
+from harnest.models.orders import OrderStatus
 
-| Need | Use |
+@tool(output_schema=OrderStatus)
+def lookup_order(order_id: str):
+    """Look up one order when the customer asks about its status."""
+    return {"order_id": order_id, "status": "processing"}
+```
+
+```python models/orders.py
+from typing import Literal
+
+from pydantic import BaseModel
+
+class OrderStatus(BaseModel):
+    order_id: str
+    status: Literal["processing", "shipped", "delivered"]
+```
+
+</CodeGroup>
+
+When something goes wrong that the model can fix, such as an unknown ID, return a short error message. The model can then ask the user for a better value. Raise an exception for real failures.
+
+Harnest also checks the arguments. If the model sends one your function does not accept, it gets a message explaining what to change.
+
+## Know who is asking
+
+Never let the model tell you who the user is. Read it from [`context`](/harnest/reference/api/context#agentcontext), which comes from your authentication:
+
+<CodeGroup>
+
+```python tools/my_orders.py
+from harnest import context
+from harnest.agent import tool
+from harnest.lib.catalog import Catalog
+
+@tool
+async def my_orders() -> list[dict]:
+    """List the recent orders of the customer in this conversation."""
+    catalog = context.resource("catalog", Catalog)
+    return await catalog.orders_for(context.user_id)
+```
+
+```python lifecycle/catalog.py
+from harnest import context, lifecycle
+from harnest.lib.catalog import Catalog
+
+@lifecycle.resource
+@context.provider("catalog")
+async def catalog():
+    """Open one client when the server starts, and close it on shutdown."""
+    client = Catalog()
+    try:
+        yield client
+    finally:
+        await client.close()
+```
+
+```python lib/catalog.py
+class Catalog:
+    """Replace this with your own database or API client."""
+
+    async def orders_for(self, user_id: str) -> list[dict]:
+        return [{"order_id": "A-100", "status": "delivered"}]
+
+    async def close(self) -> None:
+        pass
+```
+
+</CodeGroup>
+
+| You need | Use |
 |---|---|
-| Application resource | [`context.resource("name")`](/harnest/reference/api/lifecycle#resource) |
-| Current user | [`context.user_id`](/harnest/reference/api/context#agentcontext) |
-| Current session | `context.session_id` |
-| Downstream credential | `await context.credentials.resolve(...)` |
+| The signed-in user | `context.user_id` |
+| The conversation | `context.session_id` |
+| A shared client or pool | [`context.resource("name")`](/harnest/runtime/lifecycle/application-resources) |
+| A token for another service | [`await context.credentials.resolve(...)`](/harnest/runtime/authentication-and-credentials#use-a-credential) |
+| Data saved with this conversation | [`context.session`](/harnest/runtime/session-storage#store-session-scoped-data) |
 
-Credentials are private invocation capabilities. Do not expose them as model-generated arguments or ordinary context resources.
+<Warning>
+  Do not add a token, password, or user ID as a tool argument. The model would see it, and it could be changed by text in the conversation.
+</Warning>
 
-Use `permission=` when trusted application code must select whether the tool is available for one invocation. An active principal denies an untagged tool. See [Agent Runtime Principals](/harnest/runtime/agent-runtime-principals).
+## Limit who can use a tool
 
-## Wait durably
+Add `permission` when only some callers may use a tool. Your application decides which permissions each request has. When a request has an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals), the agent cannot see or call tools outside its permissions, including tools with no permission name.
 
-Use an async `@durable.tool` to [await a queued result](/harnest/build/queued-tasks#decide-whether-to-wait) or [pause for a signal](/harnest/runtime/durable-execution#record-work-and-wait-for-a-signal). With persistent storage, Harnest can re-enter the tool with its saved inputs. The agent needs its own [durable entrypoint](/harnest/runtime/durable-execution#choose-what-to-recover) to continue after a restart.
+```python tools/refund_order.py
+from harnest.agent import tool
 
-## Add approval
+@tool(permission="orders.refund")
+def refund_order(order_id: str) -> dict:
+    """Refund an order when the customer asks for their money back."""
+    return {"order_id": order_id, "refunded": True}
+```
 
-<Tabs>
-  <Tab title="Every call">
-    ```python
-    from harnest.agent.approval import require_human_approval
+## Wait for slow work
 
-    @tool
-    @require_human_approval(message="Approve deleting {customer_id}?")
-    def delete_customer(customer_id: str):
-        return database.delete_customer(customer_id)
-    ```
-  </Tab>
-  <Tab title="After evaluation">
-    Protect only the sensitive block with [`request_human_approval(...)`](/harnest/reference/api/agent-approval#request_human_approval).
+If a tool needs more than a few seconds, do not make the user wait on one request. [Queue a task](/harnest/build/queued-tasks) and return its ID, or use a [durable tool](/harnest/runtime/durable-execution) that pauses until the result is ready.
 
-    <Card title="Dynamic human approval" icon="user-check" href="/harnest/build/agent-tools/human-approvals">
-      Evaluate risk before deciding whether the operation needs permission.
-    </Card>
-  </Tab>
-</Tabs>
+## Test it
+
+You can call a decorated tool like any other function, so ordinary unit tests work. See [Testing](/harnest/build/testing-and-compilation#unit-tests).

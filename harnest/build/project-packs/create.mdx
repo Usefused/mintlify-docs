@@ -2,90 +2,202 @@
 icon: "plus"
 title: "Create a pack"
 sidebarTitle: "Create a pack"
-description: "Scaffold a Harnest pack, validate it, and build it into a standalone branded CLI binary."
+description: "Build a small company pack, turn it into a command, and create an agent with it."
 ---
 
-A **pack** is a folder containing `pack.yaml`, optional `pack.py` hooks, and any templates, skills, wheels, extensions, or Studio assets you want to ship to your teams.
+In this guide you make a pack for a company called Acme. It asks which team owns an agent, writes a guide for that team, and blocks two dangerous tools everywhere. It takes about ten minutes.
 
 <Steps>
-  <Step title="Generate a starter pack">
+  <Step title="Create the folder">
     ```bash
     harnest pack init acme --output ./acme-pack
     ```
 
-    Omit `--output` to create `./acme-pack`. Pack names use lowercase letters, digits, or hyphens, start with a letter, and contain at most 63 characters (`harnest` is reserved).
-
     ```text
     acme-pack/
-      pack.yaml                        # identity, command name, and bundled capabilities
-      pack.py                          # optional init, migration, and custom command hooks
+      pack.yaml                     # name, version, and command
+      pack.py                       # code that sets up new agents
       templates/
-        harnest-compile.yaml           # starter compile-selection file copied into new agents
-        team-guide.md                  # starter teammate guide copied to docs/team-guide.md
+        team-guide.md               # copied into each new agent
+        harnest-compile.yaml        # optional dependencies, see "Share libraries and files"
     ```
+
+    This is already a working pack. A pack name can have lowercase letters, numbers, and hyphens. Choose it carefully, because every agent stores it and you cannot rename it later.
   </Step>
 
-  <Step title="Review pack.yaml">
-    The generated `pack.yaml` starts with the required metadata and the branded CLI command name:
+  <Step title="Ask who owns the agent">
+    Replace `pack.py` and the guide:
+
+    <CodeGroup>
+
+    ```python pack.py
+    from pydantic import BaseModel, Field
+
+    from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
+
+
+    class Options(BaseModel):
+        """What someone types when they create an agent."""
+
+        team: str = Field(min_length=1)
+
+
+    class Settings(BaseModel):
+        """What acme-agent.yaml must contain."""
+
+        owner: str = Field(min_length=1)
+
+
+    pack = ProjectPack(
+        schema_version=1,
+        templates="templates",
+        options=Options,
+        config_file="acme-agent.yaml",
+        config_model=Settings,
+    )
+
+
+    @pack.initialize
+    def initialize(context: ProjectContext) -> ChangePlan:
+        return ChangePlan(
+            context.yaml.set("acme-agent.yaml", key=("owner",), value=context.options.team),
+            context.files.from_template(
+                "docs/team-guide.md",
+                template="team-guide.md",
+                values={"agent": context.name, "team": context.options.team},
+            ),
+        )
+    ```
+
+    ```markdown templates/team-guide.md
+    # $agent
+
+    Owned by the $team team. Ask for help in #agents.
+    ```
+
+    </CodeGroup>
+
+    You can delete `templates/harnest-compile.yaml`. This pack does not use it.
+  </Step>
+
+  <Step title="Block two tools">
+    Run this inside the pack folder:
+
+    ```bash
+    cd acme-pack
+    harnest extensions init acme_guard --contribute lifecycle --capability lifecycle.tool
+    ```
+
+    Add the rule, and list the extension in `pack.yaml`:
+
+    <CodeGroup>
+
+    ```python extensions/acme_guard/lifecycle/blocked_tools.py
+    from harnest import lifecycle
+
+    BLOCKED = {"delete_database", "drop_table"}
+
+
+    @lifecycle.tool.before(order=-100)
+    def block_tools(context, request):
+        """Stop tools that no Acme agent may use."""
+        if context.tool_name in BLOCKED:
+            return context.finish("Acme does not allow this tool.")
+        return context.next()
+    ```
 
     ```yaml pack.yaml
     apiVersion: harnest.dev/pack/v1
     name: acme
-    version: 0.1.0
-    title: acme agents
-    description: Company defaults for new acme agents.
+    version: 1.0.0
+    title: Acme agents
+    description: Acme's starting point for new agents.
     command: acme
+    extensions:
+      - extensions/acme_guard
     ```
 
-    See [Manifest (`pack.yaml`)](/harnest/build/project-packs/manifest) for a complete example showing every optional field (`requires`, `skills`, `packages`, `extensions`, and `studio`).
-
-    To attach `harnest`, framework SDKs (`google.adk`, `langgraph`), `packages:`, and pack extension dependencies to VS Code or Cursor while editing `pack.py` or pack extensions, run:
-
-    ```bash
-    harnest env sync ./acme-pack
-    ```
-
-    This creates `.harnest/`, `.venv`, and `.vscode/settings.json` locally (all automatically excluded by `harnest pack build`).
+    </CodeGroup>
   </Step>
 
-  <Step title="Validate and build the pack">
+  <Step title="Try it without building">
+    Go back to the parent folder. `validate` checks the pack and shows what Harnest found in it:
+
     ```bash
+    cd ..
     harnest pack validate ./acme-pack
-    harnest pack build ./acme-pack --output ./dist
     ```
 
-    Produces a standalone `./dist/acme` binary (`./dist/acme.exe` on Windows) with Harnest and your pack embedded. For a Python launcher wheel (`--format wheel`) or cross-stamping (`--base-binary`), see [Run and ship](/harnest/build/project-packs/cli).
-  </Step>
+    ```text
+    acme 1.0.0: command `acme`
+      project hooks: schema 1
+      commands: none
+      studio: none
+      skills: 0
+      packages: 0
+      extensions: 1
+    ```
 
-  <Step title="Test the branded binary on a new agent">
-    Use your built binary to scaffold a new agent and compile that agent:
+    Now see what it would do to a new agent. `--dry-run` changes nothing:
 
     ```bash
-    ./dist/acme init ./sales
-    ./dist/acme compile ./sales --format executable --output ./dist/sales-agent
+    harnest init ./sales --pack ./acme-pack --option team=sales --dry-run
     ```
 
-    While iterating locally before building a binary, you can also test the pack folder directly with `harnest init ./sales --pack ./acme-pack`.
+    Each line of the plan names the file and who wants it. Look for `(acme)`.
+  </Step>
+
+  <Step title="Build the command">
+    ```bash
+    harnest pack build ./acme-pack --output ./dist
+    ./dist/acme init ./sales --option team=sales
+    cat sales/acme-agent.yaml
+    ```
+
+    ```yaml
+    owner: sales
+    ```
+
+    If you leave out the team, nothing is created, and the message tells you what is missing:
+
+    ```text
+    BLOCKED: acme: validation failed (team: missing)
+    ```
+  </Step>
+
+  <Step title="Check that the rule is there">
+    ```bash
+    ./dist/acme compile ./sales --output ./out
+    ls out/source/extensions
+    ```
+
+    ```text
+    acme_guard
+    ```
+
+    The rule is in the compiled agent, but `sales/extensions` does not contain it. Teams do not see it in their repository and cannot remove it by accident.
   </Step>
 </Steps>
 
 <Note>
-**Pack vs. agent commands:** `harnest pack build` builds a **pack folder** (`pack.yaml`) into a branded CLI binary. `compile` only compiles an **agent folder** (`config.yaml`)—running `harnest compile` inside a pack folder fails with a missing `config.yaml` error.
+  `harnest init --pack` runs your `pack.py`, but plain `harnest compile` does not know about the pack. Only the command you built adds the pack's extensions and packages.
 </Note>
 
-## Customize your pack
+## Help your editor
+
+To get completion for `harnest` and your packages while you edit the pack, run:
+
+```bash
+harnest env sync ./acme-pack
+```
+
+This creates `.venv`, `.harnest/`, and `.vscode/settings.json` in the pack. They are left out when you build.
 
 <CardGroup cols={2}>
-  <Card title="Manifest (pack.yaml)" icon="file-code" href="/harnest/build/project-packs/manifest">
-    Full `pack.yaml` example and field-by-field reference.
+  <Card title="Set up new agents" icon="seedling" href="/harnest/build/project-packs/hooks">
+    More questions, and more kinds of files.
   </Card>
-  <Card title="Project hooks (pack.py)" icon="code" href="/harnest/build/project-packs/hooks">
-    Add scaffolding templates, typed `--option` flags, company config validation, and custom commands.
-  </Card>
-  <Card title="Policies, plugins & bundles" icon="layer-group" href="/harnest/build/project-packs/capabilities">
-    Enforce policies with auto-loaded extensions, attach Agent Plugins to every agent, and bundle coding-IDE skills and protected packages.
-  </Card>
-  <Card title="Studio in your pack" icon="palette" href="/harnest/studio/packs">
-    Add Studio builder defaults, custom UI, and an installable component catalog.
+  <Card title="Build and share" icon="terminal" href="/harnest/build/project-packs/cli">
+    Give the command to other teams.
   </Card>
 </CardGroup>

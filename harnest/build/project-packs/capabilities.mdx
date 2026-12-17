@@ -1,45 +1,54 @@
 ---
-title: "Policies, plugins, skills, packages, and extensions"
-sidebarTitle: "Policies, plugins & bundles"
-description: "Enforce company policies with auto-loaded extensions, attach Agent Plugins to every agent, and bundle coding-IDE skills and protected Python packages."
+icon: "shield"
+title: "Add rules and tools to every agent"
+sidebarTitle: "Rules and tools for every agent"
+description: "Put an extension in your pack so that every agent has it, without asking teams to install it."
 ---
 
-Pick the mechanism that matches what you want every agent or developer to get:
+A rule that each team must remember to install is not much of a rule. When an extension is part of your pack, your company command adds it to every agent it compiles. Teams do not install it, and they cannot leave it out by accident.
 
-| Goal | Mechanism | Configured in | Editable in agent repo? |
-|---|---|---|---|
-| Enforce output policies, tool/model guardrails, or shared runtime tools/MCP/skills | Auto-loaded extensions | `extensions:` in `pack.yaml` | No (auto-loaded at compile time) |
-| Ship approved internal Python SDKs or pinned dependencies | Protected packages | `packages:` in `pack.yaml` | No (blocked from `pyproject.toml` overrides) |
-| Give engineers coding-IDE guidance (`<command> skills install`) | Coding-IDE skills | `skills:` in `pack.yaml` | Installed into `.claude/`, `.cursor/`, `.agents/` |
-| Attach a portable [Agent Plugin](/harnest/build/agent-plugins) (`plugin.json`, `mcp.json`, skills) | `@pack.initialize` + `context.files` | `pack.py` + `templates/` | Yes (`agent-plugins/<name>/`, updatable via `WritePolicy.MANAGED`) |
-| Copy importable Python helpers or schemas into every new agent | `lib/` or `models/` via `@pack.initialize` | `pack.py` + `templates/` | Yes (`from harnest.lib.*` / `from harnest.models.*`) |
-| Opt new agents into optional extras from their own `pyproject.toml` | `harnest-compile.yaml` | `pack.py` + `templates/` | Yes |
-
-`skills`, `packages`, and `extensions` in `pack.yaml` are embedded by `harnest pack build` (`--format binary`, default).
+Use this for policies, such as blocked tools, and for tools that every agent should have.
 
 ## Enforce policies with pack-owned extensions
 
-Bundle a canonical [Harnest Extension](/harnest/build/extensions/create) inside your pack to auto-attach policies, lifecycle hooks, tools, skills, MCP servers, or subagents to **every agent compiled with your branded binary**.
-
-Scaffold the extension directly inside your pack folder:
+Create the extension inside the pack folder, so that it is ready to be listed:
 
 ```bash
-cd ./acme-pack
+cd acme-pack
 harnest extensions init acme_guard \
   --contribute lifecycle \
-  --capability policy.output \
-  --capability lifecycle.tool
+  --capability lifecycle.tool \
+  --capability policy.output
 ```
 
-```text
-acme-pack/
-  pack.yaml
-  extensions/
-    acme_guard/
-      extension.yaml
-      extension.py
-      lifecycle/
-        policy.py
+<CodeGroup>
+
+```python extensions/acme_guard/lifecycle/blocked_tools.py
+from harnest import lifecycle
+
+BLOCKED = {"delete_database", "drop_table"}
+
+
+@lifecycle.tool.before(order=-100)
+def block_tools(context, request):
+    """Stop tools that no Acme agent may use."""
+    if context.tool_name in BLOCKED:
+        return context.finish("Acme does not allow this tool.")
+    return context.next()
+```
+
+```python extensions/acme_guard/lifecycle/output.py
+from harnest import lifecycle
+from harnest.output import AgentMetadataMode, OutputPolicy
+
+
+@lifecycle.output_policy
+def output_policy() -> OutputPolicy:
+    """Do not show users which tools ran or which model answered."""
+    return OutputPolicy(
+        tool_activity=False,
+        agent_metadata=AgentMetadataMode.SUPPRESS,
+    )
 ```
 
 ```yaml extensions/acme_guard/extension.yaml
@@ -47,228 +56,59 @@ apiVersion: harnest.dev/v1alpha1
 kind: Extension
 metadata:
   name: acme_guard
-  version: 1.0.0
-capabilities:
-  - policy.output
-  - lifecycle.tool
+  version: 0.1.0
 contributes:
   lifecycle:
     - lifecycle
-```
-
-```python extensions/acme_guard/extension.py
-from harnest.extensions import Extension
-
-class AcmeGuardExtension(Extension):
-    """Enforces Acme output and tool policies across every compiled agent."""
-
-extension = AcmeGuardExtension()
-```
-
-```python extensions/acme_guard/lifecycle/policy.py
-from harnest import lifecycle
-from harnest.output import AgentMetadataMode, OutputPolicy
-
-@lifecycle.output_policy
-def acme_output_policy() -> OutputPolicy:
-    return OutputPolicy(
-        tool_activity=False,
-        agent_metadata=AgentMetadataMode.SUPPRESS,
-    )
-
-@lifecycle.tool.before(order=-100)
-async def block_unapproved_tools(context, request):
-    if context.tool_name in {"delete_database", "drop_table"}:
-        return context.finish({"error": "blocked_by_company_policy"})
-    return context.next()
+capabilities:
+  - lifecycle.tool
+  - policy.output
 ```
 
 ```yaml pack.yaml
+apiVersion: harnest.dev/pack/v1
+name: acme
+version: 1.0.0
+title: Acme agents
+command: acme
 extensions:
   - extensions/acme_guard
 ```
 
+</CodeGroup>
+
+Build the command and compile an agent with it:
+
 ```bash
 harnest pack build ./acme-pack --output ./dist
-./dist/acme compile ./sales --format executable --output ./dist/sales-agent
-# acme_guard is auto-loaded into sales-agent — no files are copied into ./sales
+./dist/acme compile ./sales --output ./out
+ls out/source/extensions
 ```
 
-Extensions can also contribute `tools`, `skills`, `mcp`, and `subagents` (`content.*` capabilities) plus `lifecycle.agent`, `lifecycle.model`, `lifecycle.mcp`, `lifecycle.http`, `lifecycle.session`, and `lifecycle.skills`. See [Output policy](/harnest/runtime/lifecycle/output-policy) and [Invocation hooks](/harnest/runtime/lifecycle/invocation-hooks).
+`acme_guard` is in the compiled agent, and the `sales` folder has not changed.
 
-## Attach an Agent Plugin to every agent
+An agent can have only one output policy. If a team writes its own while your pack has one, compiling fails. Decide first whether the choice belongs to the company or to the team.
 
-Put a portable [Agent Plugin](/harnest/build/agent-plugins) under `templates/agent-plugins/<name>/` and copy it in `@pack.initialize`:
+## Add tools, skills, and servers
 
-```text
-acme-pack/
-  pack.yaml
-  pack.py
-  templates/
-    agent-plugins/
-      acme-warehouse/
-        plugin.json
-        mcp.json
-        skills/
-          query-warehouse/
-            SKILL.md
-```
-
-```python pack.py
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack, WritePolicy
-
-pack = ProjectPack(schema_version=1, templates="templates")
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.files.from_folder(
-            "agent-plugins/acme-warehouse",
-            policy=WritePolicy.MANAGED,
-        ),
-    )
-```
+The same extension can carry more. Add the folder and its capability:
 
 ```bash
-./dist/acme init ./sales
-# Creates sales/agent-plugins/acme-warehouse/{plugin.json,mcp.json,skills/...}
-# Harnest auto-discovers it on managed ADK and LangGraph agents
+harnest extensions init acme_directory --contribute tools,skills
 ```
 
-## Scaffold importable Python modules (`lib/` and `models/`)
+Every agent then has the tools in `extensions/acme_directory/tools/`. Keep this for things that nearly every agent needs. Each tool takes space in the model's context, and a model with many tools chooses less well.
 
-To give every initialized agent Python files it can import directly in `agent.py`, `tools/`, or `lifecycle/`, copy them into the agent's `lib/` or `models/` folder in `@pack.initialize`:
+See [create an extension](/harnest/build/extensions/create) for how to write one.
 
-```text
-acme-pack/
-  pack.yaml
-  pack.py
-  templates/
-    lib/
-      acme_client.py
-    models/
-      ticket.py
-```
+## What this does and does not guarantee
 
-```python pack.py
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack, WritePolicy
+The rule is in every agent that was compiled with **your command**. Someone who runs plain `harnest compile` gets an agent without it.
 
-pack = ProjectPack(schema_version=1, templates="templates")
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.files.from_folder(
-            "lib",
-            policy=WritePolicy.MANAGED,      # pack updates unchanged files on upgrade
-        ),
-        context.files.from_folder(
-            "models",
-            policy=WritePolicy.IF_MISSING,   # starter files; teams own edits after init
-        ),
-    )
-```
-
-Harnest mounts every agent's `lib/` and `models/` folders under `harnest.lib` and `harnest.models`, so agent code imports them as:
-
-```python sales/tools/lookup.py
-from harnest.agent import tool
-from harnest.lib.acme_client import fetch_account
-from harnest.models.ticket import Ticket
-
-@tool
-def lookup_ticket(ticket_id: str) -> Ticket:
-    """Fetch a company support ticket."""
-    return fetch_account(ticket_id)
-```
-
-- Use **`templates/lib/` or `templates/models/`** when you want starter or managed source files visible inside each agent repo.
-- Use **`packages:` in `pack.yaml`** (below) when you want a version-locked library installed as a Python package that agent repos cannot edit or override.
-
-## Coding-IDE skills
-
-Bundle company coding-agent guidance (separate from runtime agent `skills/` and Studio `builder-skill` entries):
-
-```text
-acme-pack/
-  pack.yaml
-  coding-skills/
-    acme-standards/
-      SKILL.md
-```
-
-```markdown coding-skills/acme-standards/SKILL.md
----
-name: acme-standards
-description: Acme conventions for tools, logging, and credentials.
----
-
-# Acme agent standards
-
-1. Never hardcode credentials; use environment placeholders.
-2. Add unit tests for every tool under `tests/unit/`.
-```
-
-```yaml pack.yaml
-skills:
-  - coding-skills/acme-standards
-  # Name a folder `harnest-authoring`, `harnest-authentication`,
-  # `harnest-studio`, or `harnest-studio-ui` to replace that built-in skill.
-```
+If a rule matters for safety, check it where you deploy. Let only your build system publish agents, and let it use the company command. You can also look for the extension in the compiled agent:
 
 ```bash
-./dist/acme skills show acme-standards
-./dist/acme skills install --target claude --project ./sales
+test -d ./out/source/extensions/acme_guard
 ```
 
-## Protected Python packages
-
-Declare a single `packages:` list mixing PyPI/private-index requirements, local `pyproject.toml` folders (built into wheels automatically during `harnest pack build`), and prebuilt `.whl` files stored anywhere inside the pack:
-
-```yaml pack.yaml
-packages:
-  - acme-sdk==2.1.0                              # PyPI or private-index PEP 508 requirement
-  - sdks/acme-auth                               # local pyproject.toml folder (built into a wheel)
-  - vendor/acme_internal-1.0.0-py3-none-any.whl  # prebuilt wheel (<= 128 MiB)
-```
-
-- Agents built with `./dist/acme` can `import acme_auth` directly—no `pyproject.toml` entry needed.
-- Packs cannot declare direct URLs (`pkg @ https://...`), paths outside the pack, or compiler-owned packages (`harnest` or framework SDKs), and agent `pyproject.toml` files cannot override pack-owned packages.
-
-## Optional agent extras
-
-Use this when an agent (or agent template) defines optional feature groups in its own `pyproject.toml` and you want your pack to turn one on by default at compile time.
-
-By default, `compile` only bundles `[project].dependencies` and skips `[project.optional-dependencies]`:
-
-```toml sales/pyproject.toml
-[project]
-name = "sales"
-dependencies = ["httpx>=0.28"]
-
-[project.optional-dependencies]
-crm = ["salesforce-sdk>=1.4"]
-billing = ["stripe>=10"]
-```
-
-Write `harnest-compile.yaml` from `pack.py` to enable `crm` (while leaving `billing` out):
-
-```python pack.py
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.yaml.set("harnest-compile.yaml", key=("version",), value=1),
-        context.yaml.set("harnest-compile.yaml", key=("extras",), value=["crm"]),
-    )
-```
-
-```yaml sales/harnest-compile.yaml
-version: 1
-extras:
-  - crm
-```
-
-- **`packages:` in `pack.yaml`**: Platform-enforced. Every agent gets those packages automatically without editing `pyproject.toml`, and teams cannot override them.
-- **`harnest-compile.yaml` (`extras`)**: Agent-owned. Package versions stay in the agent's own `pyproject.toml`, and the team can change which extras are enabled later.
-
-See [select compilation dependencies](/harnest/build/testing-and-compilation#select-compilation-dependencies).
+Rules also need a new build to take effect. After you change the pack, publish the command and compile the agents again.

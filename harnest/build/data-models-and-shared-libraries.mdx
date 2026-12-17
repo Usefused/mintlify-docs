@@ -1,67 +1,94 @@
 ---
 icon: "layer-group"
-title: "Data models and shared libraries"
-sidebarTitle: "Overview"
-description: "Share Pydantic contracts and ordinary Python implementation across an agent bundle."
+title: "Data models and shared code"
+sidebarTitle: "Data models and shared code"
+description: "Put code that several tools use in lib/, and the shape of your data in models/."
 ---
 
-Use `models/` for shared Pydantic contracts and `lib/` for reusable Python. Neither folder is scanned for capabilities.
+In a Harnest project, a file's folder says what it is. A function in `tools/` becomes a tool, and one in `tasks/` becomes a task. But some code is neither. It is the database query that three tools need, or the description of an order.
 
-| Folder | Put here | Import from | Discovered as a capability? |
-|---|---|---|---:|
-| `models/` | Pydantic contracts | `harnest.models` | No |
-| `lib/` | Reusable Python | `harnest.lib` | No |
+Two folders are for this. Harnest does not look for features in them. It only makes them easy to import.
 
-## `models/`
+| Folder | Put here | Import it from |
+|---|---|---|
+| `models/` | What your data looks like, as Pydantic models | `harnest.models` |
+| `lib/` | Everything else: clients, queries, calculations | `harnest.lib` |
 
-Import root `models/` files through `harnest.models`. For example:
+## Example
+
+Two tools use the same query and return the same kind of data:
+
+<CodeGroup>
 
 ```python models/orders.py
 from pydantic import BaseModel
 
-class OrderStatus(BaseModel):
-    order_id: str
+
+class Order(BaseModel):
+    id: str
     status: str
+    total: float
 ```
 
-Use these contracts for agent, graph, tool, and client-tool input or output. The folder is root-only and needs no `__init__.py`.
+```python lib/orders.py
+from harnest.models.orders import Order
 
-<CardGroup cols={2}>
-  <Card title="Accept multimodal data" icon="shapes" href="/harnest/build/models-and-libraries/typed-multimodal-contracts">
-    Validate images, audio, video, files, and custom data with Pydantic.
-  </Card>
-  <Card title="Store and retrieve media" icon="database" href="/harnest/build/models-and-libraries/store-and-retrieve-media">
-    Choose a named store and access scoped assets.
-  </Card>
-</CardGroup>
+ORDERS = {"A-100": Order(id="A-100", status="shipped", total=42.0)}
 
-## `lib/`
 
-Import root `lib/` files through `harnest.lib`. Keep discovered tools in `tools/`:
-
-<Steps>
-  <Step title="Create lib/storage/queries.py">
-```python lib/storage/queries.py
-def load_order(order_id: str) -> dict:
-    """Load one order from application storage."""
-
-    return {"order_id": order_id, "status": "processing"}
+def find_order(order_id: str) -> Order | None:
+    """Replace this with your database."""
+    return ORDERS.get(order_id)
 ```
-  </Step>
-  <Step title="Create tools/lookup_order.py">
-```python tools/lookup_order.py
-from harnest.lib.storage.queries import load_order
+
+```python tools/order_status.py
 from harnest.agent import tool
+from harnest.lib.orders import find_order
+
 
 @tool
-def lookup_order(order_id: str) -> dict:
-    """Load one order."""
-
-    return load_order(order_id)
+def order_status(order_id: str) -> str:
+    """Say where an order is."""
+    order = find_order(order_id)
+    return order.status if order else "There is no such order."
 ```
-  </Step>
-</Steps>
 
-These imports work in compilation, tests, evaluations, and serving. `lib/` is root-only.
+```python tools/order_total.py
+from harnest.agent import tool
+from harnest.lib.orders import find_order
 
-Add third-party packages used by either namespace to the agent's `pyproject.toml`. Add `__init__.py` only for intentional library initialization, not to make discovery work.
+
+@tool
+def order_total(order_id: str) -> str:
+    """Say what an order cost."""
+    order = find_order(order_id)
+    return f"{order.total:.2f}" if order else "There is no such order."
+```
+
+</CodeGroup>
+
+The same imports work in `tasks/`, `cron/`, `lifecycle/`, `subagents/`, and `agent.py`.
+
+## Why not import the file directly?
+
+`from lib.orders import find_order` works when you run Python in the project folder. It does not work in the compiled agent, which is started from somewhere else. `harnest.lib` works in both.
+
+[Unit tests](/harnest/build/testing-and-compilation) can use either one.
+
+Run `harnest env sync .` once, so that your editor knows `harnest.lib` and `harnest.models`.
+
+## Good to know
+
+- Both folders belong in the root of the project. A SubAgent's folder cannot have its own, but SubAgents can import from the root.
+- Subfolders work: `lib/billing/invoices.py` is `harnest.lib.billing.invoices`. You do not need `__init__.py` files.
+- If your code needs a package, such as `httpx`, add it to `pyproject.toml`.
+- A connection that should stay open belongs in a [shared resource](/harnest/runtime/lifecycle/application-resources). Put the class in `lib/`, and open the connection in `lifecycle/`.
+
+<CardGroup cols={2}>
+  <Card title="Structured output" icon="brackets-curly" href="/harnest/build/agents/structured-output">
+    Use a model as the agent's answer.
+  </Card>
+  <Card title="Images, audio, and files" icon="photo-film" href="/harnest/build/models-and-libraries/typed-multimodal-contracts">
+    Describe what users may upload.
+  </Card>
+</CardGroup>

@@ -1,74 +1,196 @@
 ---
 icon: "arrows-rotate"
-title: "Lifecycle & auditing"
-sidebarTitle: "Lifecycle & auditing"
-description: "Startup and shutdown order, lifecycle hooks, and payload-free OTEL mutation auditing for Harnest Extensions."
+title: "Startup, hooks, and requests"
+sidebarTitle: "Startup, hooks, and requests"
+description: "Control when an extension starts, add rules to every tool call, find out who is asking, and record changes."
 ---
 
-## Three lifecycle layers
+An extension can do more than offer tools. It can check each tool call the agent makes, act for the person who is asking, and leave a record of what it changed. The examples continue the [stock extension](/harnest/build/extensions/create).
 
-| Layer | Where you write it | Runs when |
-|---|---|---|
-| Process startup / shutdown | [`Extension.start()`](/harnest/reference/api/extensions#extension-start) and [`Extension.stop()`](/harnest/reference/api/extensions#extension-stop) in `extension.py` | Once per agent process |
-| Request context | [`Extension.create_context()`](/harnest/reference/api/extensions#extension-create_context) in `extension.py` | Once per invocation (revoked when the request ends) |
-| Hooks, policies & factories | `extensions/<name>/lifecycle/*.py` (listed in `contributes.lifecycle`) | At each decorated lifecycle phase |
+## Add a rule
 
-## Startup and shutdown order
+A hook in an extension runs for the whole agent, including tools that the extension did not add. This one refuses large orders:
 
-```text
-Startup:   Storage factories  ──▶  Extension.start() (requires order)  ──▶  @lifecycle.resource
-Shutdown:  @lifecycle.resource ──▶ Extension.stop()  (reverse order)   ──▶  Storage factories
-```
+<CodeGroup>
 
-Because `Extension.start()` runs before `@lifecycle.resource`, [`ExtensionStartContext`](/harnest/reference/api/extensions#extensionstartcontext) exposes live custom storage ([`storage`](/harnest/reference/api/extensions#extensionstartcontext-storage)) and declared continuations ([`continuations`](/harnest/reference/api/extensions#extensionstartcontext-continuations))—not arbitrary resources or per-request credentials.
-
-## Contribute a lifecycle hook
-
-List the folder under `contributes.lifecycle` **and** declare the matching capability in `extension.yaml`:
-
-```yaml extensions/warehouse/extension.yaml
-apiVersion: harnest.dev/v1alpha1
-kind: Extension
-metadata:
-  name: warehouse
-  version: 1.0.0
-runtime:
-  entrypoint: extension:extension
-contributes:
-  lifecycle: [lifecycle]
-capabilities:
-  - lifecycle.tool
-```
-
-```python extensions/warehouse/lifecycle/tool_policy.py
+```python extensions/stock/lifecycle/order_limit.py
 from harnest import lifecycle
 
+
 @lifecycle.tool.before(order=-50)
-async def restrict_warehouse_writes(context, request):
-    """Require approved naming for model-selected warehouse writes."""
-    if context.tool_name.startswith("warehouse_write_"):
-        return context.finish({"error": "use_an_approved_write_tool"})
+def limit_orders(context, request):
+    """Refuse large orders, whichever tool places them."""
+    if request.kwargs.get("quantity", 0) > 100:
+        return context.finish("Orders above 100 items need a manager.")
     return context.next()
 ```
 
-Root `lifecycle/` files and extension `lifecycle/` files sort together by `order` (lowest first), then extension dependency order, then source path. Duplicate singleton authorities (such as two `@lifecycle.output_policy` definitions) fail compilation.
-
-See [Manifest (`extension.yaml`)](/harnest/build/extensions/manifest#capabilities-reference) for every capability name.
-
-## Audit committed mutations
-
-Wrap writes triggered by users or agents with [`extension_mutation(...)`](/harnest/reference/api/extensions#extension_mutation) to emit correlated, payload-free OpenTelemetry audit events (no arguments, credentials, or return values are logged):
-
-```python extensions/warehouse/extension.py
-from harnest.extensions import extension_mutation
-
-async def _create_export(self, query_id: str):
-    async with extension_mutation("warehouse", "export.create", trigger="agent"):
-        return await self._client.create_export(query_id)
+```yaml extensions/stock/extension.yaml
+apiVersion: harnest.dev/v1alpha1
+kind: Extension
+metadata:
+  name: stock
+  version: 0.1.0
+contributes:
+  lifecycle:
+    - lifecycle
+  tools:
+    - tools
+capabilities:
+  - content.tools
+  - lifecycle.tool
 ```
 
-For external work that outlives a single process or replica, declare `context.continuations` and follow [Durable execution](/harnest/runtime/durable-execution).
+```python extensions/stock/tools/order_item.py
+from harnest.agent import tool
 
-<Card title="Use the extension" icon="plug" href="/harnest/build/extensions/use">
-  Install and call the extension from tools or application code.
-</Card>
+
+@tool
+def order_item(sku: str, quantity: int) -> str:
+    """Order more of an item."""
+    return f"Ordered {quantity} of {sku}"
+```
+
+</CodeGroup>
+
+When the model asks for 500 items, `order_item` does not run. The model receives "Orders above 100 items need a manager." as the result and can tell the user.
+
+`order` decides who goes first when several hooks exist. Lower numbers run earlier, and the agent's own hooks are sorted in the same list. A negative number puts your rule before hooks that use the default of 0.
+
+Use `def`, not `async def`, for a tool hook. An asynchronous hook makes every synchronous tool fail.
+
+Some things can exist only once in an agent, such as an [output policy](/harnest/runtime/lifecycle/output-policy) or a session store. If your extension and the agent both define one, compiling fails. See [invocation hooks](/harnest/runtime/lifecycle/invocation-hooks) for every kind of hook.
+
+## Know who is asking
+
+A stock service may need the name of the user, not only the agent's key. During a request you can read it with `harnest.context`. Put the methods that need it on an `ExtensionContext`:
+
+<CodeGroup>
+
+```python extensions/stock/extension.py
+import os
+
+import httpx
+
+from harnest import context as request
+from harnest.extensions import Extension, ExtensionContext
+
+
+class StockContext(ExtensionContext):
+    """What a tool may do during one request."""
+
+    __slots__ = ("_client",)
+
+    def __init__(self, base: ExtensionContext, client: httpx.AsyncClient) -> None:
+        super().__init__(base.extension_name)
+        self._client = client
+
+    async def count(self, sku: str) -> int:
+        self._require_active()
+        response = await self._client.get(
+            f"/items/{sku}",
+            headers={"X-On-Behalf-Of": request.current().user_id},
+        )
+        response.raise_for_status()
+        return response.json()["in_stock"]
+
+
+class StockExtension(Extension[StockContext]):
+    def __init__(self) -> None:
+        self._client = None
+
+    async def start(self, context) -> None:
+        self._client = httpx.AsyncClient(base_url=os.environ["STOCK_API_URL"])
+
+    async def stop(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+
+    def create_context(self, base: ExtensionContext) -> StockContext:
+        return StockContext(base, self._client)
+
+
+extension = StockExtension()
+```
+
+```python extensions/stock/tools/check_stock.py
+from harnest import context
+from harnest.agent import tool
+from harnest.extensions.stock import StockContext
+
+
+@tool
+async def check_stock(sku: str) -> str:
+    """Say how many of an item are in stock."""
+    stock = context.extensions("stock", StockContext)
+    return f"{await stock.count(sku)} in stock"
+```
+
+</CodeGroup>
+
+Harnest calls `create_context` at the start of every request and switches the object off when the request ends. `_require_active()` then raises an error, so a background task that was left running cannot act for a user who has gone.
+
+You do not need this for an extension that behaves the same for everyone. Plain methods on the extension, as in the [overview](/harnest/build/extensions#example-a-stock-service), are enough.
+
+## Startup and shutdown
+
+When the server starts, Harnest prepares things in this order. It shuts them down in reverse.
+
+1. Storage, such as the session store.
+2. Extensions. If one extension needs another, the other one starts first.
+3. The agent's own [shared resources](/harnest/runtime/lifecycle/application-resources).
+
+A shared resource can therefore use an extension, but an extension cannot use a shared resource in `start`.
+
+If `start` raises an error, the server stops the extensions it has already started and does not accept requests. Fail early: check the settings and the connection in `start`, so that a wrong key shows up during a deployment and not in front of a user.
+
+The `context` argument of `start` tells you the `extension_name`, the `framework`, and the `root_agent_name`. If the extension declares the `context.storage` capability, `context.storage("name")` also returns a [custom store](/harnest/runtime/checkpoints-and-storage) that the agent defines. See [`ExtensionStartContext`](/harnest/reference/api/extensions#extensionstartcontext).
+
+To depend on another extension, name it in the manifest:
+
+```yaml extensions/stock/extension.yaml
+requires:
+  extensions:
+    - credentials
+```
+
+## Record what changed
+
+Wrap every call that changes something in another system with [`extension_mutation`](/harnest/reference/api/extensions#extension_mutation):
+
+```python extensions/stock/extension.py
+from harnest.extensions import Extension, extension_mutation
+
+
+class StockExtension(Extension):
+    ...
+
+    async def reserve(self, sku: str, quantity: int) -> None:
+        async with extension_mutation("stock", "item.reserve", trigger="agent"):
+            response = await self._client.post(
+                f"/items/{sku}/reservations", json={"quantity": quantity}
+            )
+            response.raise_for_status()
+```
+
+Each call then writes one log entry, which your [telemetry](/harnest/runtime/telemetry) links to the request:
+
+```json
+{
+  "event": "extension.mutation",
+  "attributes": {
+    "extension": "stock",
+    "operation": "item.reserve",
+    "trigger": "agent",
+    "outcome": "committed"
+  }
+}
+```
+
+If the code inside the block raises an error, the outcome is `failed`. The entry never contains arguments or results, so you can keep it without storing customer data.
+
+Use `trigger="user"` when a person started the change directly, and `trigger="agent"` when the model decided to make it.
+
+## Wait for slow work
+
+If your extension starts a job that finishes minutes or hours later, do not hold the request open. Declare the `context.continuations` capability and follow [durable execution](/harnest/runtime/durable-execution). The Hatchet example in the Harnest repository shows a complete version.

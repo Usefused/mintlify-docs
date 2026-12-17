@@ -1,125 +1,118 @@
 ---
-icon: "magnifying-glass"
-title: "Run and inspect evaluation results"
-sidebarTitle: "Run & inspect results"
-description: "Run every eval suite, save the versioned EvalRunResult JSON, and keep sensitive diagnostics safe in CI."
+icon: "play"
+title: "Run evaluations and read the results"
+sidebarTitle: "Run and compare"
+description: "Run your eval sets, find out why a case failed, and stop a bad change in CI."
 ---
 
-Run [offline suites](/harnest/build/evaluations/eval-sets-and-configuration) against the compiled agent. To evaluate served responses, use [online evaluation](/harnest/build/evaluations/online-evaluation).
-
-## Run evaluations
-
-<Tabs>
-  <Tab title="Unit tests and evals">
-    ```bash
-    harnest test AGENT_DIR --evals
-    ```
-  </Tab>
-  <Tab title="Include smoke tests">
-    ```bash
-    harnest test AGENT_DIR --smoke --evals
-    ```
-  </Tab>
-</Tabs>
-
-Unit tests run first. To run other evaluators alongside ADK or on their own, [configure runner packages](/harnest/build/evaluations/runner-packages).
-
-A failed Python lane stops later lanes. Scored failures do not stop other eval sets from running.
-
-Suites run once, in filename order. Judge metrics may make multiple calls according to `numSamples`.
-
-ADK evaluations have Harnest invocation identity, skills, assigned sandboxes, resources, and credentials. ADK owns the evaluation runner, so lifecycle and plugin behavior can differ from serving. Context expires when the invocation ends.
-
-Evaluation sessions are in-memory and separate from deployed sessions. The CLI owns its evaluation resources; the playground reuses serving resources. The CLI ADK runtime does not start task workers or cron schedules—use smoke or integration tests for queued workflows. Tools and external services can still have real side effects.
-
-<Note>
-  For native ADK workflow roots that use its legacy runner, such as `SequentialAgent` or a non-`LlmAgent` `BaseAgent`, Harnest rejects a plugin's `before_run_callback` that returns replacement `Content`. Interrupting that response stream can skip invocation cleanup. Return `None` from the callback and produce the response from the agent or a tool instead. This restriction does not apply to the normal `LlmAgent`/node execution path.
-</Note>
-
-## Select the trajectory policy
-
-For `tool_trajectory_avg_score`, choose how closely calls must match.
-
-<Tabs>
-  <Tab title="Business (default)">
-    Require the expected calls in order and allow extra helper calls.
-
-    ```bash
-    harnest test AGENT_DIR --evals --eval-trajectory business
-    ```
-  </Tab>
-  <Tab title="Strict">
-    Match names, arguments, order and count exactly.
-
-    ```bash
-    harnest test AGENT_DIR --evals --eval-trajectory strict
-    ```
-  </Tab>
-</Tabs>
-
-## Save the complete result
-
-Harnest prints an `EvalRunResult` by default. Use `--eval-output` to write JSON directly. Harnest creates parent directories and replaces the file atomically.
-
-<Tabs>
-  <Tab title="Terminal and file">
-    ```bash
-    harnest test AGENT_DIR --evals \
-      --eval-output artifacts/eval-result.json
-    ```
-  </Tab>
-  <Tab title="Quiet CI">
-    ```bash
-    harnest test AGENT_DIR --evals --no-output \
-      --eval-output artifacts/eval-result.json
-    ```
-  </Tab>
-</Tabs>
-
-## Understand `EvalRunResult`
-
-Check `apiVersion`, overall status, and scored-turn evidence. `error` indicates execution or scoring failure; an entirely unscored metric does not pass. See the [EvalRunResult envelope reference](/harnest/reference/api/evals#evalrunresult-envelope).
-
-Infrastructure failures may leave partial results. Failures before evaluation starts may leave no file. Fix the runtime issue before assessing task quality.
-
-## Inspect in the playground
-
-Run `harnest serve AGENT_DIR`, open `/`, and select **Evals**. The workspace lists root suites, configured and supported metrics, and the `business` and `strict` policies. You can run one suite and inspect case, metric, response, and tool-call evidence.
-
-Use the CLI result file for complete results; the playground is designed for interactive inspection.
-
-<Note>
-  For final-turn-only multi-turn metrics, the playground can currently mark a run as failed when earlier rows are `not_evaluated`, even if the CLI's scored-turn gate passes. Use the CLI quality gate for CI and inspect the final scored turn when diagnosing this difference.
-</Note>
-
-## Use results in CI
-
-Gate on the command exit status. To verify the saved result separately, check its version and status.
-
 ```bash
-jq -e '.apiVersion == "harnest.dev/v1alpha1" and .status == "passed"' \
-  artifacts/eval-result.json
+harnest test . --evals
 ```
 
-Configure your CI artifact-upload step to run even when `harnest test` fails. Otherwise the most useful failure diagnostics may be discarded.
+This starts your real agent, asks every question, and scores the answers. It calls your real model and your real tools, so it takes time and costs money. If a tool sends an email, it sends one for each case. Point tools at a test system first.
+
+Unit tests run before the evals. If a unit test fails, the evals do not start.
+
+## Find out why a case failed
+
+The command prints a long report in JSON. Save it, and then ask for what you need. This lists every score:
+
+```bash
+harnest test . --evals --no-output --eval-output results.json
+
+jq -r '.evalSetResults[].evalCaseResults[] | .evalId as $case
+  | .overallEvalMetricResults[]
+  | [$case, .metricName, .score, .evalStatus] | @tsv' results.json
+```
+
+```text
+one_product  tool_trajectory_avg_score  1.0   passed
+one_product  response_match_score       0.42  failed
+one_product  tool_call_count_v1         1.0   informational
+one_product  token_usage_v1             20.0  informational
+```
+
+`informational` lines are measurements, such as the number of tokens. They never fail a case.
+
+Then compare the expected answer with the real one:
+
+```bash
+jq '.evalSetResults[].evalCaseResults[]
+  | select(.finalEvalStatus == "failed")
+  | .evalMetricResultPerInvocation[]
+  | {expected: .expectedInvocation.finalResponse.parts[0].text,
+     actual: .actualInvocation.finalResponse.parts[0].text}' results.json
+```
+
+Now decide who is wrong. If the agent's answer is bad, fix the agent. If it is good but worded differently, the score is too strict. Choose a [better score](/harnest/build/evaluations/metrics) rather than lowering the threshold until everything passes.
+
+You can also run a set in the Playground. Run `harnest serve .`, open it, and click **Evals**. It shows the same scores next to the conversation, which is easier to read while you work on a prompt.
+
+## Decide about extra tool calls
+
+An agent may call a helpful tool that you did not list. `--eval-trajectory` says whether that is fine:
+
+| Value | Passes when |
+|---|---|
+| `business` (default) | All expected calls happened in this order. Extra calls are allowed |
+| `strict` | Exactly the expected calls happened, with the same arguments, and nothing else |
+
+```bash
+harnest test . --evals --eval-trajectory strict
+```
+
+Use `strict` where an extra call costs money or changes something.
+
+## Stop a bad change in CI
+
+The command fails if any case fails, so a CI job needs nothing more. Keep the report even when it fails, because that is when you need it:
+
+```yaml .github/workflows/evals.yml
+name: Evaluations
+on: pull_request
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Install the harnest command here.
+      - run: harnest test . --evals --no-output --eval-output results.json
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-results
+          path: results.json
+          retention-days: 7
+```
+
+Two runs of the same agent can give different scores, because models are not exact. If a case passes only sometimes, improve the agent or the score. Do not run it again until it is green.
 
 <Warning>
-  Complete results can contain prompts, responses, tool arguments and results, rubric rationales, user IDs, and session state. Treat the file as sensitive. Apply short retention, restricted access, and your normal secret and personal-data controls. Do not publish it as an unrestricted build artifact.
+  The report contains the complete conversations, tool results, and user IDs. Use invented data in eval sets, and do not publish the file.
 </Warning>
 
-## Troubleshoot a run
+## What is different from a running server
 
-| Symptom | Cause or next check |
+- Sessions are kept in memory and are gone after the run.
+- [Tasks](/harnest/build/tasks) do not run, and schedules do not start. Test those with a [smoke test](/harnest/build/testing-and-compilation#smoke-tests).
+- ADK controls the run, also for LangGraph agents, so some ADK plugins behave differently from a real request.
+
+## When something goes wrong
+
+| What you see | What to do |
 |---|---|
-| `--eval-output requires --evals` | Add `--evals`; no other test lane produces this result contract |
-| No eval sets found | Add at least one root `tests/evals/*.evalset.json`; `test_config.json` alone is invalid |
-| Eval set ID mismatch | Match `eval_set_id` to the filename before `.evalset.json` |
-| Result file is absent | Check whether compilation or Python tests failed before evaluation started |
-| Result status is `error` | Read `error.type` and `error.message`, then verify model, service, and tool credentials |
-| `EvaluationExecutionError` | Execution or scoring failed without metric results. Fix the underlying runtime error before judging task quality; if Harnest context is unavailable through the managed CLI or playground, report an integration bug |
-| Ambiguous agent model transport | Select an eval model ID with one exact transport match, or remove conflicting same-provider transport choices; see [transport selection](/harnest/build/models-and-libraries/configure-a-model#reuse-an-agents-model-client) |
-| Metric is `informational` | Inspect the measurement, such as tool-call count or token usage. It has no threshold and does not affect whether scored criteria pass. |
-| Metric is `not_evaluated` | Inspect its per-invocation details and required evidence; this status does not pass |
-| Judge results vary | Increase `numSamples`, tighten the rubric, or use a deterministic reference metric |
-| Unexpected model cost | Count the agent calls, simulated turns, judge metrics, and each metric's `numSamples` |
-| LangGraph rejects input | Use non-empty text-only `userContent`; move media and live behavior to smoke tests |
+| `--eval-output requires --evals` | Add `--evals` |
+| No eval sets were found | Add a file that ends in `.evalset.json` directly in `tests/evals/` |
+| The ID does not match | Make `eval_set_id` the same as the file name |
+| There is no results file | The agent did not compile, or a unit test failed. Look further up in the output |
+| The status is `error` | Something broke while the agent ran, so there is no score. Read `error.message`. It is usually a missing key |
+| A score is `not_evaluated` | The score did not have what it needs, such as an expected answer. This counts as not passed |
+| Results from a judge change each time | Raise [`numSamples`](/harnest/build/evaluations/metrics#ask-a-model-to-judge), or make the rule clearer |
+| LangGraph refuses the input | Use only text in `userContent`. Test images and audio with a smoke test |
+| It costs too much | Count the agent's calls, the simulated user's, and those of each judge times `numSamples` |
+
+For ADK agents that use an older workflow type, such as `SequentialAgent`: a plugin must not return an answer from `before_run_callback`. Harnest refuses it during evals. Return `None`, and give the answer from the agent.
+
+See [`EvalRunResult`](/harnest/reference/api/evals#evalrunresult-envelope) for the whole report format.

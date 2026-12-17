@@ -1,0 +1,73 @@
+---
+icon: "bell"
+title: "React when data on an MCP server changes"
+sidebarTitle: "React to changes"
+description: "Run your own function when a document on the server is updated."
+---
+
+Your catalog server changes a price. You want to clear your cache, or tell someone. You could ask the server every minute. Some servers can do better: they tell you when a [resource](/harnest/build/mcp-client/resources-and-prompts) has changed. You subscribe to it, and Harnest calls your function.
+
+This happens in the background, while `harnest serve` is running. No user and no conversation is involved.
+
+## Example
+
+<CodeGroup>
+
+```python mcp/catalog.py
+import os
+
+from harnest.lib.prices import prices_changed
+from harnest.mcp import MCPClient, MCPSubscription
+
+
+def client() -> MCPClient:
+    return MCPClient.streamable_http(
+        os.environ["CATALOG_MCP_URL"],
+        subscriptions=[
+            MCPSubscription(uri="catalog://prices", handler=prices_changed),
+        ],
+    )
+```
+
+```python lib/prices.py
+import json
+
+from harnest.logging import get_logger
+from harnest.mcp import MCPResourceEvent
+
+logger = get_logger("prices")
+PRICES: dict[str, int] = {}
+
+
+async def prices_changed(event: MCPResourceEvent) -> None:
+    """Keep a copy of the prices, so that tools do not have to ask."""
+    PRICES.clear()
+    PRICES.update(json.loads(event.resource["contents"][0]["text"]))
+    logger.info("prices.updated", products=len(PRICES), reason=event.reason)
+```
+
+</CodeGroup>
+
+`event.resource` is the new content. Harnest has already read it for you. `event.reason` says why your function was called:
+
+| `event.reason` | |
+|---|---|
+| `start` | The agent has just started |
+| `update` | The server said that it has changed |
+| `reconnect` | The connection was gone for a while, and there may have been changes |
+
+The first and the last make sure that you always have the current state. If you do not want them, set `read_on_start=False` or `read_on_reconnect=False`.
+
+## What you can rely on
+
+You get the **latest** state, and not every change. If a price changes three times while the connection is gone, you see only the last one. If you need every change, your system has to keep a list of events.
+
+You may also get the same state twice, for example after a restart, or because you run two servers. So your function should do no harm if it runs again.
+
+If the server cannot be reached when the agent starts, the agent does not start. Later, Harnest keeps trying to reconnect.
+
+Your function has 30 seconds. For longer work, [start a task](/harnest/build/queued-tasks), or raise `handler_timeout_seconds`.
+
+<Note>
+  Some newer servers do not keep a connection open and use another method for this. If subscribing fails, try `MCPSubscription(method="subscriptions/listen", ...)`.
+</Note>

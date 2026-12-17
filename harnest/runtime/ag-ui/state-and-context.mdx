@@ -1,48 +1,104 @@
 ---
 icon: "arrows-rotate"
-title: "Share state and context"
-description: "Send session-state patches and application context, and receive authored agent state through AG-UI."
+title: "Share data with the page"
+sidebarTitle: "Share data with the page"
+description: "Tell the agent what the user is looking at, and show data that the agent changes."
 ---
 
-Use `state` for session data that your agent and UI share. Use [`context`](/harnest/reference/api/context), `tools`, and `forwardedProps` for application data that your agent's context providers can read.
+Someone opens order A-100 and types "where is it?". Without help, the agent has to ask which order. Your app knows the answer, so send it along.
 
-## Send application data
+There are two ways to share data, for two purposes:
 
-Include these fields alongside the new user turn:
+| | `context` | `state` |
+|---|---|---|
+| For | What is true right now, such as the open page | Data that belongs to the conversation, such as a draft or a counter |
+| Direction | From the page to the agent | Both ways |
+| Kept between messages | No. Send it each time | Yes |
 
-```json
-{
-  "threadId": "demo-thread",
-  "runId": "demo-run-2",
-  "messages": [
-    {"id": "user-2", "role": "user", "content": "Help me review this draft."}
+## Tell the agent what is on the screen
+
+<CodeGroup>
+
+```js In the browser
+await agent.runAgent({
+  context: [
+    { description: 'Current page', value: 'Order A-100' },
   ],
-  "state": {"selectedDraft": "draft-42"},
-  "context": [
-    {"description": "Current page", "value": "Draft editor"}
-  ],
-  "tools": [],
-  "forwardedProps": {"view": "review"}
-}
+  forwardedProps: { language: 'fr' },
+});
 ```
 
-| Field | Harnest behavior |
-| --- | --- |
-| `state` | Apply a shallow session-state patch when starting a new turn. Omitted keys remain unchanged. |
-| `context` | Expose an array of objects with string `description` and `value` fields under invocation metadata `agui.context`. |
-| `tools` | Expose frontend tool descriptions under `agui.tools`. Each entry requires a non-empty `name` and a `parameters` object. |
-| `forwardedProps` | Expose client-supplied application properties under `agui.forwardedProps`. |
+```python tools/current_page.py
+from harnest import context
+from harnest.agent import tool
 
-Harnest makes context available to your context providers; it does not automatically inject it into model instructions. Tool descriptions advertise frontend capabilities but do not register executable tools. Declare browser capabilities in your agent with [`@client_tool`](/harnest/build/agent-tools/client-tools).
 
-## Receive agent state
+@tool
+def current_page() -> str:
+    """Say which page the user is looking at."""
+    page = context.current().metadata["agui"]["context"]
+    for item in page:
+        if item["description"] == "Current page":
+            return item["value"]
+    return "unknown"
+```
 
-Harnest streams authored portable graph state from both ADK and LangGraph. ADK's native bookkeeping is excluded. Your UI can use the outgoing state to update counters, selected records, or the outcome of an interaction.
+</CodeGroup>
 
-Treat incoming state as a shallow patch: sending a value for a key replaces that key's value, rather than recursively merging a nested object. Keep the current message history and state when [resuming an interaction](/harnest/runtime/ag-ui/interactions) so the snapshots retain the UI's conversation.
+Harnest gives your code the context but does not put it in the prompt. The model sees it only if you pass it on, for example with a tool like this one or with a [model hook](/harnest/runtime/lifecycle/invocation-hooks). This way, a page cannot change the agent's instructions without you noticing.
 
-## Keep authority on the server
+`metadata["agui"]` exists only for requests from AG-UI. Use `.get("agui", {})` in a tool that also runs for other requests.
 
-Client context, state, and tool advertisements are untrusted application data. They do not change the authenticated user or authorize an action. Validate access to any resource named by the client in your server-side logic.
+| Field you send | Where your code finds it |
+|---|---|
+| `context`: a list of `description` and `value` | `metadata["agui"]["context"]` |
+| `forwardedProps`: any object | `metadata["agui"]["forwardedProps"]` |
+| `tools`: the tools your page offers | `metadata["agui"]["tools"]`. This is only information. The agent can use a browser tool only if you [declare it in Python](/harnest/build/agent-tools/client-tools) |
 
-State keys starting with `_`, `app:`, `user:`, or `temp:` are reserved and rejected on input.
+## Share state
+
+Set `agent.state` in the browser, and it travels with the next message:
+
+```js
+agent.state = { selectedDraft: 'draft-42' };
+```
+
+Only the top-level names you send are changed. Others stay as they are. If a value is an object, the new one replaces the old one completely.
+
+In the other direction, a [graph](/harnest/build/agents/graphs) changes the state by returning `state_delta`:
+
+```python agent.py
+from harnest.graph import START, Edge, Event, Graph
+
+
+def publish(request: str) -> Event:
+    return Event(message="Published.", state_delta={"published": True})
+
+
+root_agent = Graph(
+    name="writer",
+    nodes={"publish": publish},
+    edges=(Edge(START, "publish"),),
+)
+```
+
+The browser receives the change while the agent works, and `agent.state.published` becomes `true`. In CopilotKit, `useAgent()` gives you the same `agent`, and your component updates by itself.
+
+Names that start with `_`, `app:`, `user:`, or `temp:` are reserved, and Harnest rejects them.
+
+## Check what you receive
+
+The user can change everything that the browser sends. `selectedDraft: 'draft-42'` says what they want to see, not what they may see. Look up the draft for the signed-in user, and refuse it if it is not theirs:
+
+```python tools/read_draft.py
+from harnest import context
+from harnest.agent import tool
+from harnest.lib.drafts import find_draft
+
+
+@tool
+async def read_draft(draft_id: str) -> str:
+    """Read one of the user's drafts."""
+    draft = await find_draft(draft_id, owner=context.current().user_id)
+    return draft.text if draft else "There is no such draft."
+```

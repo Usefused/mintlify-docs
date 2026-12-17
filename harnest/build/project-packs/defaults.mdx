@@ -1,0 +1,121 @@
+---
+icon: "sliders"
+title: "Set default settings"
+sidebarTitle: "Default settings"
+description: "Choose company defaults for skill learning and for tools written in other languages."
+---
+
+Two groups of settings in an agent's `config.yaml` can get their default value from a pack: [skill learning](/harnest/build/agent-skills/learning) and [tools in other languages](/harnest/build/agent-tools/multi-language). You do not need a `pack.py` for this.
+
+Harnest fills in the value when someone creates or upgrades an agent with your pack, and only if the agent has no value yet. A team's own choice always stays, including `false`.
+
+## Skill learning
+
+```yaml pack.yaml
+apiVersion: harnest.dev/pack/v1
+name: acme
+version: 1.0.0
+title: Acme agents
+learning:
+  skills: true
+```
+
+To decide more than on or off, write the policy in `pack.py`. It replaces the value in `pack.yaml`:
+
+```python pack.py
+from harnest.authoring import LearningConfig, ProjectPack, SkillPolicy
+
+pack = ProjectPack(
+    schema_version=1,
+    learning=LearningConfig(skills=SkillPolicy(scope="team", minSuccessfulRuns=8)),
+)
+```
+
+Here an agent proposes a skill only after eight successful runs, and shares it with a team. `harnest pack validate` prints the complete policy.
+
+To let the answer depend on a question, set it in the [initializer](/harnest/build/project-packs/hooks) instead:
+
+```python pack.py
+from pydantic import BaseModel
+
+from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
+
+
+class Options(BaseModel):
+    private: bool = False
+
+
+pack = ProjectPack(schema_version=1, options=Options)
+
+
+@pack.initialize
+def initialize(context: ProjectContext) -> ChangePlan:
+    if not context.options.private:
+        return ChangePlan()
+    return ChangePlan(
+        context.yaml.set(
+            "config.yaml",
+            key=("spec", "learning", "skills"),
+            value={"scope": "user", "minSuccessfulRuns": 8},
+        )
+    )
+```
+
+## Tools in other languages
+
+Harnest finds tools written in Go, JavaScript, and TypeScript by itself. Use `units` only to change how their programs run:
+
+```yaml pack.yaml
+apiVersion: harnest.dev/pack/v1
+name: acme
+version: 1.0.0
+title: Acme agents
+units:
+  go:
+    mode: serve
+  node:
+    maxConcurrency: 4
+```
+
+| Setting | Default | What it does |
+|---|---|---|
+| `mode` | `exec` for Go, `serve` for Node.js | `exec` starts the program for each call. `serve` starts it once and keeps it running |
+| `timeoutSeconds` | `60` | How long one call may take, from 1 to 3600 seconds |
+| `maxConcurrency` | `8` | How many calls can run at the same time in `serve` mode, from 1 to 256 |
+
+Use `node` for both JavaScript and TypeScript.
+
+For any other language, tell Harnest how to build and start your program. It must speak the [unit protocol](/harnest/build/unit-protocol):
+
+<CodeGroup>
+
+```yaml pack.yaml
+units:
+  java:
+    sourceDir: src/main/java
+    build: ["./gradlew", "shadowJar"]
+    artifact: build/libs/tools.jar
+    command: ["java", "-jar", "{artifact}"]
+    mode: serve
+```
+
+```python pack.py
+from harnest.authoring import ProjectPack
+
+pack = ProjectPack(
+    schema_version=1,
+    units={
+        "java": {
+            "sourceDir": "src/main/java",
+            "build": ["./gradlew", "shadowJar"],
+            "artifact": "build/libs/tools.jar",
+            "command": ["java", "-jar", "{artifact}"],
+            "mode": "serve",
+        },
+    },
+)
+```
+
+</CodeGroup>
+
+The two tabs do the same thing, so use one of them. If both files describe the same language, `pack.py` wins. An agent without a `src/main/java` folder ignores the setting, so it is safe to have in a pack for everyone.

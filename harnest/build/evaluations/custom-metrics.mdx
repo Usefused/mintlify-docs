@@ -1,108 +1,138 @@
 ---
-icon: "chart-line"
-title: "Create a custom metric"
-sidebarTitle: "Custom metrics"
-description: "Use Harnest scoring helpers or native ADK metrics to evaluate agents with your own rules and hosted services."
+icon: "ruler"
+title: "Write your own score"
+sidebarTitle: "Write your own score"
+description: "Turn a rule of your business into a Python function that scores every answer."
 ---
 
-Score offline cases with a [local rule](/harnest/build/evaluations/create-custom-evals) or a hosted service. For production traffic, use [`evals.Metric`](/harnest/build/evaluations/online-evaluation#choose-responses-in-python).
+Built-in scores do not know your business. Perhaps every answer about stock must name the product code, because the customer may have asked about two. That is easy to check with code, costs nothing, and gives the same result each time.
 
-## Reuse a judge
+If the rule needs judgment, such as "the tone is friendly", use a [rubric](/harnest/build/evaluations/metrics#give-the-judge-your-own-rules) instead.
 
-If you already use a [judge](/harnest/build/models-and-libraries/typed-decisions/judges#score-final-replies) for routing or online scoring, export `check_invoice = metric(invoice_steps)` and register it under `customMetrics`. Each turn supplies only the actual question and final answer. Write a context-based metric when you need reference answers or tool calls.
+## Write the function
 
-## Harnest scoring helper
+<CodeGroup>
 
-Run `harnest add eval company-quality --metric custom` and add `httpx` to your dependencies. Set `EVAL_SERVICE_URL` and `EVAL_SERVICE_TOKEN` for a service that returns `{"score": 0.9, "reason": "All required facts are present"}`.
+```python lib/answer_rules.py
+import re
 
-Replace the generated stub with a sync or async [scorer](/harnest/reference/api/evals#metric).
-
-```python lib/company_quality.py
-import os
-import httpx
 from harnest.evals import MetricContext, MetricScore, metric
 
+
+def names_a_product(answer: str) -> bool:
+    """A product code is one letter and one or more digits, such as A1."""
+    return re.search(r"\b[A-Z]\d+\b", answer) is not None
+
+
+def answer_text(turn) -> str:
+    """Return what the agent said in one turn."""
+    parts = turn.final_response.parts if turn.final_response else []
+    return " ".join(part.text for part in parts or [] if part.text)
+
+
 @metric
-async def company_quality(context: MetricContext) -> MetricScore:
-    """Ask the team's service to score this conversation."""
-    payload = {
-        "actual": [turn.model_dump(mode="json", by_alias=True)
-                   for turn in context.actual],
-        "expected": None if context.expected is None else [
-            turn.model_dump(mode="json", by_alias=True)
-            for turn in context.expected
-        ],
-    }
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(
-            os.environ["EVAL_SERVICE_URL"],
-            headers={"Authorization": f"Bearer {os.environ['EVAL_SERVICE_TOKEN']}"},
-            json=payload,
-        )
-        response.raise_for_status()
-    verdict = response.json()
-    return MetricScore(score=verdict["score"], evidence=verdict.get("reason"))
+def names_product(context: MetricContext) -> list[MetricScore]:
+    """Give each answer 1 if it names a product, and 0 if it does not."""
+    scores = []
+    for turn in context.actual:
+        answer = answer_text(turn)
+        passed = names_a_product(answer)
+        scores.append(MetricScore(
+            score=1.0 if passed else 0.0,
+            evidence=None if passed else f"No product code in: {answer}",
+        ))
+    return scores
 ```
 
-[`MetricContext`](/harnest/reference/api/evals#metriccontext) includes the threshold and scenario. Simulations can omit expected turns, and turn counts can differ. Return a [conversation score, turn scores or an unscored result](/harnest/reference/api/evals#metric-return-values). ADK saves evidence as rubric rationale.
-
-## Register the function
-
-Use the compiled import path under `harnest.lib`. Match the threshold to the service’s scale. `metricInfo` describes the range without converting scores.
-
-<Tabs>
-  <Tab title="0–1">
-    ```json tests/evals/test_config.json
-    {
-      "criteria": {"company_quality": 0.85},
-      "customMetrics": {
-        "company_quality": {
-          "codeConfig": {"name": "harnest.lib.company_quality.company_quality"}
-        }
-      }
+```json tests/evals/test_config.json
+{
+  "criteria": {
+    "names_product": 1.0
+  },
+  "customMetrics": {
+    "names_product": {
+      "codeConfig": {"name": "harnest.lib.answer_rules.names_product"}
     }
-    ```
-  </Tab>
-  <Tab title="0–100">
-    ```json tests/evals/test_config.json
-    {
-      "criteria": {"company_quality": 85.0},
-      "customMetrics": {
-        "company_quality": {
-          "codeConfig": {"name": "harnest.lib.company_quality.company_quality"},
-          "metricInfo": {
-            "metricName": "company_quality",
-            "description": "Percentage of required facts present.",
-            "metricValueInfo": {"interval": {"minValue": 0.0, "maxValue": 100.0}}
-          }
-        }
-      }
-    }
-    ```
-  </Tab>
-</Tabs>
-
-<Warning>
-  Run trusted configurations only. Scorers execute with access to the agent’s environment. Keep credentials out of diagnostic evidence.
-</Warning>
-
-```bash
-harnest test . --evals --eval-output artifacts/eval-results.json
+  }
+}
 ```
 
-Service errors and invalid scores fail the evaluation. Return an unscored result only when evidence is missing. A known violation should receive a failing score.
+```python tests/unit/test_answer_rules.py
+from lib.answer_rules import names_a_product
 
-## Use a native ADK scorer
 
-For direct control over [ADK inputs](/harnest/reference/api/evals#native-scorer-contract) and [result rows](/harnest/reference/api/evals#native-result-contract), register a native function without the decorator. Read the threshold from `metric.criterion` and preserve the invocation evidence in each row.
+def test_names_a_product():
+    assert names_a_product("We have 7 of A1 in stock.")
+    assert not names_a_product("We have plenty in stock.")
+```
 
-## Troubleshoot registration
+```bash Run it
+harnest test . --evals
+```
 
-| Symptom | Check |
+</CodeGroup>
+
+- **`@metric`** turns the function into a score. It gets a `MetricContext`, where `context.actual` is the list of turns that really happened.
+- **Return one `MetricScore` for each turn**, or a single one for the whole conversation.
+- **`evidence`** is the reason. It appears in the report, so write what would help you fix the problem.
+- **In the config**, `customMetrics` says where the function is, and `criteria` says which score passes. The names must be the same in both. A file in `lib/` is imported as `harnest.lib`.
+
+Keep the rule itself in a small function of its own, like `names_a_product`. You can then test it without a model, in milliseconds. The unit test imports it from `lib`, not from `harnest.lib`.
+
+`harnest add eval names-product --metric custom` creates an empty file to start from.
+
+## What a score can look at
+
+| In `context` | What it is |
 |---|---|
-| Metric is not found | The name exists in both `criteria` and `customMetrics` |
-| Function cannot import | The path starts with `harnest.lib` and matches the file and function names |
-| Metric is `not_evaluated` | The function returned no score or its required evidence was absent |
-| Result row count is rejected | A scored metric returned fewer or more per-turn rows than there are actual invocations |
-| Report and command disagree | Overall score/status and the mean of scored turn results use different policies |
-| LangGraph evidence differs | The adapter exposes public final text and neutral tool events, not native private framework state |
+| `actual` | The turns that happened |
+| `expected` | The turns you wrote in the eval set. `None` for a simulated user, and possibly shorter or longer than `actual` |
+| `threshold` | The number from `criteria` |
+| `scenario` | The plan, for a [simulated user](/harnest/build/evaluations/simulations-and-live-evaluation) |
+
+Each turn has `user_content`, `final_response`, and `intermediate_data`, which holds the tool calls. This one fails if the agent looks up the same product twice:
+
+```python lib/tool_rules.py
+from google.adk.evaluation.eval_case import get_all_tool_calls
+
+from harnest.evals import MetricContext, MetricScore, metric
+
+
+@metric
+def one_lookup(context: MetricContext) -> MetricScore:
+    """Fail a conversation that looks up the same product twice."""
+    seen = []
+    for turn in context.actual:
+        for call in get_all_tool_calls(turn.intermediate_data):
+            if call.name == "check_stock":
+                seen.append(call.args["sku"])
+    repeated = len(seen) - len(set(seen))
+    return MetricScore(score=0.0 if repeated else 1.0, evidence=f"Looked up: {seen}")
+```
+
+Look at the tool calls when you want to know what the agent *did*. An answer can say "I checked" when it did not.
+
+## Pass, fail, or no opinion
+
+- If the rule is broken, return a low score. Do not raise an error.
+- If there is nothing to check, return `MetricScore(None)`. The turn is then `not_evaluated` and left out of the average. If no turn gets a score, the case does not pass.
+- If your code raises an error, the whole evaluation stops with the status `error`. That is right for a broken score, and wrong for a bad answer.
+
+The score of the case is the average of its turns. With a threshold of `1.0`, every turn must pass.
+
+## If it does not work
+
+| Problem | Check |
+|---|---|
+| The score is not found | The name is in both `criteria` and `customMetrics` |
+| The function cannot be imported | The path starts with `harnest.lib`, and then has the file name and the function name |
+| `metric must return one score per actual invocation` | The list you return must be as long as `context.actual` |
+
+<CardGroup cols={2}>
+  <Card title="More kinds of scores" icon="file-code" href="/harnest/build/evaluations/create-custom-evals">
+    Call your own scoring service, use another scale, or reuse a judge.
+  </Card>
+  <Card title="Score real conversations" icon="wave-square" href="/harnest/build/evaluations/online-evaluation">
+    Apply rules to what users ask in production.
+  </Card>
+</CardGroup>

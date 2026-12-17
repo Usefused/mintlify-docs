@@ -2,50 +2,93 @@
 icon: "chart-line"
 title: "Telemetry"
 sidebarTitle: "Overview"
-description: "Add logs and traces, then choose one or multiple telemetry sinks."
+description: "See what your agent did, how long it took, and where it failed."
 ---
 
-Harnest uses the same logging and tracing API with ADK and LangGraph.
+When an agent gives a strange answer, you need to know what happened inside: which tools it called, what failed, and which step was slow. Telemetry records this as **traces** and **logs**.
 
-<CardGroup cols={2}>
-  <Card title="Configure one sink" icon="arrow-right" href="/harnest/runtime/telemetry/single-sink">
-    Send logs and traces to one OTLP collector using environment variables.
-  </Card>
-  <Card title="Configure multiple sinks" icon="arrows-split-up-and-left" href="/harnest/runtime/telemetry/multiple-sinks">
-    Fan out signals with lifecycle-owned exporters.
-  </Card>
-  <Card title="Threadify" icon="diagram-project" href="/harnest/runtime/telemetry/threadify">
-    Link sessions to business threads and filter framework noise.
-  </Card>
-</CardGroup>
+A trace shows one request as a tree of timed steps. Harnest creates steps for the agent, each model call, and each tool call without any setup. You add steps and log lines for your own code.
 
-## Add logs and spans
+## Add your own logs and steps
+
+<CodeGroup>
 
 ```python tools/search_catalog.py
+from harnest.agent import tool
+from harnest.lib.search import find_products
+
+@tool
+async def search_catalog(query: str) -> list[str]:
+    """Search the product catalog."""
+    return await find_products(query)
+```
+
+```python lib/search.py
 from harnest.logging import get_logger
 from harnest.tracing import span, traced
 
-logger = get_logger("catalog").bind(component="search")
+logger = get_logger("catalog")
 
-@traced("catalog.lookup", attributes={"catalog.kind": "products"})
-def lookup(query: str):
-    with span("catalog.rank", candidate_count=12):
-        logger.info("catalog.lookup.completed", result_count=3)
-        return ["one", "two", "three"]
+@traced("catalog.search")
+async def find_products(query: str) -> list[str]:
+    """This function appears as one step in the trace."""
+    products = ["one", "two", "three"]
+    with span("catalog.rank", candidates=len(products)):
+        ranked = sorted(products)
+    logger.info("catalog.search.completed", results=len(ranked))
+    return ranked
 ```
 
-Logs emitted inside a span include its trace and span IDs. Structured logs are JSON on stderr by default; trace export starts when you configure a sink.
+</CodeGroup>
 
-## Data boundary
+- `@traced` adds a step around a whole function. `span` adds one around a block.
+- Pass details as named values, such as `results=3`. Your log tool can then search and count them.
+- A log line written inside a step carries the trace ID, so you can jump from a log to the full request.
 
-| Recorded by default | Not recorded by default |
+## Look at traces while you build
+
+Run `harnest serve .`, ask something in the playground, and open the trace of the reply. These traces stay in memory and disappear when you stop the server.
+
+## Send them somewhere
+
+In production, send traces and logs to a collector. Any service that accepts OpenTelemetry (OTLP) works, such as Grafana, Datadog, or Honeycomb. Set the address, and Harnest starts sending:
+
+```bash
+export OTEL_SERVICE_NAME=support-agent
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+harnest serve .
+```
+
+## What is recorded
+
+Conversations can contain private information, so Harnest leaves the content out.
+
+| Recorded | Not recorded unless you add it |
 |---|---|
-| Operation names, outcomes, and timing | Prompts and responses |
-| Correlated failures | Credentials and headers |
-| Bounded playground traces in process memory | Raw session IDs and payloads |
+| Names of steps and tools | What the user wrote |
+| Start time and duration | What the agent answered |
+| Whether a step failed | Tool arguments and results |
+| Trace and span IDs | Tokens, headers, and session IDs |
 
-Runtime mutations emit audit events after commit as structured logs. They reach sinks configured for logs. CLI and compiler file changes are outside this boundary.
+Your own log lines are not filtered. Do not log message text or personal details.
 
-## API reference
+Changes to stored data, such as deleting a session, are written as audit log records.
 
-Reference: [`harnest.tracing`](/harnest/reference/api/tracing), [`harnest.logging`](/harnest/reference/api/logging).
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="One destination" icon="arrow-right" href="/harnest/runtime/telemetry/single-sink">
+    Configure a collector with environment variables.
+  </Card>
+  <Card title="Several destinations" icon="arrows-split-up-and-left" href="/harnest/runtime/telemetry/multiple-sinks">
+    Send the same data to more than one place.
+  </Card>
+  <Card title="Threadify" icon="diagram-project" href="/harnest/runtime/telemetry/threadify">
+    Link agent sessions to business processes.
+  </Card>
+  <Card title="Online evaluation" icon="clipboard-check" href="/harnest/build/evaluations/online-evaluation">
+    Score the quality of answers, not only the speed.
+  </Card>
+</CardGroup>
+
+API reference: [`harnest.tracing`](/harnest/reference/api/tracing), [`harnest.logging`](/harnest/reference/api/logging), [`harnest.telemetry`](/harnest/reference/api/telemetry).

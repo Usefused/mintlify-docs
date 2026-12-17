@@ -1,40 +1,31 @@
 ---
 icon: "puzzle-piece"
 title: "Agent plugins"
-sidebarTitle: "Plugins"
-description: "Add portable Agent Plugins containing skills, MCP servers, or both."
+sidebarTitle: "Agent plugins"
+description: "Add a ready-made bundle of skills and MCP servers that also works in other agents."
 ---
 
-Add an [Agent Plugins 1.0](https://agent-plugins.org/specification) package to `agent-plugins/` to share skills and MCP servers across managed ADK and LangGraph agents. Harnest discovers its declarations automatically. Advanced applications must wire these capabilities themselves.
+An MCP server gives an agent tools, but not the knowledge of when to use them. A skill gives the knowledge, but not the tools. An agent plugin ships both together: "here is the warehouse server, and here is how to ask it good questions."
 
-<Note>
-  Need Python APIs, SDK dependencies, typed context, or lifecycle behavior? Build a [Harnest Extension](/harnest/build/extensions) in `extensions/`. Application hooks and resource factories belong in `lifecycle/`.
-</Note>
+Plugins follow an open format, [Agent Plugins 1.0](https://agent-plugins.org/specification). The same folder works in Harnest and in other products that support the format. A plugin contains only text files that describe things, with no Harnest code.
+
+If you need Python code, hooks, or a connection that stays open, build a [Harnest Extension](/harnest/build/extensions) instead.
 
 ## Add a plugin
-
-From the agent folder, install a reviewed local package into the project:
 
 ```bash
 harnest agent-plugins install ../downloads/warehouse
 ```
 
-Harnest validates the manifest without running package code and copies it into `agent-plugins/<manifest-name>`. Links and special files are rejected. Use `--force` to replace an installed package; a failed replacement restores the previous version.
+Harnest checks the plugin and copies it into `agent-plugins/`. Use `--force` to replace a version you already have. The command installs from a folder on your computer, so download or clone the plugin first.
 
-The installer accepts local directories. Use `harnest extensions search` to discover executable Harnest Extensions.
+That is all. The next time you build or serve the agent, it has the plugin's skills and MCP tools. With [development reload](/harnest/runtime/serving/development-reload) you do not even need to restart.
 
-Place each package in its own directory. Keep the package's root `plugin.json` intact:
+## Write your own
 
-```text
-agent-plugins/
-└── warehouse/
-    ├── plugin.json
-    ├── mcp.json                 # optional
-    └── skills/                  # optional
-        └── query-warehouse/
-            ├── SKILL.md
-            └── references/     # optional
-```
+A plugin needs one file, `plugin.json`. Add `mcp.json`, `skills/`, or both.
+
+<CodeGroup>
 
 ```json agent-plugins/warehouse/plugin.json
 {
@@ -45,128 +36,104 @@ agent-plugins/
 }
 ```
 
-The manifest requires the canonical `$schema` shown above and a `name`. That name identifies the plugin, even when its enclosing directory has a different name. Both component locations are optional: a skills-only, MCP-only, or manifest-only package is valid.
-
-Plugin skills join the agent's skill registry and load on demand through `list_skills`, `load_skill`, and `load_skill_resource`. Plugin MCP servers join direct connections from `mcp/`. Use a skill to explain when to call its tools, which inputs they need, and how to interpret their output.
-
-Rebuild after adding a package, or use [development reload](/harnest/runtime/serving/development-reload) while serving locally.
-
-## Attach a plugin after compilation
-
-Agent Desktop can attach plugins when creating a session. The desktop downloads the package and sends Harnest a ZIP with `plugin.json` at its root.
-
-```json POST /sessions
-{
-  "id": "desktop-session",
-  "plugins": [
-    {
-      "type": "inline",
-      "name": "warehouse",
-      "sha256": "<64 lowercase hexadecimal characters>",
-      "source": {
-        "type": "base64",
-        "media_type": "application/zip",
-        "data": "<base64 ZIP>"
-      }
-    }
-  ]
-}
-```
-
-An optional `sha256` must match the decoded ZIP. Harnest returns each plugin’s name and computed digest in `metadata.plugins`, and stores the archive privately with the session for restart recovery.
-
-The plugin set is fixed when the session is created. Create another session to add, remove, or update a plugin. Dynamic attachment currently requires a managed root [`Agent`](/harnest/reference/api/agent#agent); managed [`Graph`](/harnest/reference/api/graph#graph) and advanced applications retain their compiled capability wiring.
-
-| Dynamic package content | Runtime behavior |
-|---|---|
-| Agent Skills | Added to the session's progressive skill tools |
-| `streamable-http` or `sse` MCP | Added to that session's ADK or LangGraph target |
-| `stdio` MCP | Session creation fails because the package could execute code in the Harnest process |
-
-Harnest accepts at most 16 plugins per session and regular files only. It rejects encrypted members, links, absolute or parent paths, case-insensitive path collisions, more than 256 files, files larger than 4 MiB, archives larger than 8 MiB, and expanded content larger than 32 MiB. The server's configured `limits.max_request_bytes` also applies to the base64 JSON request and may impose a lower effective limit.
-
-<Warning>
-  Treat the URL as untrusted input in Agent Desktop. Apply download timeouts, redirect and credential policy, and archive size limits before sending the snapshot. Do not forward a URL for Harnest to fetch.
-</Warning>
-
-## Configure MCP servers
-
-Portable MCP declarations live in root `mcp.json`, not Python factories. Each server declares its transport explicitly:
-
 ```json agent-plugins/warehouse/mcp.json
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
   "mcpServers": {
     "warehouse": {
       "type": "streamable-http",
-      "url": "https://warehouse.example.com/mcp",
-      "headers": {"X-Tenant": "public-demo"}
+      "url": "https://warehouse.example.com/mcp"
     }
   }
 }
 ```
 
-| Transport | Configuration |
-|---|---|
-| `stdio` | `command`, optional `args`, `env`, and `cwd` |
-| `streamable-http` | `url` and optional `headers` |
-| `sse` | `url` and optional `headers`; for legacy HTTP+SSE servers |
+```markdown agent-plugins/warehouse/skills/query-warehouse/SKILL.md
+---
+name: query-warehouse
+description: Answer questions about sales numbers from the warehouse. Use for revenue, orders, and returns.
+---
 
-MCP connections open at runtime; compilation does not start servers.
+# Query the warehouse
 
-### Local processes and persistent data
-
-For a package that includes `server.py`, a stdio declaration can use:
-
-```json agent-plugins/warehouse/mcp.json
-{
-  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-  "mcpServers": {
-    "warehouse": {
-      "type": "stdio",
-      "command": "python",
-      "args": ["${PLUGIN_ROOT}/server.py"],
-      "env": {"CACHE_DIR": "${PLUGIN_DATA}"},
-      "cwd": "${PLUGIN_DATA}"
-    }
-  }
-}
+1. Call `list_tables` first. Table names differ between regions.
+2. Always filter by date. Queries without a date range are refused.
+3. Amounts are in pence. Convert them before you answer.
 ```
 
-Install the server and its dependencies separately. `command` must be an executable name or a bundled path beginning with `./`, not a shell command.
+</CodeGroup>
 
-| Variable | Harnest value |
+The `$schema` lines must be exactly as shown, because they tell Harnest which version of the format you use. The plugin is known by the `name` in `plugin.json`, whatever the folder is called.
+
+The skill loads only when the agent needs it, like any other [Agent Skill](/harnest/build/agent-skills).
+
+## Choose how the MCP server runs
+
+<Tabs>
+  <Tab title="On another server">
+    Use `streamable-http`, or `sse` for an older server:
+
+    ```json mcp.json
+    {
+      "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+      "mcpServers": {
+        "warehouse": {
+          "type": "streamable-http",
+          "url": "https://warehouse.example.com/mcp",
+          "headers": {"X-Region": "eu"}
+        }
+      }
+    }
+    ```
+
+    The address must use HTTPS, except on your own machine. Values are used exactly as written, so `"${TOKEN}"` is sent as those characters and not replaced.
+  </Tab>
+  <Tab title="As a local program">
+    Use `stdio` to start a program on the agent's machine. `${PLUGIN_ROOT}` is the plugin's folder and `${PLUGIN_DATA}` is a folder where it can save files:
+
+    ```json mcp.json
+    {
+      "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+      "mcpServers": {
+        "warehouse": {
+          "type": "stdio",
+          "command": "python",
+          "args": ["${PLUGIN_ROOT}/server.py"],
+          "env": {"CACHE_DIR": "${PLUGIN_DATA}"}
+        }
+      }
+    }
+    ```
+
+    Harnest does not install the program or its packages. `command` is a program name, or a file in the plugin that starts with `./`. It is not a shell command.
+
+    Saved files stay when you update the plugin. They are in `~/.local/share/harnest/agent-plugins`, or in the folder you set with `HARNEST_PLUGIN_DATA_DIR`.
+
+    <Warning>
+      The program runs with the same permissions as your agent. Read a plugin before you install it.
+    </Warning>
+  </Tab>
+</Tabs>
+
+**If the server needs a password or token,** do not write it in the plugin. The format has no safe place for it. Add the server as a normal [MCP client](/harnest/build/mcp-client) instead, which can read [credentials](/harnest/runtime/authentication-and-credentials) safely, and keep only the skill in the plugin.
+
+## If something in a plugin is wrong
+
+| Problem | Result |
 |---|---|
-| `PLUGIN_ROOT` | Absolute package directory; use it for bundled files |
-| `PLUGIN_DATA` | Writable persistent directory dedicated to this installed plugin; use it for caches and state |
+| `plugin.json` is invalid | The whole plugin is rejected |
+| `mcp.json` is invalid | The MCP servers are left out, and the skills still work |
+| One skill or one server is invalid | Only that one is left out |
 
-Harnest supplies both variables to each stdio subprocess. Persistent data lives below `$XDG_DATA_HOME/harnest/agent-plugins`, or `~/.local/share/harnest/agent-plugins` when `XDG_DATA_HOME` is unset. Set `HARNEST_PLUGIN_DATA_DIR` to override that base directory. Harnest separates data by installation and plugin; package updates do not erase it.
+Harnest logs a message for each thing it leaves out. Folders that belong to other products are ignored.
 
-Only `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` expand, and only in stdio `args`, `env` values, and `cwd`. Other placeholders stay literal. Do not override the reserved variables in `env`. An omitted `cwd` uses the package directory. An explicit `cwd` must start with `./`, `${PLUGIN_ROOT}`, or `${PLUGIN_DATA}` and remain inside the corresponding directory after resolution.
-
-<Warning>
-  A plugin subprocess runs executable code with the server process's permissions. Package-path validation does not sandbox that process. Review packages before adding them.
-</Warning>
-
-### Remote connections and credentials
-
-Remote URLs require HTTPS except for loopback hosts. URL and header values are literal: `${TOKEN}` does not read an environment variable. Do not embed secrets in plugin headers or stdio environment declarations.
-
-MCP HTTP clients use the process’s HTTP(S) and `ALL_PROXY` variables, including SOCKS proxies. Remove those variables to bypass proxy discovery. Diagnostics omit proxy URLs and credentials.
-
-Authentication is client-managed; Agent Plugins 1.0 does not define portable credential references or OAuth configuration. When your application needs custom credential resolution, configure a [direct MCP client](/harnest/build/mcp-client) with Harnest's [credential providers](/harnest/runtime/authentication-and-credentials).
-
-## Validation and diagnostics
-
-Harnest validates the manifest before discovering components. An invalid manifest rejects that plugin. Invalid skill entries or MCP server entries are skipped with diagnostics while valid siblings continue loading. An invalid `mcp.json` disables that plugin's MCP component without disabling its skills.
-
-Unknown client namespaces and their directories are ignored. Standard plugins cannot contribute Harnest lifecycle hooks or arbitrary Python modules.
+Plugins join agents that Harnest manages. In [advanced mode](/harnest/build/project-configuration) you connect their parts yourself.
 
 <CardGroup cols={2}>
-  <Card title="Author Agent Skills" icon="book" href="/harnest/build/agent-skills">
-    Write focused instructions and load supporting resources on demand.
+  <Card title="Add a plugin to one conversation" icon="message-plus" href="/harnest/build/agent-plugins/per-session">
+    Let a desktop app or a user bring a plugin when a session starts.
   </Card>
-  <Card title="Build a Harnest Extension" icon="boxes-stacked" href="/harnest/build/extensions">
-    Package Python functionality, lifecycle behavior, and typed context.
+  <Card title="Agent Skills" icon="book" href="/harnest/build/agent-skills">
+    Write instructions that load when needed.
   </Card>
 </CardGroup>

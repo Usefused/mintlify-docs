@@ -6,7 +6,7 @@
 |---|---|---|
 | `schema_version` | Yes | A positive integer identifying the company configuration schema. Track it separately from the `version` in `pack.yaml`. |
 | `options` | No | A Pydantic model for values passed with `--option`. |
-| `templates` | No | A directory of inert UTF-8 [templates](/harnest/build/project-packs/changes#write-text-templates-and-verbatim-files). Relative paths resolve against the pack folder. |
+| `templates` | No | A directory of inert UTF-8 [templates](/harnest/build/project-packs/changes#files). Relative paths resolve against the pack folder. |
 | `config_file` | With `config_model` | The project-relative company configuration path. |
 | `config_model` | With `config_file` | A Pydantic model that validates the resulting configuration mapping. |
 

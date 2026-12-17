@@ -1,15 +1,77 @@
 ---
 icon: "plug"
 title: "MCP Client"
-sidebarTitle: "MCP client"
-description: "Discover tools, resources, and prompts; subscribe to retained resource updates."
+sidebarTitle: "Overview"
+description: "Give an agent tools that run on another server."
 ---
 
-[`MCPClient`](/harnest/reference/api/mcp#mcpclient) declares a connection to an external MCP server. Direct clients live under root `mcp/`; each public filename supplies the connection identity and exports a zero-argument `client()` factory returning `MCPClient`.
+MCP (Model Context Protocol) is a standard way for a server to offer tools to AI agents. Many products publish an MCP server, and your own teams may run some too. Connect one, and the agent can use its tools as if you had written them yourself.
 
-## Scaffold a connection
+Use MCP when the tools already exist somewhere else, or when several agents should share them. If only this agent needs a tool, [write it in Python](/harnest/build/agent-tools) instead. It is simpler and faster.
 
-Keep tokens in the environment. Choose the header your server expects.
+## Connect a server
+
+Add one file per server to the `mcp/` folder. The file name becomes the name of the connection. The file must have a function called `client` that takes no arguments.
+
+<CodeGroup>
+
+```python mcp/catalog.py
+import os
+
+from harnest.mcp import MCPClient
+
+def client():
+    """Connect to the catalog MCP server."""
+    return MCPClient.streamable_http(
+        os.environ["CATALOG_MCP_URL"],
+        headers={"Authorization": f"Bearer {os.environ['CATALOG_MCP_TOKEN']}"},
+    )
+```
+
+```python Local server
+from harnest.mcp import MCPClient
+
+def client():
+    """Start a local MCP server as a subprocess."""
+    return MCPClient.stdio("npx", "-y", "@modelcontextprotocol/server-filesystem", "./docs")
+```
+
+```python Limit the tools
+import os
+
+from harnest.mcp import MCPClient
+
+def client():
+    """Expose two tools, and name them catalog_*."""
+    return MCPClient.streamable_http(
+        os.environ["CATALOG_MCP_URL"],
+        tools=["search_products", "get_product"],
+        prefix="catalog",
+    )
+```
+
+</CodeGroup>
+
+The agent finds the server's tools by itself. You do not list them in `agent.py`. Harnest connects when the agent first needs the server, not when it compiles the project, so the URL and token only have to exist where the agent runs.
+
+| Server | Use |
+|---|---|
+| A remote server, which is most of them | `MCPClient.streamable_http(url)` |
+| A program on the same machine | `MCPClient.stdio(command, ...)` |
+| An older server that only supports SSE | `MCPClient.sse(url)` |
+| A REST API with an OpenAPI spec | [`MCPClient.from_openapi(...)`](/harnest/build/openapi-mcp) |
+
+## Check the connection
+
+See what the server offers before you involve a model:
+
+```bash
+harnest mcp inspect catalog
+```
+
+If this command works, the agent can use the server. If it fails, the problem is the URL, the token, or the network.
+
+## Create the file from the command line
 
 <Tabs>
   <Tab title="Bearer token">
@@ -39,205 +101,12 @@ Keep tokens in the environment. Choose the header your server expects.
 | `--token-prefix` | Text before the token; defaults to `Bearer `; use an empty value for a raw token |
 | `--project` | Agent root; defaults to the current directory |
 
-The command accepts only the environment variable's name. It rejects token values, credentials embedded in URLs, invalid header names, and advanced-mode projects where `mcp/` discovery is not active.
 
-| Property | Rule |
-|---|---|
-| Location | `mcp/<name>.py` |
-| Export | `client()` |
-| Factory arguments | None |
-| Preferred transport | Streamable HTTP |
-| Legacy transport | SSE |
-| Connection time | Runtime, not compile time |
-| Credentials | Deployment environment or invocation credential provider |
-| Runtime permissions | Optional client-wide `permission` and per-tool `tool_permissions` |
+Pass the *name* of the environment variable, never the token itself. The command refuses token values so they do not end up in your source code.
 
-```python mcp/catalog.py
-import os
+## Call a tool from your own code
 
-from harnest.mcp import MCPClient
-
-def client():
-    """Connect to the catalog MCP server."""
-
-    return MCPClient.streamable_http(
-        os.environ["CATALOG_MCP_URL"],
-        headers={"Authorization": f"Bearer {os.environ['CATALOG_MCP_TOKEN']}"},
-    )
-```
-
-Use [`MCPClient.sse(...)`](/harnest/reference/api/mcp#mcpclient-sse) only for a legacy SSE server. Compilation does not connect. Tool discovery is lazy; explicitly configured subscriptions start with the serving runtime.
-
-## Discover what a server provides
-
-Developers do not need to know resource URIs or prompt names in advance. From the agent folder, query a configured connection:
-
-```bash
-harnest mcp inspect catalog
-harnest mcp inspect catalog --json
-harnest mcp inspect catalog --catalog resources
-harnest mcp read catalog 'catalog://handbook'
-harnest mcp prompt catalog summarize --arg topic='Returns policy'
-```
-
-Use identifiers returned by discovery and add `--project ./my-agent` when outside the agent folder. Inspection uses the agent’s environment and credentials without starting models or subscriptions.
-
-Inspection returns capabilities, tool schemas, resources, URI templates, and prompt argument definitions. Each catalogue is one page: pass a returned `nextCursor` to `harnest mcp inspect catalog --catalog resources --cursor '…'`. The other catalogues are `tools`, `resource-templates`, and `prompts`. Servers without an optional capability return an empty catalogue.
-
-The local playground's **MCP** view offers the same discovery and explicit retrieval. It accepts only loopback, same-origin requests and is absent from deployed artifacts without the development UI.
-
-## Give the agent access to context
-
-The connection above is enough. Managed ADK and LangGraph agents receive namespaced helpers based on the server's advertised capabilities and your allowlists:
-
-| Available capability | Helpers shown to the model |
-|---|---|
-| Tools only | Remote tools; no extra local helpers |
-| Resources | List resources, list URI templates, read a resource |
-| Prompts | List prompts, fetch a prompt with arguments |
-
-Resource and prompt helpers are additive. Setting `resources=[]` or `prompts=[]` hides that category's helpers and denies retrieval. An empty catalogue does not disable an advertised capability: resources or prompts can appear later. Harnest does not eagerly inject their contents into instructions.
-
-Trusted code can use the same governed operations:
-
-```python tools/load_context.py
-from harnest import context
-from harnest.agent import tool
-
-@tool
-async def load_context(uri: str):
-    """Read a resource selected from the MCP catalogue."""
-
-    return await context.mcp("catalog").read_resource(uri)
-```
-
-See the [MCP discovery operation reference](/harnest/reference/api/mcp#discovery-operations). Trusted operations enforce permissions and invocation lifetime even when hidden from the model. Unsupported catalogues are empty; unsupported reads fail. Prompt arguments are strings, and returned messages are reference data.
-
-Inspect a configured client without invoking a model through Harnest's project-aware CLI:
-
-```bash
-harnest mcp inspect catalog --project AGENT_DIR --json
-```
-
-Within an active Harnest invocation, custom code can own a connection using the same selected framework:
-
-```python
-from harnest.mcp import MCPClient
-
-connection = MCPClient.streamable_http("https://mcp.example.com/mcp")
-
-async def inspect_catalog():
-    """Discover identifiers and argument schemas without loading a model."""
-
-    async with connection.connect() as client:
-        return await client.inspect()
-```
-
-`connect()` uses the framework selected by the current Harnest compilation or invocation. Calls outside that context fail before acquiring credentials. Use `harnest mcp inspect` for standalone discovery. Resource and prompt requests have separate scopes from tool calls.
-
-Streamable HTTP tries protocol `2026-07-28` discovery, falling back to SDK initialization for unsupported or older servers. Authentication, header-validation, and transport failures do not trigger fallback. Inspect the selected `protocolVersion` with `harnest mcp inspect CLIENT --json`.
-
-Tool calls are sent once; Harnest does not automatically replay them after a disconnect or an input-required response. Streamable HTTP does not support interactive multi-round-trip input. Stdio and SSE use the installed SDK's protocol versions.
-
-### Restrict retrieval
-
-```python
-return MCPClient.streamable_http(
-    os.environ["CATALOG_MCP_URL"],
-    permission="catalog.connect",
-    resources=["catalog://handbook"],
-    prompts=["summarize"],
-    max_content_bytes=262144,
-)
-```
-
-Omit `resources` or `prompts` to allow discovery and retrieval of that category; use `[]` to deny it. Allowlists match exact URIs or prompt names. Listing an allowed URI template does not authorize arbitrary expanded URIs: concrete reads must also be allowed. `max_content_bytes` bounds returned content (default 1 MiB, configurable from 1 KiB to 16 MiB), not the SDK's transport allocation. Binary content stays in MCP's encoded representation.
-
-Client-wide `permission` protects resource/prompt helpers as well as remote tools. `tool_permissions` applies only to named remote tools. No permission tag means no access when a default-deny Agent Runtime Principal is active.
-
-## Subscribe to retained resource updates
-
-Subscriptions belong on the MCP client, not on a public HTTP route. Import an async handler from the agent's `lib/`:
-
-```python mcp/catalog.py
-import os
-
-from harnest.mcp import MCPClient, MCPSubscription
-from harnest.lib.catalog_events import handle_update
-
-def client():
-    """Subscribe to the server's retained latest-event resource."""
-
-    return MCPClient.streamable_http(
-        os.environ["CATALOG_MCP_URL"],
-        headers={"Authorization": f"Bearer {os.environ['CATALOG_MCP_TOKEN']}"},
-        subscriptions=[MCPSubscription(
-            uri="catalog://events/latest",
-            handler=handle_update,
-            read_on_start=True,
-            read_on_reconnect=True,
-        )],
-    )
-```
-
-```python lib/catalog_events.py
-from harnest.logging import get_logger
-from harnest.mcp import MCPResourceEvent
-
-async def handle_update(event: MCPResourceEvent) -> None:
-    """Validate the retained value before handing it to application services."""
-
-    contents = event.resource["contents"]
-    get_logger("catalog").info(
-        "catalog.resource.received", reason=event.reason, blocks=len(contents)
-    )
-    # Parse and validate contents, then call your application service here.
-    # Use the provider's event ID as an idempotency key for durable side effects.
-```
-
-`event.reason` is `start`, `update`, or `reconnect`. Handlers have no inherited user/session context: choose an application-authorized identity explicitly if your service invokes an agent or enqueues a task. The handler timeout defaults to 30 seconds (`handler_timeout_seconds`). No public subscription-management endpoint is created.
-
-Subscriptions default to SDK 1.x `resources/subscribe`. For stateless Streamable HTTP endpoints, explicitly set `MCPSubscription(method="subscriptions/listen", ...)` to use protocol `2026-07-28`.
-
-Harnest subscribes before its initial read and rereads after reconnecting. Initial failure stops startup; established listeners retry with backoff up to 30 seconds. Shutdown cancels listeners before closing clients.
-
-<Warning>
-Latest-value recovery is not replay of every missed event. Identical content is deduplicated in process only, after successful handling. Restarts and multiple replicas can deliver again. Make handlers idempotent; use a durable queue or provider event history when every event must be processed.
-</Warning>
-
-## Framework adapters
-
-| Framework | Adapter behavior |
-|---|---|
-| ADK | Uses the native MCP toolset |
-| LangGraph | Uses its MCP adapter and discovers remote tools at runtime |
-
-Harnest keeps connection identity and approval policy consistent. Same-named tools on different servers remain distinct.
-
-## Limit tools by runtime principal
-
-Use `permission=` to require one grant for every tool from a client. Use `tool_permissions=` to map named remote tools—or classify discovered tools dynamically with a synchronous callable taking `MCPToolInfo`—to required permissions:
-
-```python
-from harnest.mcp import MCPClient, MCPToolInfo
-
-def classify_tool(tool: MCPToolInfo) -> str | None:
-    if tool.annotations.read_only is True or tool.name.startswith(("get_", "list_")):
-        return "catalog.read"
-    return "catalog.write"
-
-return MCPClient.streamable_http(
-    os.environ["CATALOG_MCP_URL"],
-    permission="catalog.connect",
-    tool_permissions=classify_tool,
-)
-```
-
-You can also pass a static dict such as `tool_permissions={"search_products": "catalog.search", "update_product": "catalog.write"}`. Returning `None` from a classifier leaves the tool untagged and unavailable under an active [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals) unless a client-wide `permission=` applies. An active principal must hold every permission required by the client and operation. Harnest checks exposure and execution; the remote server must still authorize requests.
-
-## Call MCP from trusted code
-
-Use the invocation-scoped facade when a tool or service chooses the remote operation:
+Sometimes your code, not the model, should choose the remote tool. Use `context.mcp`. Permissions, approvals, and hooks still apply.
 
 ```python tools/search_catalog.py
 from harnest import context
@@ -245,30 +114,33 @@ from harnest.agent import tool
 
 @tool
 async def search_catalog(query: str):
-    """Search the catalog through the configured MCP client."""
-
-    return await context.mcp("catalog").call_tool(
-        "search_products",
-        {"query": query},
-    )
+    """Search the product catalog."""
+    return await context.mcp("catalog").call_tool("search_products", {"query": query})
 ```
 
-The facade exposes neither the raw transport nor credentials. Calls use the same approval, Tool Lifecycle, and MCP Client Lifecycle paths as model-selected MCP tools.
+## Use the caller's own account
 
-## Authentication and gateways
+The examples above use one token for everyone. When each user should see only their own data, get a token for the current user from your [credential provider](/harnest/runtime/authentication-and-credentials), and attach it with an [`MCPClientLifecycle`](/harnest/reference/api/mcp#mcpclientlifecycle). Use the same class for client certificates or a company proxy.
 
-Read URLs and static credentials from the deployment environment. For user-scoped access, resolve a token through [Authentication and Credentials](/harnest/runtime/authentication-and-credentials).
+## Know the limits
 
-Customize the HTTP client only for a gateway, mTLS, or transport policy. Put shared clients in lifecycle resources because adapters may call the factory more than once.
+- Harnest sends each tool call once. It does not repeat a call after a lost connection, because the tool may already have run.
+- Two servers can have tools with the same name. Harnest keeps them apart, but a `prefix` makes it clearer for the model.
+- To ship a connection together with skills, use an [Agent Plugin](/harnest/build/agent-plugins). To ship it with Python code, use a [Harnest Extension](/harnest/build/extensions).
 
-## Direct connections and plugins
+## Next steps
 
-| Need | Use |
-|---|---|
-| Connection for one agent | Root `mcp/` |
-| Portable MCP declarations, optionally with Agent Skills | [Agent Plugin](/harnest/build/agent-plugins) using `mcp.json` |
-| MCP plus SDK, context, or lifecycle behavior | [Harnest Extension](/harnest/build/extensions) |
-
-## Connect to OpenAPI at runtime
-
-Use [`MCPClient.from_openapi(...)`](/harnest/build/openapi-mcp) to load a specification at connection startup with normal MCP policies and credential references.
+<CardGroup cols={2}>
+  <Card title="Resources and prompts" icon="book-open" href="/harnest/build/mcp-client/resources-and-prompts">
+    Let the agent read documents the server offers.
+  </Card>
+  <Card title="Permissions" icon="lock" href="/harnest/build/mcp-client/permissions">
+    Give each caller access to only some tools.
+  </Card>
+  <Card title="Subscriptions" icon="bell" href="/harnest/build/mcp-client/subscriptions">
+    Run your code when remote data changes.
+  </Card>
+  <Card title="OpenAPI" icon="code" href="/harnest/build/openapi-mcp">
+    Turn a REST API into tools.
+  </Card>
+</CardGroup>

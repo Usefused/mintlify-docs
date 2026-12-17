@@ -1,46 +1,49 @@
 ---
 icon: "cubes"
-title: "Provision agents and services"
-sidebarTitle: "Provisioning"
-description: "Deploy agent images and their dependencies locally or to K3s, and connect externally managed databases."
+title: "Deploy with containers"
+sidebarTitle: "Containers and Kubernetes"
+description: "Describe your agent and its services in one file, and start them with Docker or Kubernetes."
 ---
 
-Deploy agent images with backing services, or connect them to existing endpoints. Environment overrides let you use different service arrangements locally and in production.
+In production, an agent is rarely alone. It needs a database, perhaps Redis, and sometimes a second agent. You describe them once in `harnest-deployment.yaml`. Harnest starts them with Docker on your machine, or with Kubernetes on a cluster that you already have.
 
-| Service mode | Harnest owns |
-|---|---|
-| `provision` | Container or Kubernetes Deployment, connection Service, and retained storage |
-| `connect` | Connection settings injected into dependent workloads; no external infrastructure |
+A service can be created by Harnest (`mode: provision`), or it can be one that you run already (`mode: connect`).
 
-The local backend uses Docker Compose v2 with `up --wait` support. The `kubernetes` backend uses `kubectl` against an **existing context and namespace**, including K3s. Configure registry access, cluster networking, TLS, and external database firewall rules in your deployment environment.
+## Before you start
 
-## Enable deployment
+You need Docker with Compose v2. For Kubernetes, you need `kubectl` and a context that works.
 
-Deployment is disabled by default. Set the process environment flag before starting Studio or running any provision command:
+Deployment is off until you turn it on, so that nobody starts containers by accident:
 
 ```bash
 export HARNEST_ENABLE_DEPLOYMENT=true
-harnest studio
 ```
 
-The flag gates every provisioning interface, including previews, status, and rollback. Only `true` enables it; case and surrounding whitespace are ignored.
+You also need an **image of your agent**. Harnest does not build it. A small one, for an agent compiled on Linux:
 
-Restart Studio after changing the flag. Disabling it leaves existing workloads and history intact. Local build, test, and serve commands remain available.
-
-## Configure a deployment
-
-Create a starter from your project folder:
+```dockerfile Dockerfile
+FROM python:3.13-slim
+COPY dist/support-agent /usr/local/bin/support-agent
+EXPOSE 1907
+CMD ["support-agent", "serve"]
+```
 
 ```bash
-harnest provision init
+harnest compile . --format executable --output dist/support-agent
+docker build -t support-agent:1.0 .
 ```
 
-Edit `harnest-deployment.yaml`. It is separate from agent configuration and template-generated Compose files.
+In `config.yaml`, set `server.http.host: 0.0.0.0` and `allowRemote: true`. Otherwise nothing outside the container can reach the agent.
+
+## Example
+
+<CodeGroup>
 
 ```yaml harnest-deployment.yaml
 version: 1
 name: support
 backend: local
+
 services:
   database:
     mode: connect
@@ -53,7 +56,6 @@ services:
     image: redis:7.4
     command: [redis-server, --appendonly, 'yes']
     ports: {redis: 6379}
-    publish: {redis: 16379}
     healthcheck:
       command: [redis-cli, ping]
     persistence:
@@ -61,11 +63,11 @@ services:
       size: 5Gi
     provides:
       REDIS_URL: redis://${services.cache.host}:${services.cache.ports.redis}/0
+
 agents:
   support:
-    image: registry.example.com/support-agent:1.0
+    image: support-agent:1.0
     ports: {http: 1907}
-    publish: {http: 1907}
     healthcheck:
       command:
         - python
@@ -77,48 +79,58 @@ agents:
     resources:
       cpus: 1.0
       memory: 512Mi
+
+environments:
+  local:
+    agents:
+      support:
+        publish: {http: 1907}
 ```
 
-Supply built images; the provisioner does not build or publish them. Apply pins local tags to image IDs and Kubernetes tags to registry digests. Kubernetes resolution needs Docker Buildx and registry access, but no daemon. Digest-pinned images skip lookup. Pull or rebuild a local tag before applying an update.
-
-Set secret values in the provisioner's environment, or in the environment of the Builder process when launching from Studio. `{secret: DATABASE_URL}` resolves that variable only when applying. A literal URL also works for non-sensitive endpoints. Use `provides: {DATABASE_URL: {secret: DATABASE_URL}}` instead of `url` and `variable` when a service supplies multiple bindings.
-
-<Note>
-`depends_on` injects the selected services' `provides` bindings into that container. It does not configure a Harnest storage implementation automatically. Your agent's lifecycle must consume those environment variables using its chosen storage backend. A locally served agent outside Compose uses the loopback published port and its own environment settings.
-</Note>
-
-## Apply and inspect
-
-```bash
+```bash Start it
 harnest provision plan
 harnest provision apply
 harnest provision status
-harnest provision stop
-harnest provision apply  # restart or update from the manifest
-harnest provision remove
 ```
 
-Each command accepts `--project /path/to/agent` and `--environment local`. A plan displays images, component ownership, dependency names, and environment variable names without displaying connection values. Apply resolves required credentials before touching infrastructure and waits for provisioned dependencies to become healthy before their consumers become ready.
+</CodeGroup>
 
-In the standalone **Agent Builder**, click **Deploy**. If no manifest exists, complete **Configure deployment**, review the generated source proposal, and apply it. Open **Deploy** again to review agent images, services, and the selected environment. Resolve any missing environment variables, then choose **Deploy agent** or **Deploy update**. Building agent source does not build the container image: make that image available to Docker or your cluster first.
+`harnest provision init` creates a first version of the file.
 
-The deployment screen stays open while workloads start and readiness checks run. A successful plan is only a configuration review; **Deployment is running** means the backend has confirmed readiness. **Refresh status** checks the deployed workloads again. Errors appear in the deployment screen, with full command output retained in the terminal.
+- **`{secret: DATABASE_URL}`** takes the value from your environment when you run `apply`. The value is never written to the file or the history.
+- **`depends_on`** does two things: the agent starts after the services are ready, and it gets their `provides` values as environment variables. Here, that is `DATABASE_URL` and `REDIS_URL`.
+- **Your agent must use them.** Harnest does not choose storage for you. A [storage function](/harnest/runtime/checkpoints-and-storage) in your project reads `DATABASE_URL`.
+- **`environments`** has settings for one place only. `local` is the default place: your own machine.
+- **`publish`** makes a port available there, at `127.0.0.1:1907`.
+- **`healthcheck`** is required. The command runs inside the container, so the program must exist in the image.
 
-Under **Access your agent**, each agent has its own connection details. Published local ports show a loopback endpoint and a copy button; ports named `http` or `https` also have **Open agent endpoint**. Unpublished local ports are labelled internal with instructions to publish them. Kubernetes agents show a copyable `kubectl port-forward` command scoped to the configured context and namespace. Run it on your computer and keep it running before opening the local endpoint. This does not create public ingress. Routes and authentication depend on the deployed image.
+For all fields, see the [reference](/harnest/reference/deployment-configuration).
 
-Access details shown before deployment are labelled as planned. Once running, they come from the recorded deployment revision, even if you subsequently edit the manifest. The CLI plan, apply, and status results expose these details in `access` within their deployment summary.
+## Commands
 
-Closing a browser tab does not stop deployed containers. Closing the Builder process cancels an in-progress CLI command; rerun Apply to reconcile an interrupted deployment. Expand **Manage deployment** for separate stop and remove actions; persistent volumes and connected external services are retained.
+| Command | |
+|---|---|
+| `harnest provision plan` | Shows what would change. Changes nothing |
+| `harnest provision apply` | Starts or updates everything, and waits until it is ready |
+| `harnest provision status` | Shows what is running, and how to reach it |
+| `harnest provision stop` | Stops it. `apply` starts it again |
+| `harnest provision remove` | Removes the containers. **Your data stays** |
 
-Status reports live readiness separately from the recorded outcome of the last operation. Backend errors omit tool output that might contain credentials; use Docker or kubectl to inspect image pulls, probes, and application logs.
+In [Studio](/harnest/studio/overview), the **Deploy** button does the same.
 
-## Use external services in production
+If `apply` fails halfway, fix the problem and run it again. What was started stays there, so that you can look at it with `docker` or `kubectl`.
 
-Add an environment overlay to the same manifest:
+`remove` keeps the volumes with your data. Delete them yourself if you no longer need them. A volume that is kept is not a backup.
 
-```yaml
-# Add alongside services and agents.
+## Use Kubernetes for production
+
+Add a second environment to the same file. It changes only what is different:
+
+<CodeGroup>
+
+```yaml harnest-deployment.yaml
 environments:
+  # local: as above
   production:
     backend: kubernetes
     context: production-k3s
@@ -129,144 +141,45 @@ environments:
         type: redis
         url: {secret: REDIS_URL}
         variable: REDIS_URL
+    agents:
+      support:
+        image: registry.example.com/support-agent:1.0
+        replicas: 3
 ```
 
-```bash
+```bash Start it
 harnest provision plan --environment production
 harnest provision apply --environment production
 ```
 
-Switching a service's mode replaces its entire declaration. Image, storage, and health-check settings from the provisioned service do not carry over into connect mode. Other overlay mappings merge recursively; lists replace their previous values. The default environment is `local`; other environment names must be declared.
+</CodeGroup>
 
-Kubernetes ports are internal ClusterIP Services; use ingress or a gateway for public access. Local `publish` binds to loopback. Connected services must already be reachable; Harnest neither provisions nor health-checks them.
+Here the cluster uses a Redis that exists already, and runs three agents. With several agents, conversations and unfinished work must be in a [shared database](/harnest/runtime/checkpoints-and-storage).
 
-## Multi-agent applications and custom images
+An agent with `publish` can have only one copy, because two cannot use the same port of your machine. That is why `publish` is in `local`.
 
-Add each independently deployable agent under `agents`. Agents can depend on other agents, and their environment can reference `${agents.worker.host}` or `${agents.worker.ports.http}`. Service references use `${services.cache.host}` and `${services.cache.ports.redis}`. References resolve to backend-specific internal DNS names.
+The namespace must exist. The agent is reachable only inside the cluster. For the outside, add an ingress with HTTPS. To try it from your computer, `status` prints a `kubectl port-forward` command.
 
-Each agent image receives its own Deployment on Kubernetes. In-process SubAgents remain inside their parent image; separate images need explicit network communication, such as A2A. Set `replicas` for agents that use shared external state. Fixed local published ports and single-writer volumes require one replica.
+Harnest remembers the exact image behind a tag. Push a new image under a new tag, and change the file.
 
-Use `mode: provision` with any suitable image for a custom service. `type` is a descriptive label; Harnest does not infer an image's ports, credentials, initialization, or storage settings. Declare an exec `healthcheck.command` for every provisioned component. The probe executable must exist in its image. Optional `command` replaces the image's default arguments on both backends.
+## Go back to an older version
 
-See the [deployment component reference](/harnest/reference/deployment-configuration#component-fields) for environment bindings, ports, probes, persistence, resources, and replicas.
-
-## Ownership and recovery
-
-Keep `.harnest/provisioner/<environment>/revisions.sqlite3` with an active deployment. Moving the project changes its resource identity, so remove the deployment first or plan a migration. Imported legacy journals do not provide historical rollback snapshots.
-
-Apply can be retried after a partial failure. A failed readiness check leaves resources in place for inspection. Stop and Remove use the recorded target and inventory even if the manifest changes or is deleted. Remove the existing deployment before changing its name, Kubernetes context, namespace, or backend within the same environment.
-
-**Remove preserves database data.** Local named volumes and Kubernetes PVCs remain, along with all externally managed services and the namespace. Switching a provisioned service to `connect` removes its old workloads after a successful apply but retains its volume. Delete retained data through the backend explicitly when it is no longer needed. Retained volumes are not backups; configure backup and recovery separately for databases you operate.
-
-## Deployment versions and rollback
-
-Every Apply creates a monotonically numbered revision for the selected environment. You can also add a human-readable `release` label to the manifest, such as `release: "2026.09.20"`. The manifest's `version: 1` remains its configuration format version.
+Each `apply` is saved as a numbered revision:
 
 ```bash
 harnest provision history --environment production
-harnest provision history --environment production --limit 10 --before-revision 21
 harnest provision plan --environment production --revision 12
 harnest provision rollback --environment production --revision 12
 ```
 
-History lists revisions newest first, with outcomes, configuration and image identities, and a pagination cursor. Status separates the active successful revision from the latest attempt; failures do not advance the active revision.
+`rollback` starts the images and settings of revision 12 again, as a new revision. It does not change your file, so fix that too, or the next `apply` brings the problem back.
 
-Rollback creates a new revision from a successful saved configuration and image set, reconciling the full agent group. It does not edit your manifest; a later Apply uses that manifest again. Preview with `--revision`.
+It does **not** bring back old data. If the new version has changed your database tables, the old version must still be able to work with them. Passwords come from your environment as they are now, not as they were.
 
-In **Deploy → Deployment history**, choose **Review rollback**, inspect the configuration, then **Roll back to revision**. Container labels and Kubernetes annotations identify revisions.
+Keep the folder `.harnest/provisioner/`. The history is in it.
 
-<Note>
-Snapshots retain authored configuration, including literal values, but never resolved values from `{secret: VARIABLE}` references. Use secret references for credentials. Rollback resolves those references from the current provisioner environment, so credential rotation is preserved. History responses expose metadata rather than snapshot contents. Retain local image IDs or registry digests for as long as you need to roll back to them.
-</Note>
+## More than one agent
 
-Rollback does **not** restore database contents, revert migrations, or downgrade a persistent backing service. It rejects changes to a persistent service's image, mount, or other declaration; reconcile database compatibility explicitly before rolling back across such a change. Volumes remain retained. Use backward-compatible database migrations when deploying agents that may need to roll back.
+Add each agent under `agents`. One can find another with `${agents.worker.host}` and `${agents.worker.ports.http}`, and call it with [A2A](/harnest/runtime/a2a). [SubAgents](/harnest/build/subagents) are part of their agent and need nothing here.
 
-History survives restarts and removal. Stop retains the active revision; Remove clears it but preserves history and volumes. After interruption, inspect live state before retrying or rolling back.
-
-## Deploy an existing agent with Hostlier
-
-Install the Harnest project package on the **CLI machine**. Use the commit returned by the Hostlier catalog. Select the agent’s **Linux target** separately.
-
-```bash
-hostlier package available
-hostlier package install harnest --version CATALOG_COMMIT
-hostlier init
-hostlier package add harnest
-```
-
-In a new project, set `packages.harnest.name` and run `hostlier init --package harnest` to create a starter agent. For an existing agent, keep its sources. Use a Hostlier CLI with project hook support. From a Harnest source checkout, build the package with `go build -o /tmp/hostlier-harnest ./cmd/hostlier-harnest`.
-
-Put the deployment in one `.hostlier` file. The add command enrolls Harnest under `packages.harnest`. Put its build settings there. Hostlier runs the hooks of packages explicitly enrolled in the project. Replace the example digest with a compatible Linux base image digest. This example provisions Redis and connects a dedicated sandbox Docker daemon over mutually authenticated TLS.
-
-```yaml .hostlier
-version: 2
-name: support
-packages:
-  harnest:
-    baseImage: debian@sha256:REPLACE_WITH_BASE_IMAGE_DIGEST
-    artifact: .harnest/build/support-agent
-    requiredBindings: [CACHE_URL, DOCKER_HOST, DOCKER_TLS_VERIFY, DOCKER_CERT_PATH]
-source:
-  container: {context: ., architecture: amd64}
-endpoint: {exposure: public, port: 1907, route: support.example.com}
-health: {path: /healthz}
-dependencies:
-  cache: {type: redis, source: provision, storage: 1Gi}
-bindings:
-  CACHE_URL: cache.url
-env:
-  DOCKER_HOST: tcp://sandbox.internal.example.com:2376
-  DOCKER_TLS_VERIFY: "1"
-  DOCKER_CERT_PATH: /run/sandbox-tls
-configs:
-  sandbox-ca: {secret: support-sandbox-ca, mount: /run/sandbox-tls/ca.pem}
-  sandbox-cert: {secret: support-sandbox-cert, mount: /run/sandbox-tls/cert.pem}
-  sandbox-key: {secret: support-sandbox-key, mount: /run/sandbox-tls/key.pem, mode: 0400}
-```
-
-On a Linux builder matching the target architecture, run `harnest compile . --format executable --output .harnest/build/support-agent`. Copy the embedded executable to the declared path when deploying from another platform. On matching Linux, omit `artifact` to compile during packaging. Keep all build settings under `packages.harnest` in `.hostlier`.
-
-Add a stored secret reference or dependency output for each `spec.secrets` environment variable in the agent config. Supply model credentials and the agent's HTTP authentication policy for the intended audience. The local plan checks explicitly required binding names without importing agent code. Keep configuration values public and place credentials in Hostlier's secret store.
-
-```bash
-hostlier plan
-hostlier deploy --server production
-```
-
-The package verifies the executable and embedded runtime for the selected platform and hands Hostlier a container context. Hostlier owns provisioning, secret injection, deployment review and rollout.
-
-### Use Redis as a KV cache
-
-Install Harnest's `redis` extra in the agent environment. Register a named store in the lifecycle.
-
-```python lifecycle/cache.py
-from harnest import lifecycle
-from harnest_redis.cache import RedisCache
-
-@lifecycle.storage.custom("cache")
-def cache() -> RedisCache:
-    """Open the cache for this application during startup."""
-    return RedisCache.from_environment(application="support")
-```
-
-Within an invocation, use `cache = context.storage("cache", RedisCache)`, then `await cache.set("summary", b"done", ttl_seconds=300)` and `await cache.get("summary")`. Values are bytes. A miss returns `None`. Keys are scoped by application and invocation user. For an existing Redis workflow that creates a prefix-restricted ACL, bind both `CACHE_URL` and `CACHE_KEY_PREFIX` to the Redis step's `url` and `keyPrefix` outputs. Use dedicated [session and checkpoint storage](/harnest/runtime/checkpoints-and-storage) for resumable state.
-
-### Connect a sandbox
-
-Install the [local Docker example](/harnest/build/sandboxing#enable-container-execution) into the project. Declare the execution image that is available on the dedicated daemon. Omit `base_url` so the extension uses the Docker connection and certificate bindings above.
-
-```python sandbox/calculations.py
-from harnest.extensions.docker import docker
-from harnest.sandbox import SandboxBudget, SandboxNetworkPolicy
-
-calculations = docker.sandbox(
-    image="python:3.12-slim",
-    network_policy=SandboxNetworkPolicy.none(),
-    timeout_seconds=10,
-    budget=SandboxBudget(cpu=0.5, memory_bytes=128 * 1024 * 1024, pids=32),
-)
-```
-
-Assign `sandboxes=["calculations"]` to the agent that needs it. An authored tool can then call `await context.sandboxes["calculations"].aexecute("print(6 * 7)")`. The Docker provider starts an isolated execution container on the dedicated daemon and applies the declared policy. Keep the Hostlier deployment daemon separate. See [named sandbox assignments and tools](/harnest/build/sandboxing).
-
-Other providers can consume a private runner endpoint from `bindings` and its scoped token from `secrets`. Register the provider in the project's named sandbox and list the required environment names in `packages.harnest.requiredBindings`. Hostlier checks and supplies the deployment resources. The selected provider enforces isolation and cleanup.
+If you change the name, the cluster, or the namespace, remove the old deployment first. Harnest finds its containers by these.

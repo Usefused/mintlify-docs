@@ -1,91 +1,127 @@
 ---
-title: "Use an evaluation runner package"
-sidebarTitle: "Runner packages"
-description: "Run a team-owned evaluation framework alone or alongside ADK."
+title: "Run your own evaluation tool"
+sidebarTitle: "Use your own tool"
+description: "Let harnest test start the evaluation framework that your team already has."
 icon: "boxes-stacked"
 ---
 
-Use a runner when your team’s evaluation package owns the cases, scoring rules, or experiment reports. To add a score to an existing ADK EvalSet, use a [custom metric](/harnest/build/evaluations/custom-metrics).
+Your team may already have an evaluation tool, with its own test cases and reports. You do not have to move the cases to Harnest. Write a small function, called a runner, and `harnest test --evals` starts your tool against the agent.
 
-## Select runners
+If you only want one more score, write a [score](/harnest/build/evaluations/custom-metrics). It is less work.
 
-Declare runners under `spec.evaluation` in the agent’s `config.yaml`. Harnest runs them in order after the selected Python tests pass.
+## Example
+
+This runner reads questions from a JSON file, asks the agent, and checks that the answer contains a certain word.
+
+<CodeGroup>
+
+```python lib/regression.py
+import json
+
+from harnest.evals import EvalMetricOutcome, EvalRunnerContext, EvalRunnerResult
+
+
+def run(context: EvalRunnerContext) -> EvalRunnerResult:
+    cases = json.loads((context.project_dir / context.options["cases"]).read_text())
+
+    rows, outcomes = [], []
+    for case in cases:
+        response = context.client.post("/responses", json={"input": case["question"]})
+        answer = response.raise_for_status().json()["outputText"]
+        passed = case["must_contain"] in answer
+        rows.append({"id": case["id"], "answer": answer, "passed": passed})
+        outcomes.append(EvalMetricOutcome(
+            metric="contains",
+            case_id=case["id"],
+            status="passed" if passed else "failed",
+            score=float(passed),
+        ))
+
+    (context.report_dir / "answers.json").write_text(json.dumps(rows, indent=2))
+    return EvalRunnerResult(
+        "passed" if all(row["passed"] for row in rows) else "failed",
+        artifacts=("answers.json",),
+        outcomes=tuple(outcomes),
+    )
+```
 
 ```yaml config.yaml
 spec:
   evaluation:
     runners:
-      - name: company
-        entrypoint: company_evals.harnest:run
+      - name: regression
+        entrypoint: harnest.lib.regression:run
         options:
-          suite: support-regression
+          cases: datasets/support.json
       - name: adk
 ```
 
-Omit the `adk` list item to run only your package. That mode needs no `*.evalset.json` and does not install the ADK evaluation extra. An ADK-based agent still uses ADK to run the agent itself. Omitting the entire evaluation section keeps the built-in ADK evaluator and its existing output format.
+```json datasets/support.json
+[
+  {"id": "stock", "question": "How many A1 do we have?", "must_contain": "7"}
+]
+```
 
-Give each runner a unique lowercase name starting with a letter. Digits and hyphens are allowed, up to 63 characters. The reserved `adk` entry accepts only `name`. Custom entries require an importable `module:function`. Put non-secret settings in `options`; supply service credentials through the evaluation process environment.
+```bash Run it
+harnest test . --evals
+```
 
-## Install the evaluation package
+```text .harnest/eval-results/
+run-qgymi6e5/
+  summary.json
+  regression/answers.json
+  adk/result.json
+```
 
-Add your package to the agent's `pyproject.toml`. Use a version available from your Python package index.
+</CodeGroup>
+
+`spec.evaluation` is an addition to the `spec` you already have in `config.yaml`.
+
+- **`context.client`** talks to your agent. Use the same paths as for a [running agent](/harnest/runtime/serving/neutral-api). No server is started.
+- **`context.options`** is what you wrote in `config.yaml`. Do not put keys there. Read them from the environment.
+- **`context.report_dir`** is an empty folder for your report. List each file you want to keep in `artifacts`.
+- **Return** `passed`, `failed`, or `not_evaluated`. The command succeeds only if every runner passed.
+- **`outcomes`** are optional. They let an [exporter](/harnest/build/evaluations/components#send-scores-somewhere) send the individual scores on.
+
+`adk` is the name of Harnest's own evaluation, which runs your eval sets. Keep it in the list to run both, in this order. Leave it out to run only yours. You then need no `.evalset.json` files. If you have no `runners` at all, only Harnest's own evaluation runs.
+
+If a runner raises an error, its status is `error`, and the next one still runs.
+
+## Use LangSmith or another service
+
+The function can call any SDK. Give the service a function that asks your agent through `context.client`, and write the address of the report into a file:
+
+```python lib/experiment.py
+from harnest.evals import EvalRunnerContext, EvalRunnerResult
+from harnest.lib.company_service import run_experiment
+
+
+def run(context: EvalRunnerContext) -> EvalRunnerResult:
+    def ask(question: str) -> str:
+        response = context.client.post("/responses", json={"input": question})
+        return response.raise_for_status().json()["outputText"]
+
+    result = run_experiment(context.options["dataset"], ask)
+    (context.report_dir / "link.txt").write_text(result.url)
+    return EvalRunnerResult("passed" if result.passed else "failed", artifacts=("link.txt",))
+```
+
+You decide what is sent to the service. Remember that answers can contain private data.
+
+## Share it as a package
+
+To use the runner in several agents, publish it as a Python package and change the `entrypoint` to `company_evals.harnest:run`. Add the package to the `eval` group, so that the deployed agent does not contain it:
 
 ```toml pyproject.toml
 [dependency-groups]
 eval = ["company-evals==1.0.0"]
 ```
 
-Run `harnest env sync . --profile eval` to resolve and review `harnest-eval.lock`. Only the evaluation profile installs the `eval` group; normal serving does not need the runner or its SDK dependencies.
+Then run `harnest env sync . --profile eval`. It updates `harnest-eval.lock`. Commit that file.
 
-## Implement the entrypoint
+## Good to know
 
-Your function receives an `EvalRunnerContext` from [`harnest.evals`](/harnest/reference/api/evals). It can be synchronous or asynchronous. `context.client` is a synchronous, in-process HTTP client for the compiled agent. Call the same routes you would use on a served agent. Use your own authenticated client for an external evaluation service.
-
-```python company_evals/harnest.py
-import json
-from harnest.evals import EvalRunnerContext, EvalRunnerResult
-
-def run(context: EvalRunnerContext) -> EvalRunnerResult:
-    suite = context.options["suite"]
-    cases = json.loads((context.project_dir / "datasets" / f"{suite}.json").read_text())
-    if not cases:
-        return EvalRunnerResult("not_evaluated")
-
-    rows = []
-    for case in cases:
-        response = context.client.post("/responses", json={"input": case["input"]})
-        response.raise_for_status()
-        passed = response.json()["outputText"] == case["expected"]
-        rows.append({"id": case["id"], "passed": passed})
-
-    (context.report_dir / "scores.json").write_text(json.dumps(rows))
-    status = "passed" if all(row["passed"] for row in rows) else "failed"
-    return EvalRunnerResult(status, artifacts=("scores.json",))
-```
-
-For LangSmith or an internal experiment service, use the same entrypoint to call your framework’s SDK and supply an agent prediction callback backed by `context.client`. Your runner decides which inputs and outputs to send externally. If the provider hosts the report, write its experiment URL into a local report file. Each returned artifact must name an existing file inside `context.report_dir`, using a relative path.
-
-## Share metric outcomes
-
-Every completed runner can send its summary to an [offline exporter](/harnest/build/evaluations/components#deliver-results). To publish individual scores too, return typed outcomes. Keep private evidence in your report files.
-
-```python
-from harnest.evals import EvalMetricOutcome, EvalRunnerResult
-
-def result(passed, case_id):
-    status = "passed" if passed else "failed"
-    outcome = EvalMetricOutcome(metric="exact_match", case_id=case_id, status=status, score=float(passed))
-    return EvalRunnerResult(status, outcomes=(outcome,))
-```
-
-## Run and inspect
-
-```bash
-harnest test . --evals --eval-output artifacts/summary.json
-```
-
-A custom configuration produces an `EvalRunnerSummary` with an overall `status` and one entry per runner. Each entry contains its name, verdict, and native artifact paths relative to the summary file. If you include ADK, its artifact is the existing `EvalRunResult` document. Without `--eval-output`, Harnest saves the summary in a fresh directory under `.harnest/eval-results/`.
-
-A runner can return `passed`, `failed`, or `not_evaluated`. If an entrypoint cannot load, raises an exception, or returns an invalid result, its verdict is `error`. Later runners still execute. Only an overall `passed` verdict exits successfully. Each invocation gets fresh report directories, including when you reuse a summary filename.
-
-Runner packages are trusted Python code executed by `harnest test --evals`. The Playground’s evaluation UI runs built-in ADK EvalSets; use the CLI or CI for configured package runners.
+- Names use lowercase letters, numbers, and hyphens. Each can be used once.
+- Runners start after the unit tests have passed.
+- `--eval-output results/summary.json` puts the summary somewhere else. The reports go next to it.
+- The **Evals** page in the Playground shows only Harnest's own eval sets. Use the command for runners.

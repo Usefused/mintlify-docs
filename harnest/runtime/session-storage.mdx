@@ -1,119 +1,201 @@
 ---
-icon: "database"
-title: "Sessions and application storage"
+icon: "comments"
+title: "Sessions"
 sidebarTitle: "Sessions"
-description: "Persist committed conversation history and session-scoped application data without mixing them with checkpoints."
+description: "Keep conversations, and save your own data with them."
 ---
 
-The session store owns committed multi-turn conversation history and JSON-safe application state. It does not own an active framework run; [checkpoints](/harnest/runtime/checkpoints) handle that separately.
+A session is one conversation between a user and your agent. After each answer, Harnest saves the messages. With the next question, it gives them to the model again. That is why a user can say "and the other one?" and be understood.
 
-Register exactly one `@lifecycle.storage.sessions` factory across the application and its extensions. See [shared provider setup](/harnest/runtime/checkpoints-and-storage#reuse-a-backend-without-merging-roles).
+## Choose where they are kept
 
-Deleting a session revokes unanswered client calls, standalone durable tools and signals, and clears its checkpoints, waits and replay history. Combined stores also remove A2A tasks.
+A new project keeps sessions in memory, so they are gone after a restart. For real users, use a database:
 
-Committed session state survives an ADK ↔ LangGraph switch when both compiled applications use compatible session storage. Active framework checkpoints do not move with it.
+<Tabs>
+  <Tab title="PostgreSQL">
+    ```python lifecycle/storage.py
+    import os
+
+    from harnest import lifecycle
+    from harnest.store import PostgresStore
+
+
+    @lifecycle.storage.sessions
+    def sessions():
+        return PostgresStore(os.environ["DATABASE_URL"])
+    ```
+  </Tab>
+  <Tab title="Redis">
+    ```python lifecycle/storage.py
+    import os
+
+    from harnest import lifecycle
+    from harnest.store import RedisStore
+
+
+    @lifecycle.storage.sessions
+    def sessions():
+        return RedisStore(os.environ["REDIS_URL"])
+    ```
+
+    Turn on persistence in Redis, and do not let it delete keys when memory is full.
+  </Tab>
+  <Tab title="Memory">
+    ```python lifecycle/storage.py
+    from harnest import lifecycle
+    from harnest.store import MemoryStore
+
+
+    @lifecycle.storage.sessions
+    def sessions():
+        return MemoryStore()
+    ```
+  </Tab>
+</Tabs>
+
+There must be exactly one `@lifecycle.storage.sessions` function in the project. The same database can hold [unfinished work](/harnest/runtime/checkpoints-and-storage#use-one-database-for-everything) as well.
+
+## Use them from your app
+
+| Request | What it does |
+|---|---|
+| `POST /responses` without `sessionId` | Starts a conversation. The answer contains its `sessionId` |
+| `POST /responses` with `sessionId` | Continues it |
+| `GET /sessions` | Lists the user's conversations |
+| `GET /sessions/{id}` | Returns one, with its messages |
+| `DELETE /sessions/{id}` | Deletes it, with its data and everything that was still waiting in it |
+
+A user sees only their own. See [HTTP API](/harnest/reference/http-api).
 
 ## Store session-scoped data
 
-Use [`context.session`](/harnest/reference/api/context#sessioncontext) for values that should persist with a session without entering prompts or model-visible history:
+Some things belong to a conversation but are not messages. The user opened order A-100, and the next three tools all need to know. Save it with the session:
 
-```python lib/exports.py
+<CodeGroup>
+
+```python tools/open_order.py
 from harnest import context
+from harnest.agent import tool
 
-async def remember_export(export_id: str):
-    """Save the latest export for the active user session."""
 
-    exports = context.session.namespace("exports")
-    await exports.set("latest", {"id": export_id, "status": "queued"})
-
-async def latest_export():
-    """Read the latest export from the active user session."""
-
-    return await context.session.namespace("exports").get("latest")
+@tool
+async def open_order(order_id: str) -> str:
+    """Open an order. Other tools then work with this one."""
+    await context.session.set("order_id", order_id)
+    return f"Order {order_id} is open."
 ```
 
-Use [SessionContext](/harnest/reference/api/context#sessioncontext) to read, replace, update, delete, or namespace session values. See the [session operation reference](/harnest/reference/api/context#session-operations) for return values and lease behavior.
+```python tools/add_note.py
+from harnest import context
+from harnest.agent import tool
 
-Session writes are scoped to the authenticated user and session. They emit payload-free OTEL audit events.
 
-## Isolate long-lived PostgreSQL leases
-
-Each active invocation holds a PostgreSQL connection for its session lock. Use `lease_pool_options=` to keep long-lived leases from exhausting the primary pool:
-
-```python lib/state.py
-import os
-
-from harnest.store import PostgresStore
-
-state = PostgresStore(
-    os.environ["DATABASE_URL"],
-    pool_options={"min_size": 2, "max_size": 20},
-    lease_pool_options={"min_size": 2, "max_size": 20},
-)
+@tool
+async def add_note(text: str) -> str:
+    """Add a note to the open order."""
+    order_id = await context.session.get("order_id")
+    if order_id is None:
+        return "No order is open. Ask the user which one they mean."
+    notes = await context.session.get("notes", [])
+    await context.session.set("notes", [*notes, text])
+    return f"Added a note to {order_id}."
 ```
 
-| Pool | Operations |
-|---|---|
-| Primary | Session lookup, checkpoints, continuations, and other short store operations |
-| Lease | Session advisory locks plus framework-state and `context.session` writes during those leases |
+</CodeGroup>
 
-Both pools connect to the same DSN and are owned by the store. Size the lease pool for the number of simultaneous session executions you want to admit. Size the primary pool for short-operation concurrency. Omitting `lease_pool_options` preserves one shared pool.
+The model does not see this data. It sees only what your tools return. So this is also a place for things that the model should not read.
 
-Harnest serializes framework-state and application-data writes within each lease because asyncpg allows only one active command per connection. Pool isolation separates workloads; it does not permit concurrent commands on one leased connection.
+Values must be JSON. `update({...})` sets several at once, and `delete(key)` removes one. If several parts of your code save data, give each its own corner with `context.session.namespace("orders")`.
+
+For something to remember in *every* conversation, use [long-term memory](/harnest/runtime/long-term-memory).
 
 ## Register a domain repository
 
-Custom storage is for business data that needs a typed repository. It is not a session store or framework checkpointer.
+Orders, customers, and tickets are not session data. They are in your own database. You can open the connection in each tool, but then every call opens a new one. Register it once, and Harnest opens it when the server starts and closes it when the server stops:
 
-```python lifecycle/users.py
+<CodeGroup>
+
+```python lib/orders.py
+import asyncpg
+
+
+class Orders:
+    """The order database."""
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._pool = None
+
+    async def start(self) -> None:
+        self._pool = await asyncpg.create_pool(self._url)
+
+    async def close(self) -> None:
+        await self._pool.close()
+
+    async def status(self, order_id: str, user_id: str) -> str | None:
+        return await self._pool.fetchval(
+            "SELECT status FROM orders WHERE id = $1 AND user_id = $2",
+            order_id,
+            user_id,
+        )
+```
+
+```python lifecycle/orders.py
 import os
 
 from harnest import lifecycle
-from harnest.lib.users import UsersRepository
+from harnest.lib.orders import Orders
 
-@lifecycle.storage.custom("users")
-def users():
-    """Provide the application-owned users repository."""
 
-    return UsersRepository(os.environ["DATABASE_URL"])
+@lifecycle.storage.custom("orders")
+def orders() -> Orders:
+    return Orders(os.environ["ORDERS_DATABASE_URL"])
 ```
 
-```python lib/user_profiles.py
+```python tools/order_status.py
 from harnest import context
-from harnest.lib.users import UsersRepository
+from harnest.agent import tool
+from harnest.lib import orders
 
-async def current_profile():
-    """Load the current caller through the typed users repository."""
 
-    users = context.storage.resource("users", UsersRepository)
-    return await users.get(user_id=context.user_id)
+@tool
+async def order_status(order_id: str) -> str:
+    """Look up the status of one of the user's orders."""
+    store = context.storage("orders", orders.Orders)
+    status = await store.status(order_id, context.user_id)
+    return status or "You have no such order."
 ```
 
-A custom store must provide async `start()` and `close()` methods. Prefer domain methods over exposing a raw connection to agent code. Sessions and checkpoints never appear in [`context.storage`](/harnest/reference/api/context#storagecontext).
+</CodeGroup>
 
-## Register asset stores
+The class needs `async` methods called `start` and `close`. Everything else is up to you. Passing the class to `context.storage` is optional. It gives you completion in your editor, and an error if the types do not match.
 
-Declare one or more named stores for session-owned media:
+Always filter by `context.user_id`, as here. Harnest protects its own data, but it does not know who owns an order.
 
-```python lifecycle/assets.py
+## Many conversations at once
+
+PostgreSQL lends one connection to each conversation while the agent is answering, so that two answers never write over each other. With long answers and many users, these can use up the pool. Give them their own:
+
+```python lifecycle/storage.py
+import os
+
 from harnest import lifecycle
-from harnest.lib.assets import S3AssetStorage
+from harnest.store import PostgresStore
 
-@lifecycle.storage.assets("default")
-def default_assets():
-    """Store user-provided media in the default bucket."""
 
-    return S3AssetStorage(...)
-
-@lifecycle.storage.assets("generated")
-def generated_assets():
-    """Store generated media in its own bucket."""
-
-    return S3AssetStorage(...)
+@lifecycle.storage.sessions
+def sessions():
+    return PostgresStore(
+        os.environ["DATABASE_URL"],
+        pool_options={"min_size": 2, "max_size": 20},
+        lease_pool_options={"min_size": 2, "max_size": 50},
+    )
 ```
 
-[`context.assets`](/harnest/reference/api/context#scopedassets) selects `default`; `context.assets("generated")` selects a named store. An [`AssetRef`](/harnest/reference/api/content#assetref) retains its store and optional domain label, so later reads cannot silently switch backends. See [Store and retrieve media](/harnest/build/models-and-libraries/store-and-retrieve-media).
+`lease_pool_options` sets how many answers can be written at the same time. `pool_options` is for everything else, such as listing conversations. Together they must stay below what your database allows, for all servers.
 
-<Card title="Configure checkpoints separately" icon="clock-rotate-left" href="/harnest/runtime/checkpoints">
-  Add active-run persistence and recovery without exposing checkpoint state to agent code.
-</Card>
+## Good to know
+
+- Conversations survive a [switch between ADK and LangGraph](/harnest/runtime/adk-and-langgraph#switch-frameworks).
+- For photos and other files, see [media](/harnest/build/models-and-libraries/store-and-retrieve-media).
+- To write a store for another database, see the [store reference](/harnest/reference/api/store).

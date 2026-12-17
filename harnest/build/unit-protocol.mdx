@@ -1,16 +1,75 @@
 ---
-title: "Harnest compiled-unit protocol"
-sidebarTitle: "Harnest protocol"
-description: "Connect a program in any language to Harnest tools, queued tasks and schedules using JSON over standard input and output."
+title: "Write tools in any other language"
+sidebarTitle: "Tools in other languages"
+description: "Use a Java, Rust, or any other program as a tool, with JSON over standard input and output."
 icon: "terminal"
 tag: "Beta"
 ---
 
-Use protocol version 1 to register tools, tasks and scheduled jobs from a program you build and package. You own the program and its runtime. Harnest starts it, supplies invocation context, routes calls and manages approvals and replay.
+Your company has a pricing engine in Java, or a Rust program that nobody wants to rewrite. You can use it as a tool. The program reads JSON lines from its standard input and writes JSON lines to its standard output. Harnest starts it, tells the model about its tools, and passes on the calls. Approvals and recovery work as for any other tool.
 
-For [Go, JavaScript and TypeScript](/harnest/build/agent-tools/multi-language), the built-in SDKs handle this exchange automatically. Only configure a custom program if you need another language or your own build.
+For Go, JavaScript, and TypeScript, you do not need this page. Harnest [does it for you](/harnest/build/agent-tools/multi-language).
 
-## Choose how to supply the program
+## A complete example
+
+This program has one tool, `quote_shipping`. It is written in Python only so that you can try it right away. In your language, it looks much the same: read a line, look at `op`, and write a line.
+
+```python bin/quote.worker
+import json
+import sys
+
+tool = {
+    "name": "quote_shipping",
+    "kind": "tool",
+    "description": "Quote shipping in pence.",
+    "input_schema": {
+        "type": "object",
+        "properties": {"parcels": {"type": "integer", "minimum": 1}},
+        "required": ["parcels"],
+    },
+    "resumable": False,
+    "options": {},
+}
+
+def handle(request):
+    if request["op"] == "describe":
+        return {"describe": {"units": [tool]}}
+    if request["op"] == "invoke" and request["unit"] == tool["name"]:
+        count = request["input"].get("parcels")
+        if type(count) is int and count > 0:
+            return {"done": {"total_pence": 500 * count}}
+    return {"failed": {"message": "Invalid request", "retryable": False}}
+
+for line in sys.stdin:
+    request = json.loads(line)
+    response = {"v": 1, "id": request["id"], **handle(request)}
+    print(json.dumps(response), flush=True)
+```
+
+Tell Harnest about it in `config.yaml`:
+
+```yaml config.yaml
+spec:
+  units:
+    shipping:
+      artifact: bin/quote.worker
+      command: ["python3", "{artifact}"]
+```
+
+First, try it without Harnest. You see its description, and then a result with `total_pence` of `1500`:
+
+```bash
+HARNEST_UNIT_MODE=serve python3 bin/quote.worker <<'EOF'
+{"v":1,"id":"d1","op":"describe"}
+{"v":1,"id":"r1","op":"invoke","unit":"quote_shipping","input":{"parcels":3},"ctx":{"invocation_id":"run-1","call_id":"c1","principal":null,"deadline_ms":60000}}
+EOF
+```
+
+Then run `harnest serve .` and ask what shipping costs for three parcels.
+
+## Add your program
+
+Harnest can build the program for you, or use one that is ready.
 
 <Tabs>
 <Tab title="Build a Java JAR">
@@ -56,7 +115,7 @@ spec:
 Build commands and programs run as the local user. Review code from agents and packs before compiling. A temporary project copy isolates build outputs but provides no security sandbox. Keep credentials out of command arguments and protocol logs.
 </Warning>
 
-### Configure a program once
+### All settings
 
 Each key under `spec.units` identifies one program. Use a lowercase language name such as `java` or `kotlin`. An explicit `artifact` on `go` or `node` replaces that built-in builder.
 
@@ -73,66 +132,11 @@ Each key under `spec.units` identifies one program. Use a lowercase language nam
 
 Arguments are passed directly without shell expansion. With no `build` or `sourceDir`, a prebuilt program is always active and its file must exist. Harnest packages the active program and its declarations. The deployed agent checks the program digest and uses the saved declarations without invoking the build.
 
-Share the same settings with a [project pack](/harnest/build/project-packs/manifest#compiled-unit-defaults-units). Use top-level `units` in `pack.yaml` or pass `units` to `ProjectPack` in `pack.py`.
+Share the same settings with a [project pack](/harnest/build/project-packs/defaults#tools-in-other-languages). Use top-level `units` in `pack.yaml` or pass `units` to `ProjectPack` in `pack.py`.
 
-## Try a complete exchange
+## The protocol
 
-This small program uses the Python standard library so you can test the transport before implementing it in your language. Save it as `bin/quote.worker`. It exposes one tool, `quote_shipping`, that charges 500 pence per parcel.
-
-```python bin/quote.worker
-import json
-import sys
-
-tool = {
-    "name": "quote_shipping",
-    "kind": "tool",
-    "description": "Quote shipping in pence.",
-    "input_schema": {
-        "type": "object",
-        "properties": {"parcels": {"type": "integer", "minimum": 1}},
-        "required": ["parcels"],
-    },
-    "resumable": False,
-    "options": {},
-}
-
-def handle(request):
-    if request["op"] == "describe":
-        return {"describe": {"units": [tool]}}
-    if request["op"] == "invoke" and request["unit"] == tool["name"]:
-        count = request["input"].get("parcels")
-        if type(count) is int and count > 0:
-            return {"done": {"total_pence": 500 * count}}
-    return {"failed": {"message": "Invalid request", "retryable": False}}
-
-for line in sys.stdin:
-    request = json.loads(line)
-    response = {"v": 1, "id": request["id"], **handle(request)}
-    print(json.dumps(response), flush=True)
-```
-
-Add this block to the agent's existing configuration.
-
-```yaml config.yaml
-spec:
-  units:
-    shipping:
-      artifact: bin/quote.worker
-      command: ["python3", "{artifact}"]
-```
-
-Run the example directly from the agent directory. Expect a description followed by a result with `total_pence` equal to `1500`.
-
-```bash
-HARNEST_UNIT_MODE=serve python3 bin/quote.worker <<'EOF'
-{"v":1,"id":"d1","op":"describe"}
-{"v":1,"id":"r1","op":"invoke","unit":"quote_shipping","input":{"parcels":3},"ctx":{"invocation_id":"run-1","call_id":"c1","principal":null,"deadline_ms":60000}}
-EOF
-```
-
-Run `harnest compile . --output .harnest/build` to check registration and packaging.
-
-## Implement the wire format
+This part is for writing the program. The version of the protocol is 1.
 
 Read one UTF-8 JSON object per line from stdin. Flush each response as a single line on stdout and send diagnostics to stderr. Accept a final request terminated by EOF, including during discovery. Keep each response within 4 MiB.
 

@@ -1,216 +1,119 @@
 ---
 icon: "file-code"
-title: "Create custom evals"
-sidebarTitle: "Create custom evals"
-description: "Create, unit-test, register, and run a custom Python scorer for an ADK or LangGraph agent."
+title: "More kinds of scores"
+sidebarTitle: "More kinds of scores"
+description: "Call a scoring service, use your own scale, reuse a judge, or work with ADK's own types."
 ---
 
-Turn a business rule into a repeatable evaluation. This walkthrough checks that each answer contains two required location terms and saves the scored result.
+[Write your own score](/harnest/build/evaluations/custom-metrics) explains the basics. This page has four variations for when a simple rule is not enough.
 
-<Note>
-  These are ADK-based evaluations even when your team builds agents with LangGraph. Keep your agent in its current framework. Use the same eval JSON, Python scorer, and Harnest command in either project; Harnest adapts LangGraph responses into the ADK objects the scorer receives.
-</Note>
+## Ask your own service
 
-## Decide what needs to be custom
+Your company may already have a service that checks answers. The function can be `async` and call it:
 
-| Requirement | Use |
-|---|---|
-| Your own questions and golden answers | A custom eval set with built-in metrics; no Python scorer required |
-| Qualitative criteria such as tone or groundedness | A built-in rubric or judge metric |
-| A precise product rule not covered by a built-in metric | A custom Python scorer, as shown below |
-| Private LangGraph state or framework-specific control flow | An authored unit or smoke test; portable evals inspect the public invocation contract |
+```python lib/company_quality.py
+import os
 
-Start with a working agent and installed dependencies. Evaluation calls the agent’s configured model and services; this deterministic scorer makes no additional calls.
+import httpx
 
-## 1. Add the scorer
+from harnest.evals import MetricContext, MetricScore, metric
 
-Use the root agent's `lib/` directory for scoring code. Keep eval set JSON, shared criteria and per-set configurations under `tests/evals/`.
 
-```text
-AGENT_DIR/
-├── agent.py
-├── lib/
-│   └── eval_metrics.py
-└── tests/
-    ├── evals/
-    │   ├── location-answers.evalset.json
-    │   └── test_config.json
-    └── unit/
-        └── test_eval_metrics.py
+@metric
+async def company_quality(context: MetricContext) -> MetricScore:
+    """Ask the quality service to score this conversation."""
+    turns = [turn.model_dump(mode="json", by_alias=True) for turn in context.actual]
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(
+            os.environ["QUALITY_URL"],
+            headers={"Authorization": f"Bearer {os.environ['QUALITY_TOKEN']}"},
+            json={"turns": turns},
+        )
+    result = response.raise_for_status().json()
+    return MetricScore(score=result["score"], evidence=result["reason"])
 ```
 
-```python lib/eval_metrics.py
-from statistics import mean
+Add `httpx` to your `pyproject.toml`. If the service fails, the evaluation stops with an error, so a broken service never looks like a good agent. Do not put tokens in `evidence`, because it is saved in the report.
 
-from google.adk.evaluation.conversation_scenarios import ConversationScenario
-from google.adk.evaluation.eval_case import Invocation
-from google.adk.evaluation.eval_metrics import EvalMetric, EvalStatus
-from google.adk.evaluation.evaluator import EvaluationResult, PerInvocationResult
+The function sends complete conversations. Use invented data in your eval sets.
 
-def _final_text(invocation: Invocation) -> str:
-    """Collect public answer text without assuming a response is present."""
+## Use another scale
 
-    content = invocation.final_response
-    if content is None or not content.parts:
-        return ""
-    return " ".join(part.text for part in content.parts if part.text).casefold()
-
-def required_location_terms(
-    metric: EvalMetric,
-    actual: list[Invocation],
-    expected: list[Invocation] | None,
-    scenario: ConversationScenario | None,
-) -> EvaluationResult:
-    """Require both location terms on every evaluated answer."""
-
-    del scenario
-    threshold = metric.criterion.threshold if metric.criterion else 1.0
-    per_turn = []
-    scores = []
-    for index, invocation in enumerate(actual):
-        text = _final_text(invocation)
-        score = float("paris" in text and "france" in text)
-        scores.append(score)
-        # Simulation has no golden turns, and actual/reference lengths can differ.
-        reference = expected[index] if expected and index < len(expected) else None
-        per_turn.append(PerInvocationResult(
-            actual_invocation=invocation,
-            expected_invocation=reference,
-            score=score,
-            eval_status=EvalStatus.PASSED if score >= threshold else EvalStatus.FAILED,
-        ))
-
-    # Missing evidence receives zero, which fails this guide's threshold of 1.0.
-    overall = mean(scores) if scores else 0.0
-    return EvaluationResult(
-        overall_score=overall,
-        overall_eval_status=(
-            EvalStatus.PASSED if overall >= threshold else EvalStatus.FAILED
-        ),
-        per_invocation_results=per_turn,
-    )
-```
-
-Each answer scores `1.0` when both terms are present and `0.0` otherwise. The conversation score is the mean of its turn scores. With a threshold of `1.0`, every turn must satisfy the rule. A lower threshold permits some turns to fail.
-
-This checks text presence, not accuracy: an incorrect answer mentioning both terms passes. Adapt the rule or combine it with a reference or judge metric. See the [custom metric API](/harnest/build/evaluations/custom-metrics).
-
-## 2. Describe the test cases
-
-```json tests/evals/location-answers.evalset.json
-{
-  "eval_set_id": "location-answers",
-  "name": "Required location terms",
-  "eval_cases": [
-    {
-      "evalId": "capital_and_country",
-      "conversation": [
-        {
-          "userContent": {
-            "role": "user",
-            "parts": [{"text": "Name the capital of France and include the country name."}]
-          },
-          "finalResponse": {
-            "role": "model",
-            "parts": [{"text": "Paris is the capital of France."}]
-          }
-        }
-      ]
-    }
-  ]
-}
-```
-
-Harnest sends `userContent` to the agent and scores its response. `finalResponse` is a golden reference for reference-based metrics; it is never injected into the agent.
-
-The filename stem must match `eval_set_id`. Add further cases to cover the behavior you care about. Put sequential turns inside one case for [multi-turn evaluation](/harnest/build/evaluations/eval-sets-and-configuration#author-a-static-case); separate cases do not stand in for a shared conversation.
-
-## 3. Register the metric and threshold
+Scores do not have to be between 0 and 1. If the service returns a percentage, set the threshold on the same scale and describe the range:
 
 ```json tests/evals/test_config.json
 {
-  "criteria": {
-    "required_location_terms": 1.0
-  },
+  "criteria": {"company_quality": 85.0},
   "customMetrics": {
-    "required_location_terms": {
-      "description": "Every answer contains Paris and France.",
-      "codeConfig": {
-        "name": "harnest.lib.eval_metrics.required_location_terms"
+    "company_quality": {
+      "codeConfig": {"name": "harnest.lib.company_quality.company_quality"},
+      "metricInfo": {
+        "metricName": "company_quality",
+        "description": "Percentage from the quality service.",
+        "metricValueInfo": {"interval": {"minValue": 0.0, "maxValue": 100.0}}
       }
     }
   }
 }
 ```
 
-Use the same metric key in `criteria` and `customMetrics`. Harnest compiles root `lib/` modules under `harnest.lib`, so the registered path differs from the local unit-test import below.
+`metricInfo` is only a description for people and tools. It does not convert the number.
 
-Merge the criterion and registration into an existing `test_config.json` without replacing other checks.
+## Reuse a judge
 
-## 4. Unit-test the scorer
+If you already have a [judge](/harnest/build/models-and-libraries/typed-decisions/judges) for routing or for real conversations, use the same one before a release. Then both give the same verdict:
 
-Test passing, failing, missing-response, and multi-turn inputs before running the live agent. These tests evaluate only your scorer and require no model credentials.
+```python lib/billing.py
+from harnest.evals import metric
+from harnest.judges import Judge
 
-```python tests/unit/test_eval_metrics.py
-from google.adk.evaluation.eval_case import Invocation
-from google.adk.evaluation.eval_metrics import BaseCriterion, EvalMetric, EvalStatus
-from google.genai import types
 
-from lib.eval_metrics import required_location_terms
+@Judge.function("invoice_steps", version="1", metered=False)
+def invoice_steps(state) -> bool:
+    """The answer explains where to find an invoice."""
+    answer = state["answer"].casefold()
+    return "billing" in answer and "invoices" in answer
 
-def _invocation(text):
-    """Build the same ADK evidence shape received in either framework lane."""
 
-    response = None if text is None else types.Content(
-        role="model", parts=[types.Part(text=text)]
-    )
-    return Invocation(
-        user_content=types.Content(role="user", parts=[types.Part(text="Where?")]),
-        final_response=response,
-    )
-
-def test_required_location_terms():
-    """Check positive, negative, empty, and aggregate scoring without a model."""
-
-    metric = EvalMetric(
-        metric_name="required_location_terms", criterion=BaseCriterion(threshold=1.0)
-    )
-    passing = _invocation("Paris is the capital of France.")
-    failing = _invocation("Paris.")
-    assert required_location_terms(metric, [passing], None, None).overall_eval_status == EvalStatus.PASSED
-    assert required_location_terms(metric, [failing], None, None).overall_eval_status == EvalStatus.FAILED
-    assert required_location_terms(metric, [_invocation(None)], None, None).overall_score == 0.0
-    assert required_location_terms(metric, [], None, None).overall_eval_status == EvalStatus.FAILED
-    mixed = required_location_terms(metric, [passing, failing], [passing], None)
-    assert mixed.overall_score == 0.5
-    assert mixed.overall_eval_status == EvalStatus.FAILED
-    assert len(mixed.per_invocation_results) == 2
+check_invoice = metric(invoice_steps)
 ```
 
-```bash
-harnest test AGENT_DIR
+Register `harnest.lib.billing.check_invoice` under `customMetrics`. The judge is asked once for each turn and gets the real question and the final answer. It does not see your expected answer or the tool calls. If you need those, write a normal score.
+
+## Work with ADK's types
+
+`@metric` is a thin layer over ADK. Without it, you can register a function that ADK calls directly. Do this if you bring one from an ADK project, or need details that `MetricScore` does not have.
+
+```python lib/native_score.py
+from google.adk.evaluation.eval_metrics import EvalStatus
+from google.adk.evaluation.evaluator import EvaluationResult, PerInvocationResult
+
+
+def short_answer(metric, actual, expected, scenario) -> EvaluationResult:
+    """Every answer has at most 60 words."""
+    threshold = metric.criterion.threshold
+    rows = []
+    for turn in actual:
+        parts = turn.final_response.parts if turn.final_response else []
+        words = " ".join(part.text for part in parts or [] if part.text).split()
+        score = 1.0 if 0 < len(words) <= 60 else 0.0
+        rows.append(PerInvocationResult(
+            actual_invocation=turn,
+            score=score,
+            eval_status=EvalStatus.PASSED if score >= threshold else EvalStatus.FAILED,
+        ))
+    overall = sum(row.score for row in rows) / len(rows) if rows else 0.0
+    return EvaluationResult(
+        overall_score=overall,
+        overall_eval_status=EvalStatus.PASSED if overall >= threshold else EvalStatus.FAILED,
+        per_invocation_results=rows,
+    )
 ```
 
-See [Testing and compilation](/harnest/build/testing-and-compilation) for the authored unit-test lane and imports.
+Return exactly one row for each turn. The command decides whether the case passes from the average of the rows, not from `overall_score`, so keep the two the same. See the [ADK contract](/harnest/reference/api/evals#native-result-contract).
 
-## 5. Run the eval and inspect evidence
-
-```bash
-harnest test AGENT_DIR --evals \
-  --eval-output artifacts/location-eval.json
-```
-
-Unit tests run before the offline suite. Add `--no-output` to keep the result file and suppress terminal output.
-
-Find `required_location_terms` in each case's `overallEvalMetricResults`. Inspect `evalMetricResultPerInvocation` for the turn scores, actual answers, and available reference answers supplied by the scorer. The command fails when the quality gate fails. See [Run and inspect results](/harnest/build/evaluations/run-and-inspect-results) for result fields and CI handling.
-
-## Extend the rule safely
-
-- Inspect `intermediate_data` when your rule needs captured tool calls or results; do not infer tool execution from answer text alone.
-- Use the full `actual` list to inspect a conversation-level rule. Keep overall and per-turn scores consistent; ADK's command gate averages the scored turn results. See [score aggregation](/harnest/reference/api/evals#native-result-contract) before implementing a final-turn-only metric.
-- Handle `expected=None` for simulated conversations. Add a [conversation scenario](/harnest/build/evaluations/simulations-and-live-evaluation) when you need generated user turns.
-- For LLM judgment, prefer a built-in rubric metric where it fits. Arbitrary network or model calls inside your Python scorer do not automatically inherit Harnest's judge transport adapter; configure and clean up those clients explicitly.
+This works for LangGraph agents as well. Harnest gives the function the same ADK types with the question, the answer, and the tool calls. LangGraph's private state is not in there.
 
 <Warning>
-  A custom scorer is trusted Python code executed during evaluation. It can access the process environment and call external systems. Review implementations before running them, and do not put credentials into eval files or return them as diagnostic evidence.
+  A score is Python code that runs with your keys in its environment. Review scores from other people before you run them.
 </Warning>

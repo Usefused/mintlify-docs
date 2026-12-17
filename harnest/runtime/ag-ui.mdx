@@ -2,72 +2,133 @@
 icon: "comments"
 title: "AG-UI"
 sidebarTitle: "Overview"
-description: "Connect an agent-facing UI to Harnest through streaming text, shared state, browser tools, and human approval."
+description: "Put your agent in your own web app, with live answers, approvals, and tools that run in the browser."
 ---
 
-Connect your UI to a Harnest agent through `POST /agui`. Harnest adapts the AG-UI protocol to its shared runtime, so the same integration works with Google ADK and LangGraph. You can use CopilotKit or another client that supports Harnest's AG-UI contract.
+A chat box that shows an answer is easy. A good agent interface does more. It shows the answer as it is written and says what the agent is doing. It asks "Refund this order?" with two buttons. It opens the right page when the agent wants to show something.
 
-Your agent stays in Harnest. Your frontend owns the conversation UI, browser tool handlers, and approval controls. Authentication, session ownership, request limits, concurrency, timeouts, and cancellation follow the same runtime policy as the [neutral API](/harnest/runtime/serving/neutral-api).
+Each of these needs a message between the agent and the browser. [AG-UI](https://docs.ag-ui.com) is an open standard for those messages. Harnest speaks it, so you can use a ready-made interface such as [CopilotKit](https://www.copilotkit.ai), or the small AG-UI JavaScript library, and you do not have to design your own messages.
 
-## What Harnest supports
+Every Harnest agent offers AG-UI at `POST /agui`. There is nothing to turn on, and it works the same on ADK and LangGraph.
 
-| Capability | What your UI receives or sends |
-| --- | --- |
-| Conversations | Client-created threads, streamed assistant text, and tool calls/results |
-| Custom UI events | Application-named `CUSTOM` events from `await ui.emit(name, value)` |
-| Shared state | Session-state patches from the client and authored graph state from ADK or LangGraph |
-| Application context | Client context, tool descriptions, and forwarded properties available to your agent's context providers |
-| Browser tools | A handoff to a registered frontend handler, followed by resuming the original invocation |
-| Human approval | An interrupt that your UI can approve, decline, or cancel |
-| Structured results | Final output in `RUN_FINISHED.result` |
-| External waits | A status event and response ID for polling work that remains in progress |
+## When to use it
 
-## Configure and author events
+| You are building | Use |
+|---|---|
+| A web app where people talk to the agent | **AG-UI** |
+| A backend, a script, or a mobile app that needs an answer | The [HTTP API](/harnest/runtime/serving/neutral-api), which is simpler |
+| A connection between two agents | [A2A](/harnest/runtime/a2a) |
+| Something with images, files, or typed input | The [HTTP API](/harnest/runtime/serving/neutral-api). AG-UI accepts only text here |
 
-AG-UI is enabled by default. Set `server.agui: false` in `config.yaml` to remove `POST /agui` and its entry in `/agent`. Use `true` or an exact environment reference such as `${AGUI_ENABLED}` to enable it at startup. Studio's **AG-UI transport** component previews this source change; rebuild and restart after applying it.
+## See it work
 
-Studio also uses AG-UI internally to stream its builder's progress. That authoring connection is independent of your agent's `server.agui` setting. Disabling the agent endpoint does not disable Studio's builder.
+Start an agent, then run this small client with Node.js:
 
-Author display events inside async tools or graph nodes:
+<CodeGroup>
 
-```python
+```js client.mjs
+import { HttpAgent } from '@ag-ui/client';
+
+const agent = new HttpAgent({
+  url: process.env.AGENT_URL ?? 'http://127.0.0.1:1907/agui',
+  threadId: crypto.randomUUID(),
+});
+
+agent.addMessage({
+  id: crypto.randomUUID(),
+  role: 'user',
+  content: 'Find the orders of Ada.',
+});
+
+await agent.runAgent({}, {
+  onTextMessageContentEvent: ({ event }) => process.stdout.write(event.delta),
+  onToolCallStartEvent: ({ event }) => console.log(`[calling ${event.toolCallName}]`),
+  onCustomEvent: ({ event }) => {
+    if (event.name === 'app.progress') console.log(`${event.value.percent}% ${event.value.message}`);
+  },
+  onRunErrorEvent: ({ event }) => console.error(event.message),
+});
+
+console.log('\n', agent.messages.length, 'messages');
+```
+
+```python tools/search_orders.py
 from harnest import ui
 from harnest.agent import tool
 
-@tool
-async def show_status(message: str) -> dict:
-    """Show a public progress message in the caller's interface.
 
-    Args:
-        message: Public display text, excluding credentials and private input.
-    """
-    await ui.emit("app.progress", {"message": message, "percent": 50})
-    return {"status": "displayed"}
+@tool
+async def search_orders(customer: str) -> str:
+    """Find the orders of a customer."""
+    await ui.emit("app.progress", {"message": "Searching", "percent": 50})
+    return "2 orders found"
 ```
 
-The frontend receives `{"type":"CUSTOM","name":"app.progress","value":{"message":"...","percent":50}}`. Register a handler for that name in your client to update a widget. Harnest sends JSON data; it does not execute HTML, JavaScript, or an arbitrary frontend component supplied by the agent. Playground displays named events as expandable JSON.
+```bash Run it
+harnest serve .
 
-UI events are separate from model history and session state. For durable shared state in a graph, return `Event(state_delta={"progress": 50})` from a node; Harnest emits the corresponding `STATE_DELTA`. See [the UI API](/harnest/reference/api/ui) for payload limits, lifetime, and native transport behavior.
+# In a second terminal:
+npm install @ag-ui/client
+node client.mjs
+```
 
-## Choose your next step
+```text Output
+[calling search_orders]
+50% Searching
+Ada has 2 orders.
+ 4 messages
+```
+
+</CodeGroup>
+
+The client sends one message and then receives events while the agent works. Here it uses three kinds: a tool started, the tool reported progress, and text arrived.
+
+## What goes over the wire
+
+A request is called a *run*, and a conversation is a *thread*. Each run answers with a list of events:
+
+| Event | Meaning |
+|---|---|
+| `RUN_STARTED` | The agent began |
+| `TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_RESULT` | The agent used a tool |
+| `TEXT_MESSAGE_CONTENT` | The next piece of the answer |
+| `CUSTOM` | Something you sent with `ui.emit` |
+| `STATE_SNAPSHOT`, `STATE_DELTA` | [Shared data](/harnest/runtime/ag-ui/state-and-context) changed |
+| `RUN_FINISHED` | Done, or waiting for the [user](/harnest/runtime/ag-ui/interactions) |
+| `RUN_ERROR` | Something failed, or the user said no to an approval |
+
+## Tell the user what is happening
+
+Use [`ui.emit`](/harnest/reference/api/ui) in an asynchronous tool, as `search_orders` does above. Give the event a name of your own and some data. The browser receives exactly that:
+
+```json
+{"type": "CUSTOM", "name": "app.progress", "value": {"message": "Searching", "percent": 50}}
+```
+
+Your app decides what to show. Harnest sends only data, never HTML or code. The model does not see these events, and they are not saved with the conversation, so do not use them for anything the agent must remember.
+
+## Turn it off
+
+If nobody uses the endpoint, remove it in `config.yaml`:
+
+```yaml config.yaml
+server:
+  agui: false
+```
+
+## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Connect a client" icon="plug" href="/harnest/runtime/ag-ui/connect">
-    Start a thread, send a turn, handle failures, and cancel a run.
+  <Card title="Build a React app" icon="react" href="/harnest/runtime/ag-ui/copilotkit">
+    A chat with approvals and browser tools, in about 60 lines.
   </Card>
-  <Card title="Share state and context" icon="arrows-rotate" href="/harnest/runtime/ag-ui/state-and-context">
-    Pass application data to your agent and keep your UI in sync.
+  <Card title="Connect any client" icon="plug" href="/harnest/runtime/ag-ui/connect">
+    Continue a conversation, stop a run, and handle errors.
   </Card>
-  <Card title="Handle interactions" icon="hand" href="/harnest/runtime/ag-ui/interactions">
-    Resume human approvals, browser tools, and external waits.
+  <Card title="Ask the user" icon="hand" href="/harnest/runtime/ag-ui/interactions">
+    Approvals, tools in the browser, and private input.
   </Card>
-  <Card title="Try CopilotKit" icon="laptop" href="/harnest/runtime/ag-ui/copilotkit">
-    Run the local React demo and test both agent frameworks.
+  <Card title="Share data with the page" icon="arrows-rotate" href="/harnest/runtime/ag-ui/state-and-context">
+    Tell the agent what the user is looking at.
   </Card>
 </CardGroup>
-
-## Current boundaries
-
-The AG-UI endpoint accepts text input. For typed or media input, use the [neutral API](/harnest/runtime/serving/neutral-api) and [multimodal contracts](/harnest/build/models-and-libraries/typed-multimodal-contracts).
-
-Send AG-UI resumes to the original process. For restart recovery, see [interaction lifetimes](/harnest/runtime/ag-ui/interactions#serving-process-lifetime). Client context and advertised tools grant no permissions.

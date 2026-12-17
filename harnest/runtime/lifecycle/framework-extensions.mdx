@@ -1,61 +1,91 @@
 ---
 icon: "plug"
-title: "Framework extensions"
-description: "Connect ADK plugins or LangGraph middleware to the framework selected by Harnest."
+title: "Use ADK plugins and LangGraph middleware"
+sidebarTitle: "Framework extensions"
+description: "Add a plugin or middleware that was written for the framework underneath."
 ---
 
-Use a framework extension when portable lifecycle hooks cannot express the behavior you need. [`@lifecycle.framework_extension`](/harnest/reference/api/lifecycle#framework_extension) decorates a zero-argument factory. Harnest reads `spec.framework.name` from your project configuration and validates each factory's return value against that framework.
+ADK has plugins, and LangGraph has middleware. If you have one that you want to keep, or need something that Harnest's own [hooks](/harnest/runtime/lifecycle/invocation-hooks) cannot do, you can add it here.
 
-| Configured framework | Factory returns | Attachment |
-|---|---|---|
-| ADK | An ADK `BasePlugin` | ADK `App` plugins, in `order` |
-| LangGraph | A LangChain `AgentMiddleware` | Managed agent construction, in `order` |
+Try a hook first. Hooks work on both frameworks. A plugin works only on its own, so it makes a later [switch](/harnest/runtime/adk-and-langgraph#switch-frameworks) harder.
 
-```python lifecycle/extension.py
-from harnest import lifecycle
+## Example
+
+<CodeGroup>
+
+```python ADK
+# lifecycle/audit.py
 from google.adk.plugins.base_plugin import BasePlugin
 
-@lifecycle.framework_extension(order=30)
-def audit_plugin():
-    return BasePlugin(name="audit")
+from harnest import lifecycle
+from harnest.logging import get_logger
+
+logger = get_logger("audit")
+
+
+class _AuditPlugin(BasePlugin):
+    async def before_tool_callback(self, *, tool, tool_args, tool_context):
+        logger.info("tool.started", tool=tool.name)
+        return None
+
+
+@lifecycle.framework_extension
+def audit():
+    return _AuditPlugin(name="audit")
 ```
 
-Wrong return types and duplicate ADK plugin names fail compilation. Harnest Extensions that contribute these factories declare the `framework.extension` capability.
+```python LangGraph
+# lifecycle/audit.py
+from langchain.agents.middleware import AgentMiddleware
 
-## Scoping to a framework & using context
+from harnest import lifecycle
+from harnest.logging import get_logger
 
-Pass `framework` as a single framework name (`"adk"`) or list (`["adk", "langgraph"]`) to control which agents invoke the factory. Factories can take **zero arguments** or one **`FrameworkExtensionContext`** (`ctx.framework`, `ctx.mode`, `ctx.agent_name`, `ctx.project_root`). Keep framework-specific imports inside the factory body so non-matching agents never import the other framework's SDK:
+logger = get_logger("audit")
 
-```python extensions/audit_store/lifecycle/plugin.py
+
+class _AuditMiddleware(AgentMiddleware):
+    async def awrap_tool_call(self, request, handler):
+        logger.info("tool.started", tool=request.tool_call["name"])
+        return await handler(request)
+
+
+@lifecycle.framework_extension
+def audit():
+    return _AuditMiddleware()
+```
+
+</CodeGroup>
+
+The function must return an ADK `BasePlugin` or a LangChain `AgentMiddleware`, to match the framework in your `config.yaml`. Otherwise compiling fails. With several, `@lifecycle.framework_extension(order=10)` sets the order.
+
+## Support both frameworks
+
+A [package that you share](/harnest/build/extensions) may be used in projects of both kinds. Ask which one it is, and import only what is needed:
+
+```python lifecycle/audit.py
 from harnest import lifecycle
 
-@lifecycle.framework_extension(order=30, framework=["adk", "langgraph"])
-def audit_extension(ctx: lifecycle.FrameworkExtensionContext):
+
+@lifecycle.framework_extension
+def audit(ctx: lifecycle.FrameworkExtensionContext):
     if ctx.framework == "adk":
-        from ..lib.adk_plugin import AuditPlugin
-        return AuditPlugin(agent_name=ctx.agent_name)
-    from ..lib.langgraph_middleware import AuditMiddleware
-    return AuditMiddleware(agent_name=ctx.agent_name)
+        from harnest.lib.adk_audit import AuditPlugin
+
+        return AuditPlugin(name="audit")
+
+    from harnest.lib.langgraph_audit import AuditMiddleware
+
+    return AuditMiddleware()
 ```
 
-Or define separate factories with `framework="adk"` and `framework="langgraph"`. Omitting `framework` applies the factory to every compiled agent (the default).
+Keep the imports inside the function. The other framework may not be installed.
 
-## Ownership
+If it makes sense for only one framework, say so with `@lifecycle.framework_extension(framework="adk")`. Projects with the other one ignore it. `ctx` also has `mode`, `agent_name`, and `project_root`.
 
-Harnest keeps authentication, transports, portable lifecycle policy, and storage ownership checks. The framework extension handles framework-specific callbacks. Keep portable behavior in ordinary lifecycle hooks so it can survive a framework switch.
+## In advanced mode
 
-## Advanced mode
-
-| Framework | Discovered framework extensions |
+| | |
 |---|---|
-| ADK | Attached after Harnest's credential plugin and the application's existing plugins |
-| LangGraph | Rejected. Attach middleware before compiling the graph and wrapping it with `Agent.advanced(...)` |
-
-<CardGroup cols={2}>
-  <Card title="Invocation hooks" icon="arrows-rotate" href="/harnest/runtime/lifecycle/invocation-hooks">
-    Keep shared policy in portable hooks.
-  </Card>
-  <Card title="ADK and LangGraph" icon="code-branch" href="/harnest/runtime/adk-and-langgraph">
-    Choose and switch the project's framework.
-  </Card>
-</CardGroup>
+| ADK | Your plugins are added after the ones that your `App` has already |
+| LangGraph | Not possible. The graph is finished when Harnest gets it. Add middleware before you compile it |

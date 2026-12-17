@@ -1,63 +1,74 @@
 ---
 icon: "database"
-title: "Manage skill caching"
+title: "Cache remote skills"
 sidebarTitle: "Caching"
-description: "Cache dynamic skill catalogs and content while preserving authorization and version consistency."
+description: "Avoid asking your skill catalog again for every request, without showing anyone the wrong skill."
 ---
 
-Cache inside your [`SkillSource`](/harnest/reference/api/skills#skillsource) when the remote catalog needs it. Harnest does not impose a TTL, backend, or invalidation policy.
+If your skills come from [another system](/harnest/build/agent-skills/sources), Harnest asks it each time the agent lists or opens one. For a fast system, that is fine, and you can stop reading here. If it is slow, or far away, keep a copy for a while.
 
-## Ownership
+Harnest does not cache for you, because it cannot know how fresh your skills must be. You add the cache inside your own `SkillSource`.
 
-| Concern | Owner |
+## Example
+
+A skill with a version never changes, so you can keep it as long as you like. The *list* of skills does change, so keep it only for a minute:
+
+```python lib/cached_skills.py
+import time
+
+from harnest.skills import SkillSource
+
+
+class CachedSkills(SkillSource):
+    """Keep lists for a minute, and documents for as long as the server runs."""
+
+    def __init__(self, source: SkillSource, seconds: float = 60) -> None:
+        self._source = source
+        self._seconds = seconds
+        self._pages = {}
+        self._documents = {}
+
+    async def list(self, context, *, query=None, cursor=None, limit=50):
+        key = (team(context), query, cursor, limit)
+        saved = self._pages.get(key)
+        if saved and time.monotonic() - saved[0] < self._seconds:
+            return saved[1]
+        page = await self._source.list(context, query=query, cursor=cursor, limit=limit)
+        self._pages[key] = (time.monotonic(), page)
+        return page
+
+    async def load(self, skill_id, context, *, version=None):
+        if version is None:
+            return await self._source.load(skill_id, context)
+        key = (team(context), skill_id, version)
+        if key not in self._documents:
+            self._documents[key] = await self._source.load(skill_id, context, version=version)
+        return self._documents[key]
+
+    async def load_resource(self, skill_id, path, context, *, version=None):
+        return await self._source.load_resource(skill_id, path, context, version=version)
+
+
+def team(context) -> str | None:
+    """Who may see the entry. Two teams never share one."""
+    return context.claims.get("team_id")
+```
+
+Return it from your [source function](/harnest/build/agent-skills/sources), wrapped around the real one.
+
+**Look at the keys.** They contain the team. If team A may see a skill that team B may not, they must not share an entry. Use whatever decides about access in your system: the team, the customer, or the user. Do not use a token as a key.
+
+## Choose a cache
+
+| Your situation | Use |
 |---|---|
-| Catalog and content cache | Your `SkillSource` |
-| Cache backend and TTL | Your application |
-| Authorization before access | Your `SkillSource` |
-| Version consistency during an invocation | Harnest |
-| Compile-time skill integrity | Harnest |
+| The source is fast, or changes all the time | No cache |
+| One server, or small differences between servers do not matter | Memory, as above. Set a limit on its size if you have many teams |
+| All servers must show the same | A shared cache, such as Redis |
+| The remote system already supports caching | Its own mechanism |
 
-If you do not add a cache, each `list`, `load`, and `load_resource` call reaches your source.
+## Publish a change
 
-## Choose a strategy
+Give a changed skill a **new version**. Never change the text of a version that exists, because copies of the old text stay in the cache.
 
-| Strategy | Use when | Trade-off |
-|---|---|---|
-| No cache | The source is fast or changes frequently | Every call reaches the source |
-| In-process TTL | One replica can tolerate independent freshness | Simple, but replicas may observe updates at different times |
-| Shared cache | Replicas need the same catalog view | Requires an external cache such as Redis |
-| Provider cache | The upstream API already supports caching or validators | Keeps freshness logic closest to the source |
-
-## Key entries safely
-
-Authorize before reading from a cache. Never use credentials or raw claims as cache keys.
-
-| Data | Include in the cache key |
-|---|---|
-| Catalog page | Source, agent, stable tenant or policy scope, query, cursor, and limit |
-| Skill document | Source, skill ID, exact version, and authorization scope when content differs |
-| Skill resource | Source, skill ID, exact version, path, and authorization scope when content differs |
-
-<Warning>
-  Do not share catalog results across users or tenants unless their visibility rules are identical.
-</Warning>
-
-## Handle updates
-
-<Steps>
-  <Step title="Publish a new version">
-    Return a new version whenever instructions or supporting resources change. Do not overwrite cached content under an existing version.
-  </Step>
-  <Step title="Refresh catalog entries">
-    Expire or invalidate catalog pages so new invocations can discover the new version.
-  </Step>
-  <Step title="Retain in-flight versions">
-    Continue serving an older requested version while active invocations may still reference it. Return [`SkillNotFoundError`](/harnest/reference/api/skills#skillnotfounderror) if it is unavailable; never substitute newer instructions.
-  </Step>
-</Steps>
-
-Harnest pins the first loaded version for the current invocation and its SubAgents. A later invocation can discover and load the new version.
-
-<Tip>
-  Cache immutable skill bodies longer than catalog pages. The version identifies content; the catalog determines freshness and visibility.
-</Tip>
+New requests see the new version after the list expires. A request that is already running keeps the version it opened first, also in its SubAgents. So keep the old version available for a while. If it is gone, raise [`SkillNotFoundError`](/harnest/reference/api/skills#skillnotfounderror). Do not return the new text in its place.

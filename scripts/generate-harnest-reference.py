@@ -2,17 +2,22 @@
 
 Use Harnest's development Python environment with threadify-sdk>=0.6.0,<0.7 installed.
   /path/to/Harnest/.venv/bin/python scripts/generate-harnest-reference.py /path/to/Harnest
-Use --check to detect stale pages without writing them. Handwritten usage notes
-live in harnest/reference/api-notes/<module>.md and survive regeneration.
+Use --check to detect stale pages without writing them.
 
-Each symbol keeps its original signature, description, and fields. A collapsed
-"Parameters and example" section adds a parameter table and a minimal example:
-the import plus one use of the symbol, derived from the signature (`...` marks a
-value you supply). Parameter descriptions come from Google-style docstrings
-(Args:/Attributes:), Pydantic field descriptions, or
-harnest/reference/api-details/<module>.yaml, which can also replace an example.
-Curated keys, parameters, and fields are validated against the real signatures,
-and every example must parse and import real public names.
+A class shows what it is for, how to import it, and one visible table with every
+property: its type, default, and meaning. Functions and methods show their signature,
+parameters, and what they return. Types link to the section that describes them.
+
+Where the text comes from, highest priority first:
+  harnest/reference/api-details/<module>.yaml   parameter and property descriptions, examples;
+                                                `_params` covers a name across the whole page
+  Harnest source                                docstrings and Pydantic field descriptions
+  harnest/reference/api-details/_shared.yaml    meanings that are identical everywhere
+  harnest/reference/api-details/_modules.yaml   summary, guides, and featured names per module
+  harnest/reference/api-notes/<module>.md       handwritten notes at the top of a page
+
+Generation fails when a class property has no description, when curated text no longer
+matches a real symbol, or when an example does not parse or imports a missing name.
 """
 from __future__ import annotations
 
@@ -84,9 +89,15 @@ def prose(value: str) -> str:
 
 def display(value: object) -> str:
     """Normalize annotations and defaults without unstable object addresses."""
+    # Pydantic dataclasses keep limits in a FieldInfo; readers need the default inside it.
+    if type(value).__name__ == 'FieldInfo':
+        value = value.default
+        if isinstance(value, str):
+            return repr(value)
     # Forward annotations are already source expressions, not string defaults.
     if isinstance(value, str):
-        return value
+        # Nested forward references keep their quotes in source; readers only need the type.
+        return re.sub(r"(?<!Literal)\['([\w.]+(?: \| [\w.]+)*)'\]", r'[\1]', value)
     # Sets have hash-dependent repr ordering; sorted literals make regeneration stable.
     if isinstance(value, frozenset):
         return 'frozenset(' + repr(sorted(value)) + ')'
@@ -126,7 +137,7 @@ def signature(value: object, name: str) -> str | None:
         item = prefix + param.name
         # Empty annotations must stay absent rather than becoming invented Any contracts.
         if param.annotation is not param.empty:
-            item += ': ' + display(param.annotation)
+            item += ': ' + type_key(param.annotation)
         # String defaults need quotes, unlike string-valued forward annotations.
         if param.default is not param.empty:
             item += ' = ' + (repr(param.default) if isinstance(param.default, str) else display(param.default))
@@ -142,7 +153,11 @@ def signature(value: object, name: str) -> str | None:
     if len(result) > 100:
         result = name + '(\n    ' + ',\n    '.join(parts) + ',\n)'
     if sig.return_annotation is not sig.empty:
-        result += ' -> ' + display(sig.return_annotation)
+        result += ' -> ' + type_key(sig.return_annotation)
+    # Private type names mean nothing to callers and cannot be imported.
+    for private, public in SHARED['types'].items():
+        if private.startswith('_'):
+            result = re.sub(rf'(?<![\w.]){re.escape(private)}(?!\w)', lambda _: public, result)
     if inspect.iscoroutinefunction(value):
         result = 'async ' + result
     return result
@@ -203,6 +218,14 @@ def description(value: object) -> str:
     return prose(parse_doc(value)[0])
 
 
+def about(qualified: str, value: object) -> str:
+    """Prefer a curated explanation; docstrings are written for Harnest contributors."""
+    curated = (PAGE_DETAILS.get(qualified) or {}).get('about')
+    if not curated and not parse_doc(value)[0]:
+        MISSING.append(f'{qualified} (add `about` or a docstring)')
+    return prose(curated) if curated else description(value)
+
+
 def cell(value: str) -> str:
     """Keep table cells on one line without breaking the Markdown table."""
     return prose(' '.join(value.split())).replace('|', r'\|')
@@ -237,31 +260,65 @@ def plain_type(annotation: object) -> object:
     return annotation
 
 
-def parameter_table(value: object, docs: dict[str, str]) -> list[str]:
+def type_cell(annotation: object, module: str) -> tuple[str, list[str]]:
+    """Show a short type and link it to the section describing a Harnest class.
+
+    A type naming one Harnest class becomes a link. For several, the cell stays plain
+    and the extra links are returned so the description can carry them.
+    """
+    text = re.sub(r'^ClassVar\[(.*)\]$', r'\1', type_key(annotation))
+    for private, public in SHARED['types'].items():
+        if re.search(rf'(?<![\w.]){re.escape(private)}(?![\w])', text):
+            text = re.sub(rf'(?<![\w.]){re.escape(private)}(?![\w])', lambda _: public, text)
+            SHARED_USED.add(('types', private))
+    text = re.sub(r'\bAny(?: \| Any)+\b', 'Any', text)
+    # Literal choices are values, not type names.
+    names = re.findall(r'(?<![\w.])[A-Za-z_]\w*', re.sub(r"'[^']*'", '', text))
+    found = {name: link for name in dict.fromkeys(names) if (link := type_link(name, module))}
+    if len(found) == 1:
+        return f'[{code_cell(text)}]({next(iter(found.values()))})', []
+    return code_cell(text), [f'[`{name}`]({link})' for name, link in found.items()]
+
+
+def type_link(name: str, module: str) -> str | None:
+    """Prefer this page, then the class's canonical page; ambiguous names stay unlinked."""
+    owners = TYPE_OWNERS.get(name, [])
+    if module in owners:
+        return '#' + anchor(name)
+    if len(owners) == 1:
+        return f'/harnest/reference/api/{slug(owners[0])}#{anchor(name)}'
+    return None
+
+
+def described(text: str, links: list[str]) -> str:
+    """Join a description with links to every Harnest type a union mentions."""
+    result = cell(text)
+    if links:
+        result = (result + ' ' if result else '') + 'See ' + ', '.join(links) + '.'
+    return result or '—'
+
+
+def default_cell(param: inspect.Parameter) -> str:
+    """Say whether a caller must supply a value, and what happens otherwise."""
+    if param.kind in {param.VAR_POSITIONAL, param.VAR_KEYWORD}:
+        return 'Optional'
+    if param.default is param.empty:
+        return '**Required**'
+    text = repr(param.default) if isinstance(param.default, str) else display(param.default)
+    # Sentinels mean "not passed"; their spelling is not a value callers can write.
+    return 'Optional' if text in {'...', '<factory>'} or text.startswith('<') else code_cell(text)
+
+
+def parameter_table(value: object, docs: dict[str, str], module: str) -> list[str]:
     """Show what each parameter takes, whether it is required, and what it does."""
-    params = public_parameters(value)
-    if not params:
-        return []
     rows = []
-    described = any(docs.get(p.name) for p in params)
-    for param in params:
-        variadic = param.kind in {param.VAR_POSITIONAL, param.VAR_KEYWORD}
+    for param in public_parameters(value):
         prefix = {param.VAR_POSITIONAL: '*', param.VAR_KEYWORD: '**'}.get(param.kind, '')
         # Keyword-only is visible from `*` in the signature; positional-only is rare enough to label.
         kind = ' (positional-only)' if param.kind == param.POSITIONAL_ONLY else ''
-        annotation = code_cell(display(plain_type(param.annotation))) if param.annotation is not param.empty else '—'
-        if variadic:
-            default = 'Optional'
-        elif param.default is param.empty:
-            default = 'Required'
-        else:
-            default = code_cell(repr(param.default) if isinstance(param.default, str) else display(param.default))
-        row = f'| `{prefix}{param.name}`{kind} | {annotation} | {default} |'
-        if described:
-            row += ' ' + (cell(docs.get(param.name, '')) or '—') + ' |'
-        rows.append(row)
-    header = ['| Parameter | Type | Default | Description |', '|---|---|---|---|'] if described else ['| Parameter | Type | Default |', '|---|---|---|']
-    return [*header, *rows, '']
+        annotation, links = type_cell(param.annotation, module) if param.annotation is not param.empty else ('—', [])
+        rows.append(f'| `{prefix}{param.name}`{kind} | {annotation} | {default_cell(param)} | {described(docs.get(param.name, ""), links)} |')
+    return ['| Parameter | Type | Default | Description |', '|---|---|---|---|', *rows, ''] if rows else []
 
 
 def check_example(code: str, where: str) -> None:
@@ -437,101 +494,16 @@ def protocol_like(value: type) -> bool:
     return bool(getattr(value, '_is_protocol', False)) or inspect.isabstract(value)
 
 
-def class_factory(value: type) -> tuple[str, object] | None:
-    """First public classmethod or staticmethod that returns an instance of the class."""
-    for name, member in vars(value).items():
-        if name.startswith('_') or not isinstance(member, (classmethod, staticmethod)):
-            continue
-        returned = return_annotation(member.__func__)
-        if returned is value or (isinstance(returned, str) and returned.strip("'\"") == value.__name__):
-            return name, member.__func__
-    return None
-
-
-def decision_contract(module: str, name: str) -> bool:
-    """Keep decision signatures searchable while teaching the evals helpers in examples."""
-    return module == 'harnest.evals' and name == 'EvaluationDecision'
-
-
-def class_example(value: type, module: str, name: str, constructible: bool) -> list[str]:
-    """Import a class and show the one way a caller normally meets it."""
-    lines = [f'from {module} import {name}', '']
-    # The online helpers own validation of the mode-specific constructor arguments.
-    if decision_contract(module, name):
-        return []
-    if issubclass(value, BaseException):
-        return lines + ['try:', '    ...', f'except {name} as error:', '    ...']
-    if issubclass(value, enum.Enum):
-        member = next(iter(value.__members__), None)
-        return lines + ([f'value = {name}.{member}'] if member else [])
-    if protocol_like(value):
-        return lines + [f'class My{name}({name}):', '    ...']
-    if not constructible:
-        factory = class_factory(value)
-        if factory is not None:
-            return lines + [f'{var_name(name)} = {name}.{factory[0]}({call_args(factory[1])})']
-        return lines + [f'{var_name(name)}: {name}  # obtained from a Harnest API, not constructed directly']
-    return lines + [f'{var_name(name)} = {name}({call_args(value)})']
-
-
-class Receiver(typing.NamedTuple):
-    """How member examples reach their object: the import and the expression."""
-
-    root: str | None       # exported name to import; None suppresses generated examples
-    instance: str | None   # annotated instance variable for class members
-    preamble: tuple[str, ...] = ()  # facade access: setup lines replacing the import
-    target: str | None = None       # facade access: expression that reaches the object
-
-
-# How examples reach facades that are not importable (see NESTED_APIS).
-FACADES = {
-    'SandboxHandle': Receiver(None, None, ('from harnest import context',), 'context.sandboxes["name"]'),
-    'ProjectContext.files': Receiver(None, None, ('from harnest.authoring import ProjectContext', '', 'context: ProjectContext'), 'context.files'),
-    'ProjectContext.yaml': Receiver(None, None, ('from harnest.authoring import ProjectContext', '', 'context: ProjectContext'), 'context.yaml'),
-}
-
-
-def member_example(member: object, qualified: str, module: str, receiver: Receiver, *, static: bool, prop: bool) -> str:
-    """Import the owning export, then use this one member."""
-    head, _, attribute = qualified.rpartition('.')
-    # Keep class methods discoverable without duplicating the module-level examples.
-    if decision_contract(module, head):
-        return ''
-    if receiver.target is not None:
-        target = receiver.target
-        # A lone import needs a blank line; an annotation line already ends the setup.
-        lines = [*receiver.preamble] + ([''] if len(receiver.preamble) == 1 else [])
-        if prop:
-            return '\n'.join(lines + [f'value = {target}.{attribute}'])
-        return '\n'.join(lines + use_lines(member, f'{target}.{attribute}'))
-    if receiver.root is None:
-        return ''
-    if receiver.instance:
-        lines = [f'from {module} import {receiver.root}', '']
-    else:
-        line, prefix = import_target(module, receiver.root)
-        lines = [line, '']
-        head = prefix + head[len(receiver.root):]
-    if receiver.instance and not static:
-        target = receiver.instance + head[len(receiver.root):]
-        lines += [f'{receiver.instance}: {receiver.root}']
-    else:
-        target = head
-    if prop:
-        return '\n'.join(lines + [f'value = {target}.{attribute}'])
-    special = {
-        '__call__': None,
-        '__enter__': [f'with {target}:', '    ...'], '__exit__': [f'with {target}:', '    ...'],
-        '__aenter__': [f'async with {target}:', '    ...'], '__aexit__': [f'async with {target}:', '    ...'],
-        '__iter__': [f'for item in {target}:', '    ...'], '__aiter__': [f'async for item in {target}:', '    ...'],
-    }
-    if attribute in special and special[attribute] is not None:
-        return '\n'.join(lines + special[attribute])
-    call_target = target if attribute == '__call__' else f'{target}.{attribute}'
-    return '\n'.join(lines + use_lines(member, call_target))
+# Exported names per class and the modules that describe each class name in full.
+EXPORTS_OF: dict[object, list[tuple[str, str]]] = {}
+TYPE_OWNERS: dict[str, list[str]] = {}
+# Public callables that return each exported class: `TaskHandle` -> `TaskCallable.defer`.
+RETURNED_BY: dict[str, list[tuple[str, str]]] = {}
+MODULES: dict[str, dict] = {}
 
 
 WILDCARDS_USED: set[str] = set()
+PAGE_PARAMS_USED: set[str] = set()
 
 
 # Curated details for the page being generated, and the names actually rendered.
@@ -541,8 +513,20 @@ RENDERED: dict[str, object] = {}
 
 # Descriptions shared across modules: api-details/_shared.yaml. Keys used during
 # generation are recorded so unused (stale) entries fail the build.
-SHARED: dict[str, dict] = {'params': {}, 'methods': {}}
+SHARED: dict[str, dict] = {'params': {}, 'methods': {}, 'types': {}}
 SHARED_USED: set[tuple[str, str]] = set()
+
+
+def page_docs(names: list[tuple[str, object]]) -> dict[str, str]:
+    """Descriptions from this page's `_params`, by name and then by name@type."""
+    table = PAGE_DETAILS.get('_params') or {}
+    docs = {}
+    for name, annotation in names:
+        for key in (name, name + '@' + type_key(annotation)):
+            if key in table:
+                docs[name] = table[key]
+                PAGE_PARAMS_USED.add(key)
+    return docs
 
 
 def type_key(annotation: object) -> str:
@@ -557,11 +541,10 @@ def shared_docs(value: object, qualified: str) -> dict[str, str]:
     method = qualified.rsplit('.', 1)[-1]
     family = SHARED['methods'].get(method) or {}
     for param in public_parameters(value):
-        for kind, key, table in (('params', param.name, SHARED['params']),
-                                 ('params', param.name + '@' + type_key(param.annotation), SHARED['params'])):
-            if key in table:
-                docs[param.name] = table[key]
-                SHARED_USED.add((kind, key))
+        for key in (param.name, param.name + '@' + type_key(param.annotation)):
+            if key in SHARED['params']:
+                docs[param.name] = SHARED['params'][key]
+                SHARED_USED.add(('params', key))
         if param.name in family:
             docs[param.name] = family[param.name]
             SHARED_USED.add(('methods', method + '.' + param.name))
@@ -632,16 +615,18 @@ def load_shared() -> None:
     path = DETAILS / '_shared.yaml'
     if path.exists():
         data = read_yaml(path)
-        unknown = set(data) - {'params', 'methods'}
+        unknown = set(data) - {'params', 'methods', 'types'}
         if unknown:
             raise ValueError(f'_shared.yaml has unknown sections {sorted(unknown)}')
         SHARED['params'] = data.get('params') or {}
         SHARED['methods'] = data.get('methods') or {}
+        SHARED['types'] = data.get('types') or {}
 
 
 def validate_shared() -> None:
     """Every shared entry must describe at least one rendered parameter."""
     declared = {('params', key) for key in SHARED['params']}
+    declared |= {('types', key) for key in SHARED['types']}
     declared |= {('methods', f'{method}.{param}') for method, params in SHARED['methods'].items() for param in params}
     unused = sorted(f'{kind}: {key}' for kind, key in declared - SHARED_USED)
     if unused:
@@ -660,35 +645,73 @@ def details_for(qualified: str, value: object, field_docs: dict[str, str] | None
         curated = {**wildcard, **curated, 'params': {**(wildcard.get('params') or {}), **(curated.get('params') or {})}}
     shared = shared_docs(value, qualified) if callable(value) else {}
     inherited = inherited_docs(owner, qualified.rsplit('.', 1)[-1])
-    params = {**shared, **inherited, **(field_docs or {}), **doc_items(sections.get('Args', '')), **(curated.get('params') or {})}
+    page = page_docs([(p.name, p.annotation) for p in public_parameters(value)]) if callable(value) else {}
+    params = {**shared, **page, **inherited, **(field_docs or {}), **doc_items(sections.get('Args', '')), **(curated.get('params') or {})}
     example = curated.get('example') or (doc_example(sections['Example']) if 'Example' in sections else '')
     RENDERED[qualified] = value
     return params, example.rstrip()
 
 
-def expandable(value: object | None, qualified: str, example: str, params: dict[str, str]) -> list[str]:
-    """Collapsed section holding the parameter table and the example."""
-    table = parameter_table(value, params) if value is not None else []
-    if not table and not example:
+def example_block(qualified: str, example: str) -> list[str]:
+    """Validate and show one authored example; readers should not have to expand it."""
+    if not example:
         return []
-    if example:
-        example = wrap(example)
-        check_example(example, qualified)
-    title = 'Parameters and example' if table and example else 'Parameters' if table else 'Example'
-    body = list(table)
-    if example:
-        body += ['```python', example, '```', '']
-    return [f'<Accordion title="{title}">', '', *body, '</Accordion>', '']
+    example = wrap(example)
+    check_example(example, qualified)
+    return ['```python Example', example, '```', '']
+
+
+def returns_line(value: object, module: str) -> list[str]:
+    """Link the Harnest class a call gives back, so readers can look up its properties."""
+    annotation = return_annotation(value)
+    if annotation in (inspect.Signature.empty, None, type(None), 'None'):
+        return []
+    try:
+        declared = inspect.signature(value).return_annotation
+    except (ValueError, TypeError):
+        return []
+    text, links = type_cell(declared, module)
+    if text.startswith('['):
+        return [f'Returns {text}.', '']
+    return ['Returns ' + ', '.join(links) + '.', ''] if links else []
+
+
+def callable_block(value: object, qualified: str, module: str, params: dict[str, str], example: str, *, importing: str | None = None, target: str | None = None) -> list[str]:
+    """Render one function or method: signature, parameters, result, and example."""
+    shown = signature(value, qualified) or qualified
+    output = ['```python', *([importing, ''] if importing else []), shown, '```', '']
+    output += parameter_table(value, params, module)
+    output += returns_line(value, module)
+    # A decorator's shape is not obvious from its signature, so show it even without authored code.
+    if not example and target and is_decorator(value):
+        example = '\n'.join([*([importing, ''] if importing else []), *use_lines(value, target)])
+    return output + example_block(qualified, example)
 
 
 def class_field_docs(value: type, qualified: str) -> dict[str, str]:
-    """Field descriptions double as constructor parameter descriptions."""
-    _, sections = parse_doc(value)
-    docs = doc_items(sections.get('Attributes', ''))
-    for name, model_field in getattr(value, 'model_fields', {}).items():
-        if getattr(model_field, 'description', None):
-            docs.setdefault(name, model_field.description)
-    docs.update((PAGE_DETAILS.get(qualified) or {}).get('fields') or {})
+    """Describe properties from shared text, base classes, re-exports, then the class itself."""
+    docs: dict[str, str] = {}
+    for name, annotation, _ in field_rows(value):
+        for key in (name, name + '@' + type_key(annotation)):
+            if key in SHARED['params']:
+                docs[name] = SHARED['params'][key]
+                SHARED_USED.add(('params', key))
+    docs.update(page_docs([(name, annotation) for name, annotation, _ in field_rows(value)]))
+    for base in reversed(value.__mro__):
+        if not owned_type(base):
+            continue
+        # `__doc__` is not inherited through vars(), so each class contributes only its own text.
+        docs.update(doc_items(parse_doc(types.SimpleNamespace(__doc__=vars(base).get('__doc__')))[1].get('Attributes', '')))
+        for name, model_field in getattr(base, 'model_fields', {}).items():
+            if getattr(model_field, 'description', None):
+                docs[name] = model_field.description
+        for module, name in EXPORTS_OF.get(base, []):
+            curated = ALL_DETAILS.get(module, {}).get(name) or {}
+            docs.update(curated.get('params') or {})
+            docs.update(curated.get('fields') or {})
+    curated = PAGE_DETAILS.get(qualified) or {}
+    docs.update(curated.get('params') or {})
+    docs.update(curated.get('fields') or {})
     for name, model_field in getattr(value, 'model_fields', {}).items():
         if model_field.alias and name in docs:
             docs.setdefault(model_field.alias, docs[name])
@@ -702,6 +725,7 @@ def load_details(module: str) -> None:
     PAGE_DETAILS.clear()
     RENDERED.clear()
     WILDCARDS_USED.clear()
+    PAGE_PARAMS_USED.clear()
     path = DETAILS / (slug(module) + '.yaml')
     if path.exists():
         PAGE_DETAILS.update(read_yaml(path))
@@ -723,7 +747,12 @@ def validate_details(module: str) -> None:
     """Reject curated entries that no longer match a rendered symbol, parameter, or field."""
     for qualified, entry in PAGE_DETAILS.items():
         entry = entry or {}
-        unknown = set(entry) - {'params', 'example', 'fields'}
+        if qualified == '_params':
+            unused = sorted(set(entry) - PAGE_PARAMS_USED)
+            if unused:
+                raise ValueError(f'{module}: _params {unused} match nothing on the page')
+            continue
+        unknown = set(entry) - {'params', 'example', 'fields', 'about'}
         if unknown:
             raise ValueError(f'{module}: {qualified} has unknown detail keys {sorted(unknown)}')
         if qualified.startswith('*.'):
@@ -777,7 +806,7 @@ def field_rows(value: type) -> list[tuple[str, str, str]]:
             # Descriptors are accessors rather than default field values.
             if declared is not dataclasses.MISSING and not inspect.isdatadescriptor(declared):
                 default = repr(declared) if isinstance(declared, str) else display(declared)
-        rows.append((name, display(annotation), default))
+        rows.append((name, display(plain_type(annotation)), default))
     return rows
 
 
@@ -785,13 +814,66 @@ def field_names(value: type) -> set[str]:
     return {name for name, _, _ in field_rows(value)}
 
 
-def fields(value: type) -> list[str]:
-    """Render the original field table: name, type, and declared default."""
-    rows = field_rows(value)
-    if not rows:
-        return []
-    lines = ['| `' + name + '` | ' + code_cell(annotation) + ' | ' + code_cell(default) + ' |' for name, annotation, default in rows]
-    return ['Fields (`—` means no declared default):', '', '| Field | Type | Default |', '|---|---|---|', *lines, '']
+FACTORY_DEFAULTS = {'tuple()': '()', 'dict()': '{}', 'list()': '[]', 'set()': 'set()', 'frozenset()': 'frozenset()'}
+
+
+def constructor_names(value: type) -> dict[str, str]:
+    """Map field names to constructor parameters, including Pydantic aliases."""
+    names = {p.name: p.name for p in public_parameters(value)}
+    for name, model_field in getattr(value, 'model_fields', {}).items():
+        if model_field.alias in names:
+            names[name] = model_field.alias
+    return names
+
+
+def property_default(value: type, name: str, default: str, constructible: bool) -> str:
+    """Explain a property's starting value, or that Harnest fills it in."""
+    if default in FACTORY_DEFAULTS:
+        default = FACTORY_DEFAULTS[default]
+    # A private or anonymous factory computes a value per instance, such as an ID or timestamp.
+    elif re.fullmatch(r'(<lambda>|_\w+|factory)\(\)', default):
+        return 'Generated'
+    if not constructible:
+        return '—' if default in {'—', '...'} else code_cell(default)
+    if name not in constructor_names(value):
+        return '—' if dataclasses.is_dataclass(value) and default == '—' else 'Read-only' if default == '—' else code_cell(default)
+    return '**Required**' if default == '—' else code_cell(default)
+
+
+def class_properties(value: type) -> dict[str, property]:
+    """Computed public properties belong beside stored ones in the property table."""
+    return {k: v for k, v in members(value).items() if isinstance(v, property)}
+
+
+def property_text(text: str) -> str:
+    """Describe a value, not the accessor: `Return the name` becomes `The name`."""
+    text = re.sub(r'^(?:Returns?|Expose|Report|Get) (whether|the|a|an|one|every|all)\b', r'\1', text)
+    return text[:1].upper() + text[1:]
+
+
+MISSING: list[str] = []
+
+
+def properties(value: type, name: str, module: str, docs: dict[str, str], constructible: bool) -> list[str]:
+    """Describe every public property in one table; undescribed ones fail the build."""
+    lines = []
+    for field, annotation, default in field_rows(value):
+        if not docs.get(field):
+            MISSING.append(f'{module}: {name}.{field}')
+        kind, links = type_cell(annotation, module)
+        lines.append(f'| `{field}` | {kind} | {property_default(value, field, default, constructible)} | {described(docs.get(field, ""), links)} |')
+    stored = field_names(value)
+    for field, member in class_properties(value).items():
+        if field in stored:
+            continue
+        text = docs.get(field) or property_text(' '.join(parse_doc(member.fget)[0].split()))
+        details, _ = details_for(name + '.' + field, member.fget)
+        if not text:
+            MISSING.append(f'{module}: {name}.{field}')
+        annotation = inspect.signature(member.fget).return_annotation
+        kind, links = type_cell(annotation, module) if annotation is not inspect.Signature.empty else ('—', [])
+        lines.append(f'| `{field}` | {kind} | Read-only | {described(text, links)} |')
+    return ['| Property | Type | Default | Description |', '|---|---|---|---|', *lines, ''] if lines else []
 
 
 def members(value: object) -> dict[str, object]:
@@ -805,92 +887,265 @@ def members(value: object) -> dict[str, object]:
     return result
 
 
-def member_blocks(value: object, name: str, module: str, receiver: Receiver, depth: int = 0) -> list[str]:
+CONTEXT_METHODS = {'__enter__', '__exit__', '__aenter__', '__aexit__'}
+
+
+def member_blocks(value: object, name: str, module: str, target: str | None = None, depth: int = 0, skip: typing.Collection[str] = ()) -> list[str]:
     """Render methods and decorator namespaces without executing managed code."""
     output = []
     for member_name, member in members(value).items():
+        if member_name in skip or member_name in CONTEXT_METHODS:
+            continue
         qualified = name + '.' + member_name
-        # Class-level calls need no instance; remember that before unwrapping.
-        static = isinstance(member, (staticmethod, classmethod))
-        # Unwrap descriptors for inspection while preserving public call spelling.
-        if static:
+        reach = f'{target}.{member_name}' if target else None
+        if isinstance(member, (staticmethod, classmethod)):
             member = member.__func__
+        # Computed properties appear in the class's property table.
         if isinstance(member, property):
-            doc = description(member.fget)
-            output += ['### ' + qualified, '', doc or 'Read-only property.', '']
-            _, example = details_for(qualified, member.fget)
-            example = example or member_example(member.fget, qualified, module, receiver, static=False, prop=True)
-            output += expandable(None, qualified, example, {})
+            if not inspect.isclass(value):
+                output += ['### ' + qualified, '', description(member.fget), '']
             continue
         if inspect.isfunction(member):
-            output += ['### ' + qualified, '', '```python', signature(member, qualified) or qualified, '```', '', description(member), '']
             params, example = details_for(qualified, member, owner=value if inspect.isclass(value) else None)
-            example = example or member_example(member, qualified, module, receiver, static=static, prop=False)
-            output += expandable(member, qualified, example, params)
+            output += ['### ' + qualified, '', about(qualified, member), '']
+            output += callable_block(member, qualified, module, params, example, target=reach)
             continue
         # Decorator groups contain callable objects instead of ordinary methods.
         if depth < 2 and owned_type(type(member)) and not inspect.isclass(member) and not isinstance(member, enum.Enum):
-            output += ['### ' + qualified, '', description(member), '']
+            output += ['### ' + qualified, '', about(qualified, member), '']
             params, example = details_for(qualified, member)
             if callable(member):
-                output += ['```python', signature(member, qualified) or qualified, '```', '']
-                example = example or member_example(member, qualified + '.__call__', module, receiver, static=False, prop=False)
-                output += expandable(member, qualified, example, params)
-            elif receiver.instance or receiver.target:
-                # Attribute objects on a class: show how to reach them.
-                example = example or member_example(member, qualified, module, receiver, static=False, prop=True)
-                output += expandable(None, qualified, example, {})
-            output += member_blocks(member, qualified, module, receiver, depth + 1)
+                output += callable_block(member, qualified, module, params, example, target=reach)
+            else:
+                output += example_block(qualified, example)
+            output += member_blocks(member, qualified, module, reach, depth + 1)
+    return output
+
+
+def shared_contracts(value: type, module: str, name: str) -> tuple[list[str], set[str]]:
+    """Find methods already described by a parent class or an interface this class implements.
+
+    Stores implement the same long contracts. Linking to one description keeps the
+    methods that are specific to a class easy to find.
+    """
+    own, links, skip = members(value), [], set()
+    parents = [base for base in value.__mro__[1:] if base in EXPORTS_OF]
+    for base in parents:
+        names = {n for n, m in members(base).items() if inspect.isfunction(m) and own.get(n) is m}
+        # A few inherited methods, such as a hook's `next()`, are clearer in place.
+        if len(names - skip) > 3:
+            links.append(('Inherits from', base))
+            skip |= names
+    for interface, _ in INTERFACES:
+        methods = interface_methods(interface)
+        if interface is value or interface in parents or len(methods) < 3 or not methods <= set(own) or protocol_like(value):
+            continue
+        links.append(('Implements', interface))
+        skip |= methods
+    skip -= {key.rpartition('.')[2] for key in ALL_DETAILS.get(module, {}) if key.rpartition('.')[0] == name}
+    output = []
+    for verb in ('Inherits from', 'Implements'):
+        found = [class_link(item, module) for kind, item in links if kind == verb]
+        if found:
+            output += [f'{verb} ' + ', '.join(dict.fromkeys(found)) + '. ' + ('See that page for the shared methods.' if len(found) == 1 else 'See those entries for the shared methods.'), '']
+    return output, skip
+
+
+def class_link(value: type, module: str) -> str:
+    owner, name = canonical(value, module) or EXPORTS_OF[value][0]
+    return f'[`{name}`]({"" if owner == module else "/harnest/reference/api/" + slug(owner)}#{anchor(name)})'
+
+
+def call_shape(value: type, name: str) -> str:
+    """Constructor call with defaults but no types, which the property table already lists."""
+    parts, marker = [], False
+    # Dataclass factories hide their value in the signature; the property table knows it.
+    declared = {field: FACTORY_DEFAULTS[default] for field, _, default in field_rows(value) if default in FACTORY_DEFAULTS}
+    for param in public_parameters(value):
+        if param.kind == param.KEYWORD_ONLY and not marker:
+            parts.append('*')
+            marker = True
+        prefix = {param.VAR_POSITIONAL: '*', param.VAR_KEYWORD: '**'}.get(param.kind, '')
+        marker = marker or param.kind == param.VAR_POSITIONAL
+        item = prefix + param.name
+        if param.default is not param.empty:
+            text = declared.get(param.name) or (repr(param.default) if isinstance(param.default, str) else display(param.default))
+            item += '=' + (text if len(text) <= 40 and not text.startswith('<') else '...')
+        parts.append(item)
+    return wrap(f'{name}({", ".join(parts)})')
+
+
+def returned_by(module: str, name: str) -> list[str]:
+    """Point to the calls that produce an object readers receive rather than create."""
+    links = []
+    for owner, qualified in RETURNED_BY.get(module + '.' + name, []):
+        parent, _, method = qualified.rpartition('.')
+        # Link only to methods that have their own section.
+        if parent and method in shared_contracts(getattr(importlib.import_module(owner), parent), owner, parent)[1]:
+            continue
+        if len(links) == 5:
+            break
+        page = '' if owner == module else f'/harnest/reference/api/{slug(owner)}'
+        links.append(f'[`{qualified}`]({page}#{anchor(qualified)})')
+    return ['**Returned by** ' + ', '.join(links) + '.', ''] if links else []
+
+
+def class_block(module: str, name: str, value: type) -> list[str]:
+    """Explain a class, its import, every property, an example, and its methods."""
+    error = issubclass(value, BaseException)
+    output = [('### ' if error else '## ') + name, '', about(name, value), '']
+    private_fields = dataclasses.is_dataclass(value) and any(f.name.startswith('_') for f in dataclasses.fields(value)) and module + '.' + name not in CONSTRUCTIBLE
+    constructible = not (private_fields or error or issubclass(value, enum.Enum) or protocol_like(value))
+    docs = class_field_docs(value, name)
+    params, example = details_for(name, value, docs)
+    params = {**docs, **params}
+    if error:
+        base = next((b for b in value.__mro__[1:] if b is not object), None)
+        public = [n for m, n in EXPORTS_OF.get(base, []) if m == module]
+        output += [f'Subclass of [`{public[0]}`](#{anchor(public[0])}).' if public else f'Subclass of `{base.__name__}`.', '']
+    else:
+        shape = call_shape(value, name) if constructible and public_parameters(value) else ''
+        output += ['```python', f'from {module} import {name}', *(['', shape] if shape else []), '```', '']
+    if protocol_like(value) and not error:
+        output += ['Interface: write a class with these methods and properties; you do not need to inherit from it.' if getattr(value, '_is_protocol', False) else 'Abstract base class: subclass it and implement its methods.', '']
+    elif private_fields:
+        output += ['Harnest creates this object for you.', '']
+    output += returned_by(module, name)
+    if issubclass(value, enum.Enum):
+        output += ['| Member | Value |', '|---|---|', *[f'| `{k}` | `{v.value!r}` |' for k, v in value.__members__.items()], '']
+    else:
+        table = properties(value, name, module, params, constructible)
+        stored = field_names(value) | {a for f, a in constructor_names(value).items() if f in field_names(value)} if constructible else set()
+        extra = [p for p in public_parameters(value) if p.name not in stored] if constructible else []
+        # Ordinary classes accept options that never become public properties.
+        if extra:
+            output += parameter_table(value, params, module)
+        if table:
+            output += table
+    if '__aenter__' in members(value):
+        output += ['Use it with `async with`. It closes when the block ends.', '']
+    elif '__enter__' in members(value):
+        output += ['Use it with `with`. It closes when the block ends.', '']
+    output += example_block(name, example)
+    if not error:
+        contracts, skip = shared_contracts(value, module, name)
+        output += contracts + member_blocks(value, name, module, skip=skip)
     return output
 
 
 def symbol_blocks(module: str, name: str, value: object) -> list[str]:
-    """Emit a public symbol with its signature, fields, methods, and a collapsed example."""
-    output = ['## ' + ('cron decorator' if name == 'cron' else name), '']
-    if inspect.ismodule(value):
-        return output + [f'See [`{value.__name__}`](/harnest/reference/api/{slug(value.__name__)}) for its exports.', '']
-    if inspect.isclass(value) or inspect.isroutine(value) or owned_type(type(value)):
-        output += [description(value), '']
-    private_fields = False
-    if callable(value) and typing.get_origin(value) is None:
-        sig = signature(value, name)
-        # Runtime-returned dataclasses with private constructor fields are not authoring factories.
-        private_fields = inspect.isclass(value) and dataclasses.is_dataclass(value) and any(f.name.startswith('_') for f in dataclasses.fields(value)) and module + '.' + name not in CONSTRUCTIBLE
-        if private_fields:
-            output += ['Obtain this object from the owning Harnest API; its constructor includes runtime bindings.', '']
-        elif sig:
-            output += ['```python', sig, '```', '']
+    """Emit one public symbol with everything a reader needs to use it."""
     if inspect.isclass(value):
-        output += fields(value)
-        # Enum members are values, not callable methods or dataclass fields.
+        return class_block(module, name, value)
+    heading = ['## ' + ('cron decorator' if name == 'cron' else name), '']
+    if inspect.ismodule(value):
+        return heading + [f'See [`{value.__name__}`](/harnest/reference/api/{slug(value.__name__)}) for its exports.', '']
+    params, example = details_for(name, value)
+    line, target = import_target(module, name)
+    if inspect.isroutine(value) or (callable(value) and owned_type(type(value)) and typing.get_origin(value) is None):
+        output = heading + [about(name, value), '']
+        output += callable_block(value, target, module, params, example, importing=line, target=target)
+        return output + (member_blocks(value, name, module, target) if owned_type(type(value)) else [])
+    if owned_type(type(value)):
+        output = heading + [about(name, value), '', '```python', line, '```', ''] + example_block(name, example)
+        # A shared instance has exactly the methods its class section describes.
+        if type(value) in EXPORTS_OF:
+            return output + [f'This is a ready-made {class_link(type(value), module)}. See that entry for its methods.', '']
+        return output + member_blocks(value, name, module, target)
+    # Plain values and aliases have no docstring; api-details supplies `about`.
+    explanation = (PAGE_DETAILS.get(name) or {}).get('about')
+    if not explanation:
+        MISSING.append(f'{module}: {name} (add `about`)')
+    shown = repr(value) if isinstance(value, str) else display(value)
+    return heading + [prose(explanation or ''), '', '```python', line, '', name + ' = ' + shown, '```', ''] + example_block(name, example)
+
+
+KINDS = ('Classes', 'Functions and decorators', 'Interfaces you implement', 'Types and constants', 'Errors')
+
+
+def kind_of(value: object) -> str:
+    """Group exports by how a reader uses them."""
+    if inspect.isclass(value):
+        if issubclass(value, BaseException):
+            return 'Errors'
         if issubclass(value, enum.Enum):
-            output += ['| Member | Value |', '|---|---|']
-            output += [f'| `{k}` | `{v.value!r}` |' for k, v in value.__members__.items()]
-            output += ['']
-        # Exceptions, enums, and runtime-owned objects take no authored constructor options.
-        constructible = not (private_fields or issubclass(value, (enum.Enum, BaseException)) or protocol_like(value))
-        params, example = details_for(name, value, class_field_docs(value, name))
-        example = example or '\n'.join(class_example(value, module, name, constructible))
-        output += expandable(value if constructible else None, name, example, params)
-        output += member_blocks(value, name, module, Receiver(name, var_name(name)))
-    elif inspect.isroutine(value) or (callable(value) and owned_type(type(value))):
-        params, example = details_for(name, value)
-        line, target = import_target(module, name)
-        example = example or '\n'.join([line, '', *use_lines(value, target)])
-        output += expandable(value, name, example, params)
-        if owned_type(type(value)):
-            output += member_blocks(value, name, module, Receiver(name, None))
-    elif owned_type(type(value)):
-        _, example = details_for(name, value)
-        line, target = import_target(module, name)
-        output += expandable(None, name, example or (line + ('\n\nvalue = ' + target if target != name and not members(value) else '')), {})
-        output += member_blocks(value, name, module, Receiver(name, None))
-    else:
-        _, example = details_for(name, value)
-        output += ['```python', name + ' = ' + (repr(value) if isinstance(value, str) else display(value)), '```', '']
-        line, target = import_target(module, name)
-        output += expandable(None, name, example or (line + ('\n\nvalue = ' + target if target != name else '')), {})
-    return output
+            return 'Types and constants'
+        return 'Interfaces you implement' if protocol_like(value) else 'Classes'
+    if inspect.isroutine(value) or inspect.ismodule(value) or owned_type(type(value)):
+        return 'Functions and decorators'
+    return 'Types and constants'
+
+
+def summary(name: str, value: object, module: str) -> str:
+    """First sentence of a symbol's description, for the contents table."""
+    place = canonical(value, module)
+    if place and place != (module, name):
+        return f'Another name for `{place[1] if place[0] == module else ".".join(place)}`.'
+    if inspect.ismodule(value):
+        return f'Module. See [`{value.__name__}`](/harnest/reference/api/{slug(value.__name__)}).'
+    plain = not (inspect.isclass(value) or inspect.isroutine(value) or owned_type(type(value)))
+    text = (PAGE_DETAILS.get(name) or {}).get('about') or ('' if plain else parse_doc(value)[0])
+    text = ' '.join(text.split('\n\n')[0].split())
+    return cell(re.split(r'(?<=[.!?])\s+(?=[A-Z`])', text)[0])
+
+
+def canonical(value: object, module: str) -> tuple[str, str] | None:
+    """Return where a re-exported class is described, or None when it is described here."""
+    places = EXPORTS_OF.get(value, []) if inspect.isclass(value) or inspect.isroutine(value) else []
+    if len(places) < 2:
+        return None
+    chosen = next((place for place in places if place[1] in (MODULES.get(place[0]) or {}).get('canonical', [])), None)
+    chosen = chosen or next((place for place in places if place[0] == getattr(value, '__module__', '') and place[1] == getattr(value, '__name__', '')), places[0])
+    return chosen
+
+
+def index_exports(exports: dict[str, list[str]]) -> None:
+    """Record where every class is described and which calls return it."""
+    for module, names in exports.items():
+        loaded = importlib.import_module(module)
+        for name in names:
+            value = getattr(loaded, name)
+            if inspect.isclass(value) or inspect.isroutine(value):
+                EXPORTS_OF.setdefault(value, []).append((module, name))
+            # Type aliases such as `RunStatus` have their own section to link to.
+            elif not inspect.ismodule(value) and not owned_type(type(value)):
+                TYPE_OWNERS.setdefault(name, []).append(module)
+    for value, places in EXPORTS_OF.items():
+        owner = canonical(value, '') or places[0]
+        if inspect.isclass(value):
+            for module, name in places:
+                TYPE_OWNERS.setdefault(name, [])
+                if owner[0] not in TYPE_OWNERS[name]:
+                    TYPE_OWNERS[name].append(owner[0])
+    for module, names in exports.items():
+        loaded = importlib.import_module(module)
+        for name in names:
+            value = getattr(loaded, name)
+            place = canonical(value, module)
+            if place and place != (module, name):
+                continue
+            if inspect.isfunction(value):
+                note_return(value, module, name)
+            elif inspect.isclass(value) and not issubclass(value, BaseException):
+                for member_name, member in members(value).items():
+                    function = member.__func__ if isinstance(member, (classmethod, staticmethod)) else member
+                    if inspect.isfunction(function):
+                        note_return(function, module, f'{name}.{member_name}', owner=value)
+
+
+def note_return(function: object, module: str, qualified: str, owner: type | None = None) -> None:
+    """Remember a callable that returns an exported class, ignoring its own factories."""
+    annotation = return_annotation(function)
+    pending = [annotation]
+    while pending:
+        item = pending.pop()
+        pending.extend(a for a in typing.get_args(item) if not isinstance(a, (str, list)))
+        if inspect.isclass(item) and item is not owner and item in EXPORTS_OF:
+            place = canonical(item, module) or EXPORTS_OF[item][0]
+            entry = (module, qualified)
+            bucket = RETURNED_BY.setdefault('.'.join(place), [])
+            if entry not in bucket:
+                bucket.append(entry)
 
 
 def load_exports(source: Path) -> dict[str, list[str]]:
@@ -922,52 +1177,93 @@ def load_exports(source: Path) -> dict[str, list[str]]:
             value = getattr(loaded, name)
             original = getattr(value, '__module__', '') + '.' + getattr(value, '__qualname__', name)
             PUBLIC_NAMES.setdefault(original, module + '.' + name)
+    load_modules(exports)
+    index_exports(exports)
     return exports
+
+
+def load_modules(exports: dict[str, list[str]]) -> None:
+    """Require a summary for every module so no page opens without saying what it is for."""
+    MODULES.clear()
+    MODULES.update(read_yaml(DETAILS / '_modules.yaml'))
+    if set(MODULES) != set(exports):
+        raise ValueError(f'_modules.yaml must list every public module: {sorted(set(MODULES) ^ set(exports))}')
+    for module, entry in MODULES.items():
+        unknown = set(entry) - {'category', 'summary', 'guides', 'start', 'canonical'}
+        missing = {name for name in [*entry.get('start', []), *entry.get('canonical', [])] if name not in exports[module]}
+        if unknown or missing or not entry.get('summary') or not entry.get('category'):
+            raise ValueError(f'_modules.yaml {module}: unknown keys {sorted(unknown)}, missing exports {sorted(missing)}')
 
 
 def module_page(module: str, names: list[str]) -> str:
     """Combine handwritten contracts with generated API details in one page."""
     loaded = importlib.import_module(module)
     load_details(module)
-    lines = ['---', f'title: "{module}"', f'sidebarTitle: "{module}"', 'description: "Public Python signatures, fields, and methods."', 'icon: "code"', '---', '', '{/* Generated by scripts/generate-harnest-reference.py. Edit API notes, api-details, or source docstrings, then regenerate. */}', '', '[All Python modules](/harnest/reference/api/overview) · [Import and compatibility guidance](/harnest/build/python-imports)', '']
+    info = MODULES[module]
+    lines = ['---', f'title: "{module}"', f'sidebarTitle: "{module}"', 'description: ' + json.dumps(info['summary']), 'icon: "code"', '---', '', '{/* Generated by scripts/generate-harnest-reference.py. Edit API notes, api-details, or source docstrings, then regenerate. */}', '']
+    guides = info.get('guides') or {}
+    if guides:
+        lines += ['<Tip>', '  New to this feature? Start with the guide: ' + ', '.join(f'[{title}]({href})' for title, href in guides.items()) + '.', '</Tip>', '']
+    start = info.get('start', [])
+    # Lead with what most readers came for; contracts and plumbing follow by kind.
+    groups = {'Most used': list(start)}
+    groups |= {kind: [name for name in names if name not in start and kind_of(getattr(loaded, name)) == kind] for kind in KINDS}
+    lines += ['## Contents', '']
+    for kind, members_of in groups.items():
+        if members_of:
+            lines += [f'| {kind} | Purpose |', '|---|---|']
+            lines += [f'| [`{name}`](#{anchor(name)}) | {summary(name, getattr(loaded, name), module) or "—"} |' for name in members_of]
+            lines += ['']
+    # Notes follow the contents so readers first see what the page offers.
     notes = NOTES / (slug(module) + '.md')
     if notes.exists():
         lines += [notes.read_text().strip(), '']
-    lines += ['## Exports', '', '| Name | Kind |', '|---|---|']
-    for name in names:
-        value = getattr(loaded, name)
-        kind = 'Module' if inspect.ismodule(value) else 'Class' if inspect.isclass(value) else 'Function' if inspect.isroutine(value) else 'Namespace' if owned_type(type(value)) else 'Value or type alias'
-        lines.append(f'| [`{name}`](#{anchor(name)}) | {kind} |')
-    lines += ['']
-    for name in names:
-        value = getattr(loaded, name)
-        # Render the shared event contract under the spelling used by @evals.online.
-        # Keep the longer public name addressable, and expand it if the types diverge.
-        if module == 'harnest.evals' and name == 'EvaluationEvent' and 'Event' in names and value is loaded.Event:
-            lines += ['## EvaluationEvent', '', 'Alias of [`Event`](#event).', '']
-            continue
-        lines += symbol_blocks(module, name, value)
+    for kind, members_of in groups.items():
+        if kind == 'Errors' and members_of:
+            lines += ['## Errors', '']
+        for name in members_of:
+            value = getattr(loaded, name)
+            place = canonical(value, module)
+            # One full description per class; every other spelling points at it.
+            if place and place != (module, name):
+                page = '' if place[0] == module else f'/harnest/reference/api/{slug(place[0])}'
+                label = place[1] if place[0] == module else '.'.join(place)
+                lines += [('### ' if kind == 'Errors' else '## ') + name, '', f'Another name for [`{label}`]({page}#{anchor(place[1])}). Both refer to the same object.', '']
+                continue
+            lines += symbol_blocks(module, name, value)
     for name, (owner, class_name) in NESTED_APIS.get(module, {}).items():
         value = getattr(importlib.import_module(owner), class_name)
         # A named sandbox lookup returns a handle; documenting that type avoids
         # suggesting that execute is a method on the registry itself.
         access = 'context.sandboxes["name"]' if name == 'SandboxHandle' else name
-        lines += ['## ' + name, '', 'Access this facade through `' + access + '`; its implementation type is not a public import.', '', description(value), '']
-        facade = FACADES.get(name)
-        if facade is not None:
-            setup = [*facade.preamble] + ([''] if len(facade.preamble) == 1 else [])
-            lines += expandable(None, name, '\n'.join(setup + [var_name(class_name) + ' = ' + facade.target]), {})
-        lines += member_blocks(value, name, module, FACADES.get(name, Receiver(None, None)))
+        _, example = details_for(name, value)
+        lines += ['## ' + name, '', about(name, value), '', 'Get it from `' + access + '`. You cannot import this type.', '', *example_block(name, example)]
+        lines += member_blocks(value, name, module)
     validate_details(module)
     return '\n'.join(lines).rstrip() + '\n'
 
 
 def overview(exports: dict[str, list[str]]) -> str:
-    """Make every supported public module discoverable from a compact index."""
-    lines = ['---', 'title: "Python API reference"', 'sidebarTitle: "Overview"', 'description: "Find Harnest classes, functions, decorators, fields, and methods by public module."', 'icon: "code"', '---', '', 'Use this reference for signatures, defaults, fields, and methods. Start with the [guides](/harnest/overview) for when to use a feature, setup, and operational caveats.', '', 'Import contracts from their public domain modules. Harnest is built and maintained by [Fused](https://usefused.com).', '', '<CardGroup cols={2}>', '  <Card title="Tasks" icon="list-check" href="/harnest/reference/api/task">The task decorator, deferred calls, TaskHandle methods, and storage contracts.</Card>', '  <Card title="Cron" icon="clock" href="/harnest/reference/api/cron">Fixed Cron declarations, dynamic scheduling functions, and CronJob methods.</Card>', '</CardGroup>', '', '## Public modules', '', 'The module pages are generated from the public export snapshot and Python source. They include Harnest-defined inherited methods; methods inherited from third-party libraries belong to those libraries. Async signatures must be awaited. An ellipsis in a default represents an internal sentinel or factory, not a value to pass.', '', '| Module | Exports |', '|---|---|']
-    for module, names in sorted(exports.items()):
-        lines.append(f'| [`{module}`](/harnest/reference/api/{slug(module)}) | {len(names)} |')
-    lines += ['', '`harnest.bundle` and `harnest.orchestrator` list compiler and orchestration entry points separately from the snapshot-tested authoring modules. `harnest_postgres` and `harnest_redis` document the storage providers. The `harnest.extensions.*` pages describe official extensions after installation into an agent project.', '', 'See [Python imports and compatibility](/harnest/build/python-imports#public-api-stability) for API stability and editor setup.', '']
+    """Route readers to a module by feature, the same grouping as the guides."""
+    lines = ['---', 'title: "Python API reference"', 'sidebarTitle: "Overview"', 'description: "Every public Harnest class, function, and decorator, grouped by feature."', 'icon: "code"', '---', '',
+        'Look up an import, a property, or a return type here. Each module page starts with what the module is for, links to its guide, then describes every class with all of its properties.', '',
+        'If you have not used a feature before, read its [guide](/harnest/overview#choose-a-capability) first. The guides show the files you create and how they work together.', '',
+        '## How to read a page', '',
+        '| You see | It means |', '|---|---|',
+        '| **Required** | You must pass this value. |',
+        '| A default value | Harnest uses it when you leave the argument out. |',
+        '| Read-only | Harnest computes the value. You can read it but not set it. |',
+        '| Generated | Harnest creates the value for each object, such as an ID or timestamp. |',
+        '| `async` in a signature | Call it with `await`. |',
+        '| Interface | Write your own class with the same methods, such as a custom store. |', '']
+    categories: dict[str, list[str]] = {}
+    for module in MODULES:
+        categories.setdefault(MODULES[module]['category'], []).append(module)
+    for category, modules in categories.items():
+        lines += ['## ' + category, '', '| Module | Use it to |', '|---|---|']
+        lines += [f'| [`{module}`](/harnest/reference/api/{slug(module)}) | {cell(MODULES[module]["summary"])} |' for module in modules]
+        lines += ['']
+    lines += ['## Outside this reference', '', 'Methods that a Harnest class inherits from ADK, LangGraph, or Pydantic belong to those libraries. Official extension modules such as `harnest.extensions.threadify` are importable after you install the extension in your agent project.', '', 'See [Python imports and compatibility](/harnest/build/python-imports#public-api-stability) for API stability and editor setup.', '']
     return '\n'.join(lines)
 
 
@@ -982,6 +1278,8 @@ def main() -> None:
     load_all_details(exports)
     pages = {slug(module) + '.mdx': module_page(module, names) for module, names in sorted(exports.items())}
     validate_shared()
+    if MISSING:
+        raise SystemExit('Describe these properties in api-details or the Harnest source:\n  ' + '\n  '.join(MISSING))
     pages['overview.mdx'] = overview(exports)
     stale = []
     for name, content in pages.items():

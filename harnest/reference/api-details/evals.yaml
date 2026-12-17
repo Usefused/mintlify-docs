@@ -1,4 +1,5 @@
 metric:
+  about: "Turns a function into a custom metric for offline suites."
   params:
     function: Your scorer. It receives a `MetricContext` and returns a `MetricScore`, one score per invocation,
       or a native ADK result.
@@ -9,12 +10,14 @@ metric:
     def one_turn(context: evals.MetricContext) -> evals.MetricScore:
         return evals.MetricScore(float(len(context.actual) == 1))
 MetricContext:
+  about: "What an offline metric receives: the actual and expected conversation, and the metric settings."
   fields:
     metric: The metric being scored, from the eval config.
     actual: Invocations the agent produced.
     expected: Expected invocations from the eval case, if any.
     scenario: Conversation scenario for simulated cases, if any.
 MetricScore:
+  about: "A score with an optional explanation. Use `None` as the score when the metric does not apply."
   fields:
     score: Finite score, or `None` when the case is unscored.
     evidence: Short human-readable explanation.
@@ -78,6 +81,7 @@ redact_text:
     value: Text to omit.
 
 defer:
+  about: "Return this to save the turn for your own evaluator, which collects the work later."
   params:
     metrics: Supply 1 to 64 unique metric names or map each name to a version. External metrics need no local scorer.
     reason: Stable selection code. Keep customer data out of this value.
@@ -92,6 +96,7 @@ defer:
     )
 
 online:
+  about: "Marks a function that decides what to do with each finished response: score it, save it, hand it to your own evaluator, or skip it. Put it in any file under `lifecycle/`. Scoring runs after the answer is sent, so it does not slow the user down."
   params: &online_settings
     name: Unique configuration name in this agent. Defaults to the function name.
     store: Name registered with `@lifecycle.storage.custom` for all writes from this function.
@@ -117,6 +122,7 @@ online:
         return evals.evaluate(metrics=["completed"], reason="support")
 
 on_tool_call:
+  about: "Like `@evals.online`, but runs once for each finished tool call."
   params: *online_settings
   example: |
     from harnest import evals
@@ -128,6 +134,7 @@ on_tool_call:
         return None
 
 evaluate:
+  about: "Return this from an online function to score the turn with the named metrics."
   params:
     metrics: Select registered metric names or the built-in `completed` and `tool_success` checks.
     reason: Stable selection code. Keep customer data out of this value.
@@ -146,6 +153,7 @@ evaluate:
         return None
 
 capture:
+  about: "Return this to save selected fields without scoring."
   params:
     reason: Stable reason code for this record.
     fields: Up to 32 named fields containing references, structural calls, projected evidence or other bounded values.
@@ -164,6 +172,12 @@ capture:
 
 
 Metric:
+  about: "A named check for production responses: a function or judge, a version, and an optional passing score."
+  fields:
+    name: "Stable name used in results. Do not reuse the built-in names `tool_success` and `completed`."
+    scorer: "Function that receives the event and returns a score from 0 to 1, or a judge."
+    version: "Change it when the scoring logic changes, so old and new scores are not mixed."
+    threshold: "Lowest passing score, from 0 to 1. `None` records the score without a pass or fail."
   example: |
     from harnest import evals
 
@@ -177,3 +191,250 @@ evaluate_capture:
     from harnest import evals
 
     scores = await evals.evaluate_capture(turn, metrics=["completed", "tool_success"])
+
+ToolObservation:
+  fields:
+    id: "ID of this call, unique within the turn."
+    name: "Tool name."
+    outcome: "`\"completed\"`, `\"failed\"`, `\"recovered\"`, `\"cancelled\"`, `\"denied\"`, or `\"suspended\"`."
+    error: "`True` when the tool failed, even if the agent recovered from it."
+    duration_ms: "How long the call took, in milliseconds."
+    dispatched: "`False` when the call was stopped before the tool ran, for example by a denied approval."
+    started_at: "When the call started, in UTC epoch milliseconds."
+    framework_id: "The framework's own ID for the call, if it has one."
+    client: "Name of the MCP client used, or `None` for a local tool."
+    capability_id: "Stable identity of the MCP connection."
+    binding_id: "ID of the configured MCP connection at call time."
+    server_id: "MCP server matched by your registry, or `None` when unknown."
+    tool_id: "Tool matched by your registry, or `None` when unknown."
+    registry_revision: "Version of the registry that made the match."
+    labels: "Labels your registry attached, such as a team or risk level."
+
+ToolCall:
+  about: "What an `@evals.on_tool_call` function can see about one finished tool call. It does not include the arguments or the result."
+  fields:
+    metadata: "Request metadata you allowed with `metadata_keys`."
+    transport: "How the request arrived, such as JSON, SSE, or WebSocket."
+    trace_id: "OpenTelemetry trace ID, when tracing is active."
+    span_id: "OpenTelemetry span ID, when tracing is active."
+    conversation_id: "Keyed reference that groups turns of one conversation without exposing the session ID. Needs `conversation_secret`."
+
+Event:
+  about: "What an online function and its metrics can see about a finished response. Text is missing unless you set a `project` function."
+  fields:
+    status: "How the response ended, such as `\"completed\"` or `\"failed\"`."
+    tool_calls: "Tools called during the turn, with arguments and results when available."
+    elapsed_ms: "Response time in milliseconds."
+    total_tokens: "Tokens reported by the provider, or `None`."
+    metadata: "Request metadata you allowed with `metadata_keys`."
+    evidence: "Input and output text returned by your `project` function. `None` unless you set one."
+    observations: "Every managed tool call with its outcome and timing, but no arguments or results."
+    mcp_calls: "The subset of `observations` that went through an MCP client."
+    model: "Model that answered, when the provider reports it."
+    transport: "How the request arrived, such as JSON, SSE, or WebSocket."
+    trace_id: "OpenTelemetry trace ID, when tracing is active."
+    span_id: "OpenTelemetry span ID, when tracing is active."
+    conversation_id: "Keyed reference that groups turns of one conversation without exposing the session ID. Needs `conversation_secret`."
+
+AssignedMetric:
+  fields:
+    metric: "Metric name."
+    version: "Metric version, so results from different versions stay separate."
+    threshold: "Lowest passing score, from 0 to 1. `None` records the score without a pass or fail."
+
+Score:
+  about: "The saved outcome of one metric."
+  fields:
+    metric: "Metric name."
+    status: "`\"scored\"` has a score. `\"unscored\"` means the metric did not apply. The other values say why no score was produced."
+    score: "Score from 0 to 1, or `None` when there is none."
+
+EvalMetricOutcome:
+  fields:
+    metric: "Metric name."
+    status: "Verdict or reason there is no score."
+    score: "Score on the runner's own scale."
+    threshold: "Passing score used by the runner."
+    version: "Metric version."
+    suite_id: "Eval suite the case belongs to."
+    case_id: "Eval case that was scored."
+    turn: "Turn number, starting at 1, for a per-turn metric."
+
+EvalRunnerContext:
+  fields:
+    client: "HTTP client connected to the agent under test."
+    project_dir: "Root folder of the agent project."
+    report_dir: "Private folder for files this runner writes."
+    options: "Options set for this runner in the eval configuration."
+
+EvalRunnerResult:
+  fields:
+    status: "Overall verdict. `\"failed\"` fails the eval run."
+    artifacts: "Report files to keep, as paths relative to `report_dir`."
+    outcomes: "Individual metric results to send to exporters."
+
+EvaluationAssignment:
+  fields:
+    status: "Always `\"pending\"` until your evaluator completes the work."
+    metrics: "Checks your evaluator must run."
+    conversation_id: "Keyed conversation reference, when configured."
+    evidence: "Approved text to evaluate. `None` unless the decision set `retain_evidence=True`."
+
+EvaluationDecision:
+  fields:
+    mode: "What happens to the turn: score it, sample it, defer it, capture it, or skip it."
+    metrics: "Names of the metrics to run."
+    reason: "Short code saved with the result that explains the choice."
+    rate: "Fraction of turns to score when `mode` is `\"sample\"`."
+    versions: "Metric versions, in the same order as `metrics`, for deferred work."
+    retain_evidence: "Save approved text with a deferred assignment."
+    capture: "Extra fields to save with the result."
+
+EvaluationLease:
+  fields:
+    result: "The pending result to evaluate."
+    token: "Proof that you hold the claim. Send it back when you complete the work."
+    attempt: "How many times this work has been claimed."
+    expires_at: "When the claim ends, in UTC epoch milliseconds. Another worker can claim it after that."
+
+EvaluationPage:
+  fields:
+    items: "Results on this page, newest first."
+    eligible: "All responses that match the filters."
+    selected: "Matching responses chosen for evaluation."
+    scored: "Matching responses with at least one score."
+    errors: "Matching responses where a metric failed."
+    pending: "Matching responses waiting for your evaluator."
+    configurations: "Names of the evaluation configurations with results."
+    responses: "Distinct agent responses behind the results."
+    next_cursor: "Pass this as `cursor` to read the next page. `None` on the last page."
+
+EvaluationResult:
+  about: "Everything saved about one evaluated response: its facts, how it was chosen, and its scores."
+  fields:
+    agent: "Agent that answered."
+    response_id: "ID of the evaluated response."
+    revision: "Agent revision you set in the configuration, so you can compare releases."
+    completed_at: "When the response finished, in UTC epoch milliseconds."
+    outcome: "How the response ended, such as `\"completed\"`."
+    elapsed_ms: "Response time in milliseconds."
+    total_tokens: "Tokens reported by the provider."
+    tool_count: "Number of tool calls."
+    tool_error: "`True` when any tool failed."
+    mode: "How the turn was selected."
+    reason: "Short code that explains the selection."
+    selected: "`False` when the turn was skipped or not sampled."
+    scores: "One score per metric that ran."
+    assignment: "Pending work, when the turn was deferred."
+    configuration: "Name of the `@evals.online` function that produced the result."
+    policy_version: "Version of that configuration."
+    occurrence_id: "Tool call ID when the result scores one call instead of the whole turn."
+    capture: "Extra fields saved by `capture`."
+
+Evidence:
+  about: "The question and answer text a metric or judge may read, after your `project` function has cleaned it."
+  fields:
+    input_text: "The user's message, after your `project` function has edited it."
+    output_text: "The agent's answer, after your `project` function has edited it."
+
+ExportEvent:
+  fields:
+    schema_version: "Event format version."
+    event_id: "Stable ID. Use it to ignore duplicates when a delivery is retried."
+    source: "`\"online\"` for production responses, `\"offline\"` for a test suite."
+    kind: "`\"metric\"` for one score, `\"summary\"` for the verdict of a whole run."
+    agent: "Agent that was evaluated."
+    completed_at: "When the result was final, in UTC epoch milliseconds."
+    status: "Verdict or reason there is no score."
+    revision: "Agent revision, for online results."
+    response_id: "Evaluated response, for online results."
+    trace_id: "Trace ID of the evaluated request."
+    span_id: "Span ID of the evaluated request."
+    run_id: "Offline run that produced the result."
+    runner: "Offline runner that produced the result."
+    suite_id: "Eval suite of the case."
+    case_id: "Eval case that was scored."
+    turn: "Turn number, starting at 1."
+    metric: "Metric name. `None` on a summary."
+    version: "Metric version."
+    score: "Score, or `None`."
+    threshold: "Passing score, or `None`."
+
+RegistryEntry:
+  fields:
+    server_id: "Your stable ID for the MCP server."
+    tool_id: "Your stable ID for the tool."
+    labels: "Labels to attach to the call, up to 64."
+    revision: "Version of your registry."
+
+CAPTURE_SCHEMA_VERSION:
+  about: "Version written to each capture record."
+
+EVAL_TRAJECTORIES:
+  about: "Names of the supported tool-trajectory policies."
+
+Event.used_tool:
+  about: "Returns `True` when the turn called this tool."
+  params:
+    name: "Exact tool name."
+
+# Names that mean the same thing everywhere on this page.
+_params:
+  dsn: "PostgreSQL connection string. Read it from the environment."
+  pool_options: "Options for the `asyncpg` connection pool, such as `min_size` and `max_size`."
+  setup_schema: "Create the tables at startup. Use `False` when your database team creates them."
+  rate: "Fraction to select, from 0 to 1. The same turn always gets the same answer."
+  judge: "Judge to run as a metric. Its name and version become the metric name and version."
+  threshold: "Lowest passing score, from 0 to 1. `None` records the score without a pass or fail."
+  "reason@str": "Short code saved with the result, so you can see why the turn was chosen."
+  "reason@str | None": "Return only results with this reason code."
+  metrics: "Names of the metrics to run. `evaluate_capture` also accepts `Metric` objects, and `defer` accepts a name-to-version mapping."
+  retain_evidence: "Save approved text so your evaluator can read it later. Needs a `project` function."
+  namespace: "Name that keeps deployments apart when they share a database, such as `\"production\"`."
+  retention_days: "Days to keep results and captures."
+  "agent@str": "Name of the agent whose results to use."
+  configuration: "Name of one evaluation configuration. `None` includes all."
+  policy_version: "Version of that configuration. `None` includes all."
+  lease: "The claim returned by `claim_evaluations`."
+  delay_seconds: "Seconds to wait before the work can be claimed again."
+  scores: "One score for every assigned metric."
+  "conversation_id@str": "Keyed conversation reference from a capture record."
+  "after@CaptureRecord | None": "Last record of the previous page. `None` starts with the first turn."
+  path: "Database file. Harnest creates it on first use."
+  project: "Function that edits or removes text before scoring. Without it, metrics see only structural facts."
+  "store@EvaluationStore | None": "Store that enforces the daily limit on paid judge calls."
+  max_calls_per_day: "Daily limit on paid judge calls. A metered judge needs a value above `0`."
+  "timeout_seconds@float": "Time limit for each metric, in seconds."
+  "event@ExportEvent": "The result to deliver."
+  call: "The tool call to identify."
+  "result@EvaluationResult": "The result to save."
+  day: "Days since 1 January 1970, in UTC."
+  "revision@str | None": "Return only results from this agent revision."
+  "mode@str | None": "Return only results selected in this mode."
+
+EvaluationStore:
+  about: "Write this to keep online results in your own database."
+
+PostgresEvalStore:
+  about: "Keeps online results and captures in PostgreSQL."
+
+SQLiteEvalStore:
+  about: "Keeps online results and captures in one file."
+
+EvaluationExporter:
+  about: "Write this to send results to another system, such as a warehouse."
+
+EvaluationRegistry:
+  about: "Write this to tell Harnest which MCP server and tool a call really used."
+
+Event.sample:
+  about: "Returns `True` for a fixed fraction of turns. The same turn always gets the same answer, so retries do not change it."
+
+Event.capture_sample:
+  about: "Like `sample`, but follows the capture settings in the environment when you pass no rate."
+
+ToolCall.sample:
+  about: "Returns `True` for a fixed fraction of calls."
+
+Metric.from_judge:
+  about: "Creates a metric from a judge, using its name and version."

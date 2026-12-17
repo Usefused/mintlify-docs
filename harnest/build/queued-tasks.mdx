@@ -1,109 +1,187 @@
 ---
 icon: "list-check"
-title: "Create and run Tasks"
-sidebarTitle: "Create a Task"
-description: "Define, defer, inspect, cancel, and await retryable application work."
+title: "Run work in the background"
+sidebarTitle: "Background tasks"
+description: "Let a tool start slow work and answer at once, and try again if the work fails."
 ---
 
-Queue work such as report generation when a tool needs retries or a delayed start. Calling the decorated function directly runs it inline.
+Building a report takes two minutes. Nobody wants to watch a chat for two minutes, and if the connection breaks, the work is lost. With a task, the tool puts the work in a queue and the agent answers: "I'm on it." A worker in the server does the rest, and tries again if something fails.
 
-## Configure storage
+## Example
 
-Use `@task` for local jobs or `@durable.task` for replay. To survive a restart, choose a [persistent provider](/harnest/runtime/task-storage#choose-a-provider). Set [timeouts, concurrency, rate limits and priority](/harnest/runtime/task-storage#control-task-execution) on the task.
-
-## Define and call a task
-
-Run `harnest add task build-report` from the agent root to scaffold a standalone task. If a tool also imports the task, define it in `lib/` and re-export it from a same-named file in `tasks/`.
+<CodeGroup>
 
 ```python lib/report_tasks.py
-from harnest import durable
+from harnest.task import task
 
-@durable.task(queue="reports", max_retries=3)
+
+@task(queue="reports", max_retries=3)
 async def build_report(account_id: str) -> dict:
-    """Build one account report."""
-
-    return {"account_id": account_id, "status": "ready"}
+    """Build the monthly report of an account."""
+    # Your slow work goes here.
+    return {"account_id": account_id, "file": f"reports/{account_id}.pdf"}
 ```
 
 ```python tasks/build_report.py
 from harnest.lib.report_tasks import build_report
 ```
 
-Sync and async tasks need a docstring and JSON-safe inputs and results. See [signature restrictions](/harnest/reference/api/task#task-parameters).
+```python tools/request_report.py
+from harnest.agent import tool
+from harnest.lib.report_tasks import build_report
 
-## Decide whether to wait
 
-<Tabs>
-  <Tab title="Return the job ID">
-    ```python tools/request_report.py
-    from harnest.agent import tool
-    from harnest.lib.report_tasks import build_report
-
-    @tool
-    async def request_report(account_id: str) -> dict:
-        """Queue a report for later delivery."""
-        handle = await build_report.defer(account_id=account_id)
-        return {"job_id": handle.id}
-    ```
-  </Tab>
-  <Tab title="Wait for the result">
-    ```python tools/request_report.py
-    from harnest.lib.report_tasks import build_report
-    from harnest import durable
-
-    @durable.tool
-    async def request_report(account_id: str) -> dict:
-        """Queue a report and return it when ready."""
-
-        handle = await build_report.defer(account_id=account_id)
-        return await handle.result()
-    ```
-
-    An unfinished job requires an async `@durable.tool`. To resume the agent too, [declare a durable entrypoint](/harnest/runtime/durable-execution#choose-what-to-recover).
-  </Tab>
-</Tabs>
-
-Use the [`TaskHandle`](/harnest/reference/api/task#taskhandle) to check status or cancel work in the active runtime. A job ID alone cannot reconstruct a handle.
-
-## Make retries safe
-
-Workers can retry a task. Make side effects idempotent, such as recording a report under a stable business key before notifying another service. An idempotency key deduplicates submission; it does not make every external effect happen exactly once.
-
-Inside a durable tool, Harnest derives a replay-stable submission key when you omit one. Use [`defer(schedule_in=...)`](/harnest/reference/api/task#taskcallable-defer) for a one-time delay. For recurring work, use [Cron schedules](/harnest/build/scheduled-tasks).
-
-## Runtime requirements
-
-Set your provider’s environment variables before serving. Managed environments include the PostgreSQL and Redis drivers. Declare custom dependencies in your project and resolve credentials at execution time.
-
-Calling `.defer()` outside an active compiled runtime raises [`TaskUnavailableError`](/harnest/reference/api/task#taskunavailableerror).
-
-## Start a fresh agent session
-
-A task can invoke the compiled root agent without an HTTP call through [`context.agent.create_session()`](/harnest/reference/api/context#localagentruntime-create_session) and [`AgentSession.invoke()`](/harnest/reference/api/context#agentsession-invoke). Pass a stable session `key` when retries should derive the same child session and invocation identities.
-
-To continue an existing conversation, use [`context.agent.open_session(session_id)`](/harnest/reference/api/context#localagentruntime-open_session) inside the task. It opens only sessions owned by the task's user, including the session that queued the task. Choose the destination explicitly; `defer()` does not select one. For example, a one-time reminder can carry the current session ID into a delayed task:
-
-```python
-# In a tool that queues the reminder:
-handle = await send_reminder.defer(
-    session_id=context.session_id,
-    text="Take a break",
-    schedule_in=60,
-)
-
-# In the compiled @task function:
-session = await context.agent.open_session(session_id)
-await session.invoke(f"Remind the user: {text}")
+@tool
+async def request_report(account_id: str) -> str:
+    """Start building a report. It takes a few minutes."""
+    job = await build_report.defer(account_id=account_id)
+    return f"The report is being built. Its number is {job.id}."
 ```
 
-The later agent turn is saved in that session's transcript. A client that needs an immediate alert must watch that session or deliver the resulting message through its own chat transport. If the session was deleted before the task runs, opening it fails instead of creating a replacement.
+</CodeGroup>
 
-Deferred tasks inherit user identity and public metadata. Fixed schedules use the automation identity; dynamic schedules use their creator with fresh context and empty grants.
+`build_report.defer(...)` puts the work in the queue and returns at once. Without `.defer`, `build_report(...)` runs the function directly, like any other.
 
-When `.defer()` runs under an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals), Harnest stores only its permission names and reconstructs a fresh principal for each worker attempt. Agent calls made by the Task inherit that restriction unless trusted task code passes a narrower principal. A Task deferred without an active principal preserves compatibility behavior.
+The task is written in `lib/` because the tool also needs it. The file in `tasks/` tells Harnest that it exists. If no other file uses the task, write it directly in `tasks/`. `harnest add task build-report` does that for you.
 
-An agent invoked by a task can return `in_progress` for external work. Avoid approvals and client tools in unattended turns because the task has no connected client to answer them.
+A task needs a docstring. What goes in and comes out must be JSON: text, numbers, lists, and dictionaries.
 
-## Test Task behavior
+Tasks run while `harnest serve` is running, also in production. `harnest run` stops as soon as the answer is complete, so a task may not finish.
 
-Call the decorated function directly to unit-test its business logic without a database. Exercise `.defer()`, retries, cancellation, and durable resume through a compiled smoke test with your chosen persistent provider so the real queue and checkpoint boundaries run together. Custom providers can use the [shared conformance suite](/harnest/runtime/task-storage#test-a-custom-adapter).
+## Keep tasks through a restart
+
+A plain `@task` lives in the memory of the server. If the server restarts, waiting work is gone. For work that must not get lost, change two things:
+
+<CodeGroup>
+
+```python lib/report_tasks.py
+from harnest import durable
+
+
+@durable.task(queue="reports", max_retries=3)
+async def build_report(account_id: str) -> dict:
+    """Build the monthly report of an account."""
+    return {"account_id": account_id, "file": f"reports/{account_id}.pdf"}
+```
+
+```python lifecycle/durability.py
+import os
+
+from harnest import lifecycle
+from harnest.durability import PostgresDurabilityStore
+
+
+@lifecycle.storage.durability
+def durability():
+    return PostgresDurabilityStore(os.environ["DATABASE_URL"])
+```
+
+</CodeGroup>
+
+You need both. `@durable.task` without a database still uses memory. A database without `@durable.task` saves nothing. See [storage and limits](/harnest/runtime/task-storage) for SQLite and Redis.
+
+## Make it safe to run twice
+
+A worker may stop after sending an email and before writing down that it did. The next try sends it again. So write tasks that do no harm when they run twice:
+
+```python lib/receipt_tasks.py
+from harnest import durable
+from harnest.lib.mail import already_sent, send_receipt
+
+
+@durable.task(max_retries=3)
+async def email_receipt(order_id: str) -> str:
+    """Send the receipt of an order once."""
+    if await already_sent(order_id):
+        return "already sent"
+    await send_receipt(order_id, idempotency_key=order_id)
+    return "sent"
+```
+
+Many services accept an idempotency key: a name for the action. They ignore a second request with the same one.
+
+To avoid putting the same work in the queue twice, give `defer` a key: `build_report.defer(account_id="A-1", idempotency_key="report:A-1:2026-12")`.
+
+## Wait for the result
+
+Sometimes the agent needs the result to go on. Use a durable tool. It can wait for minutes or days without holding the request open:
+
+```python tools/request_report.py
+from harnest import durable
+from harnest.lib.report_tasks import build_report
+
+
+@durable.tool
+async def request_report(account_id: str) -> str:
+    """Build a report and say where it is."""
+    job = await build_report.defer(account_id=account_id)
+    report = await job.result()
+    return report["file"]
+```
+
+While it waits, the user gets the status `in_progress`. See [durable execution](/harnest/runtime/durable-execution).
+
+## Do it later
+
+To run something once, at a later time:
+
+```python
+await build_report.defer(account_id="A-1", schedule_in=3600)
+```
+
+`schedule_in` is in seconds. For something that repeats, use a [schedule](/harnest/build/tasks).
+
+## Let a task talk to the agent
+
+A task can ask the agent something, without anyone in the chat. This sends a reminder into the conversation where the user asked for it:
+
+<CodeGroup>
+
+```python lib/reminder_tasks.py
+from harnest import context
+from harnest.task import task
+
+
+@task()
+async def send_reminder(session_id: str, text: str) -> None:
+    """Remind a user in their conversation."""
+    session = await context.agent.open_session(session_id)
+    await session.invoke(f"Remind the user: {text}")
+```
+
+```python tasks/send_reminder.py
+from harnest.lib.reminder_tasks import send_reminder
+```
+
+```python tools/remind_me.py
+from harnest import context
+from harnest.agent import tool
+from harnest.lib.reminder_tasks import send_reminder
+
+
+@tool
+async def remind_me(text: str, minutes: int) -> str:
+    """Remind the user of something later."""
+    await send_reminder.defer(
+        session_id=context.session_id, text=text, schedule_in=minutes * 60
+    )
+    return f"I will remind you in {minutes} minutes."
+```
+
+</CodeGroup>
+
+The reminder is added to the conversation. Harnest does not notify the user's phone. Your app has to look for new messages, or send a notification itself.
+
+The task runs as the same user, so it can open only their conversations. If the conversation was deleted, opening it fails. To start a new one instead, use [`context.agent.create_session()`](/harnest/reference/api/context#localagentruntime-create_session). Avoid tools that need [approval](/harnest/build/human-in-the-loop) here, because nobody is there to answer.
+
+If your agents have [restricted permissions](/harnest/runtime/agent-runtime-principals), the task has the same restrictions as the request that started it.
+
+## Check on a task, or cancel it
+
+`defer` returns a [`TaskHandle`](/harnest/reference/api/task#taskhandle). In the same request, you can use it to ask for the status or to cancel. People can see and cancel their tasks in the Playground under **Work**.
+
+## Test it
+
+Call the function directly in a unit test: `await build_report("A-1")`. No queue is involved. To test the queue and the retries as well, write a [smoke test](/harnest/build/testing-and-compilation#smoke-tests).
+
+Outside a running agent, `.defer()` raises [`TaskUnavailableError`](/harnest/reference/api/task#taskunavailableerror).

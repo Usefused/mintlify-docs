@@ -1,21 +1,23 @@
 ---
-icon: "flask"
-title: "Production eval capture"
-sidebarTitle: "Production capture"
-description: "Choose which invocations and MCP calls to keep, select references and approved evidence, and write to your own store."
+icon: "floppy-disk"
+title: "Save details for later"
+sidebarTitle: "Capture conversations"
+description: "Choose which replies and tool calls to keep, and exactly what is saved about them."
 ---
 
-[Register a store](/harnest/build/evaluations/online-evaluation#register-a-store) named `quality`. Return only the fields your reviewer or evaluator needs.
+Sometimes a score is not enough. You see that refunds fail, and you want to know why. Capture saves details about the replies you choose, so that a person or a script can look at them later.
 
-## Select invocations
+Nothing is saved unless you name it. Conversations contain private things, and the safest data is the data you never kept.
 
-Keep references to tool failures for later investigation. Enable raw session IDs only when your trace system requires them.
+## Save a trail to follow
+
+Often you do not need the conversation, only a way to find it in your [tracing system](/harnest/runtime/telemetry). This saves a reference for each reply in which a tool failed:
 
 ```python lifecycle/failures.py
 from harnest import evals
 
 
-@evals.online(store="quality", capture_session_id=True)
+@evals.online(store="quality")
 def review_failures(event: evals.Event):
     if not event.tool_error:
         return None
@@ -23,18 +25,95 @@ def review_failures(event: evals.Event):
         reason="tool_error",
         trace_id=event.trace_id,
         span_id=event.span_id,
-        session_id=event.session_id,
         tool_calls=event.tool_calls,
     )
 ```
 
-Read references from `row.capture`. Trace and span IDs depend on tracing. Restrict access to the store and the systems those IDs identify.
+You need a [store](/harnest/build/evaluations/online-evaluation#choose-a-store) called `quality`. Each argument after `reason` is something to keep. You can also save details next to a score, with `capture={...}` in `evals.evaluate` or `evals.defer`.
 
-## Match MCP tools from a registry
+## What you can save
 
-Managed calls have an invocation-local `id` and an optional provider `framework_id`. Check `dispatched` before counting executions. Suspended calls have no terminal event yet.
+| You want to keep | How |
+|---|---|
+| A link to the trace | `trace_id=event.trace_id`, `span_id=event.span_id`. Empty if tracing is off |
+| Which tools were used, and which failed | `tool_calls=event.tool_calls` |
+| More about each call, such as how long it took | `observations=event.observations`, or `event.mcp_calls` for MCP only |
+| Which replies belong together, without naming the user | [`conversation_id`](/harnest/build/evaluations/online-evaluation/saved-conversations#save-whole-conversations) |
+| The real session or user ID | Set `capture_session_id=True` or `capture_user_id=True` on the decorator, and then save `event.session_id` or `event.user_id` |
+| Something from your app, such as the plan | List it in `metadata_keys` on the decorator, and then save the value |
+| What was said | See below |
 
-For a gateway with multiple servers, resolve the destination at the time of the call. Supply a catalog with async `start()` and `close()` methods and a synchronous historical lookup.
+Tool arguments and results cannot be saved. A capture can have 32 fields and 128 KiB, with up to 512 characters in a text field.
+
+## Save the text of a conversation
+
+Write a function that decides what may be kept, and save `event.evidence`:
+
+<CodeGroup>
+
+```python lifecycle/archive.py
+from harnest import evals
+from harnest.lib.privacy import project
+
+
+@evals.online(store="quality", project=project)
+def archive(event: evals.Event):
+    if event.evidence is None:
+        return None
+    return evals.capture(reason="review", evidence=event.evidence)
+```
+
+```python lib/privacy.py
+import re
+
+from harnest.evals import Evidence
+
+PRIVATE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\d{6,}")
+
+
+def project(text: Evidence) -> Evidence | None:
+    """Do not keep anything with an email address or a long number."""
+    if PRIVATE.search(text.input_text) or PRIVATE.search(text.output_text):
+        return None
+    return text
+```
+
+</CodeGroup>
+
+<Warning>
+  Harnest does not recognize personal data. `project` is the only thing between what people write and your database. Return `None` when you are not sure.
+</Warning>
+
+The question and the answer together can be up to 32 KiB.
+
+## Save tool calls, not replies
+
+`on_tool_call` runs for each call. This keeps all failed payment calls and one in twenty of the others:
+
+```python lifecycle/payments.py
+from harnest import evals
+
+
+@evals.on_tool_call(store="quality")
+def payment_tools(call: evals.ToolCall):
+    if call.name != "take_payment" or not call.dispatched:
+        return None
+    if not call.failed and not call.sample(0.05):
+        return None
+    return evals.evaluate(
+        metrics=["tool_success"],
+        reason="payment",
+        capture={"trace_id": call.trace_id, "duration_ms": call.duration_ms},
+    )
+```
+
+`dispatched` is false if the call was stopped before it started, for example by a [hook](/harnest/runtime/lifecycle/invocation-hooks). Harnest sees only tools that it runs itself, not functions that your code calls directly.
+
+## Recognize tools behind an MCP gateway
+
+If many MCP servers sit behind one address, a tool's name does not say which server it came from, and names change. You can look each call up in your own catalog, and then write rules about what a tool *is*:
+
+<CodeGroup>
 
 ```python lifecycle/catalog.py
 from harnest import evals, lifecycle
@@ -44,10 +123,7 @@ from harnest.lib.catalog import Catalog
 class ToolCatalog(Catalog):
     def resolve(self, call):
         match = self.lookup_at(
-            client=call.client,
-            capability=call.capability_id,
-            name=call.name,
-            timestamp_ms=call.started_at,
+            client=call.client, name=call.name, timestamp_ms=call.started_at
         )
         if match is None:
             return None
@@ -64,82 +140,27 @@ def catalog():
     return ToolCatalog()
 ```
 
-Keep the catalog current in your connector to pick up new routes without changing the deployed function. Return `None` for ambiguous bindings. The evaluation process resolves MCP calls before invoking your function. A successful match supplies `server_id`, `tool_id`, `registry_revision` and `labels`.
-
-Choose when to inspect calls labeled `payments.refund`.
-
-<Tabs>
-  <Tab title="Each call">
-    Keep failures and sample 5% of successful calls.
-
-    ```python lifecycle/payments.py
-    from harnest import evals
+```python lifecycle/refunds.py
+from harnest import evals
 
 
-    @evals.on_tool_call(store="quality", registry="catalog")
-    def payment_tools(call: evals.ToolCall):
-        if not call.dispatched or "payments.refund" not in call.labels:
-            return None
-        if not call.failed and not call.sample(0.05):
-            return None
-        return evals.evaluate(
-            metrics=["tool_success"],
-            reason="refund",
-            capture={
-                "trace_id": call.trace_id,
-                "server_id": call.server_id,
-                "tool_id": call.tool_id,
-                "duration_ms": call.duration_ms,
-            },
-        )
-    ```
-  </Tab>
-  <Tab title="Whole turn">
-    Retain only matching observations. Attached metrics score that subset.
+@evals.online(store="quality", registry="catalog")
+def refunds(event: evals.Event):
+    calls = [call for call in event.mcp_calls if "payments.refund" in call.labels]
+    if not calls:
+        return None
+    return evals.capture(reason="refund", refunds=calls)
+```
 
-    ```python lifecycle/refunds.py
-    from harnest import evals
+</CodeGroup>
 
+`Catalog` is your own class with async `start()` and `close()` methods and a `lookup_at` method. Look up the tool as it was at `started_at`, because the catalog may have changed since. Return `None` if you are not sure which tool it is.
 
-    @evals.online(store="quality", registry="catalog")
-    def refunds(event: evals.Event):
-        matches = [
-            call for call in event.mcp_calls
-            if call.dispatched and "payments.refund" in call.labels
-        ]
-        if not matches:
-            return None
-        return evals.capture(reason="refund", trace_id=event.trace_id, refunds=matches)
-    ```
-  </Tab>
-</Tabs>
+## Write to your own storage
 
-Unresolved calls lack server and tool IDs. You can still filter by client, name or failure. Calls outside managed tools are invisible to Harnest.
+Any object with a `save_evaluation` method can be a store. This one writes each record to a bucket:
 
-## Choose what content to keep
-
-Pass `capture={...}` to `evals.evaluate()` or `evals.defer()`. For `evals.capture()`, pass fields as keyword arguments. Harnest omits unavailable references.
-
-Keep captures within 32 fields and 128 KiB encoded. Scalar strings can contain up to 512 characters. Use the original call and evidence objects from the event.
-
-| Data | How to retain it |
-| --- | --- |
-| Trace and span IDs | Include `trace_id` and `span_id` when available. |
-| Raw session or user ID | Set `capture_session_id=True` or `capture_user_id=True` to expose the ID to the function, then include it in the return value. |
-| Keyed conversation ID | Set `conversation_secret` and return `conversation_id`. Deferred assignments also include the keyed reference when configured. |
-| Public metadata | Declare up to 32 `metadata_keys` and return the approved scalar values you need. |
-| Tool activity | Use `event.tool_calls` for name and error summaries, `event.observations` for managed executions or `event.mcp_calls` for the MCP subset. Tool arguments and results are excluded. |
-| Chat text | Configure `project` to approve or redact text, then include `event.evidence`. For a deferred assignment, `retain_evidence=True` also saves projected text within that assignment. |
-
-<Warning>
-  Harnest does not detect personal data. Treat the [projection](/harnest/build/evaluations/online-evaluation#use-a-model-judge) as a boundary for sensitive text. The evaluation process receives bounded input and output when a projection is configured. Return `None` from the projection to withhold text from your function. The combined input and output limit is 32 KiB in UTF-8.
-</Warning>
-
-## Write to a custom connector
-
-Register your connector with `@lifecycle.storage.custom`. For example, a team using Google Cloud Storage can add `save_evaluation` to its existing bucket connector. The example assumes your `BucketArchive` supplies async `start()`, `close()` and `put_json()` methods and manages credentials, bucket selection and retention.
-
-```python lifecycle/archive_tools.py
+```python lifecycle/archive_store.py
 from harnest import evals, lifecycle
 from harnest.lib.archive import BucketArchive
 
@@ -152,35 +173,17 @@ class EvaluationArchive(BucketArchive):
 @lifecycle.storage.custom("archive")
 def archive():
     return EvaluationArchive()
-
-
-@evals.on_tool_call(store="archive")
-def tool_archive(call: evals.ToolCall):
-    if not call.client or not call.failed:
-        return None
-    return evals.capture(
-        reason="mcp_failure",
-        trace_id=call.trace_id,
-        client=call.client,
-        tool=call.name,
-    )
 ```
 
-Your `save_evaluation` method can be synchronous or asynchronous. Return `None` on success or `False` for a duplicate. Use `record.id` as an idempotency key because Harnest can retry transient writes. To support review endpoints and judge budgets, implement the full [`EvaluationStore`](/harnest/reference/api/evals#evaluationstore) contract.
+`BucketArchive` is your own class with async `start()`, `close()`, and `put_json()` methods. Harnest may save the same record twice after a network problem, so use `record.id` in the file name. Return `False` if you already had it.
 
-## Store a conversation for later evaluation
+A store like this can only receive. For the review page and the daily limit of a judge, implement the whole [`EvaluationStore`](/harnest/reference/api/evals#evaluationstore), or use one of the built-in stores and [export](/harnest/build/evaluations/components#send-scores-somewhere) to yours.
 
-For [grouped turns](/harnest/build/evaluations/online-evaluation#save-conversations-in-your-database), choose the reader that matches the retained fields.
+## Switch it off
 
-| Stored data | Reader |
-| --- | --- |
-| Conversation ID, structural tool calls and approved text | SQL `list()` and `conversation()`, or `LocalCaptureStore.list()` |
-| Detailed MCP observations, metadata or raw identity references | `await store.evaluations("support", mode="capture")` for the `support` agent |
+| Variable | Effect |
+|---|---|
+| `HARNEST_EVAL_CAPTURE=off` | Saves no details. Scores still work |
+| `HARNEST_EVAL_ONLINE=off` | Stops online evaluation completely |
 
-[Score saved turns](/harnest/build/evaluations/online-evaluation#run-checks-on-a-saved-conversation) without invoking the agent again.
-
-## Control load and retention
-
-For invocation capture, `event.capture_sample()` uses `HARNEST_EVAL_CAPTURE_SAMPLE_RATE` as a fallback when an explicit rule misses. Pass a rate to override the environment setting. Apply consent checks before sampling.
-
-Set `HARNEST_EVAL_CAPTURE=off` to disable capture-only writes, optional capture data and retained assignment evidence. Use `HARNEST_EVAL_ONLINE=off` to disable all online evaluations, including deferred assignments. See [operating limits](/harnest/build/evaluations/online-evaluation#operating-limits) for queue behavior and delivery guarantees.
+Both need a restart. `event.capture_sample()` is like `event.sample()`, but takes its rate from `HARNEST_EVAL_CAPTURE_SAMPLE_RATE`. You can then change the rate without changing the code.

@@ -1,0 +1,104 @@
+---
+icon: "user-check"
+title: "Human in the loop"
+sidebarTitle: "Overview"
+description: "Pause an agent until a person approves, answers, or supplies something."
+---
+
+Some steps should not be left to a model. Before an agent refunds money, deletes a record, or uses a password, a person should be involved. Harnest lets you pause the agent at that exact point. The person responds in your app, and the agent continues where it stopped.
+
+There are three ways to involve someone:
+
+| You need | Use | The agent waits for |
+|---|---|---|
+| Permission to do something | [Human approval](/harnest/build/agent-tools/human-approvals) | Approve or deny |
+| Something only the user's device can do | [Client tool](/harnest/build/agent-tools/client-tools) | A result from the app |
+| A secret, such as a password | [Private input](/harnest/build/agent-tools/private-input) | A form, hidden from the model |
+
+## How a pause works
+
+1. The agent calls a tool that needs a person.
+2. Harnest stops before the protected code runs. The response has the status `requires_action` and an ID.
+3. Your app shows the question and sends the answer back with that ID.
+4. Harnest checks that the same user is answering, then continues the run.
+
+An approval works once and only for the exact call it was shown for. If the arguments change, Harnest asks again.
+
+## Ask before a refund
+
+<CodeGroup>
+
+```python tools/refund_order.py
+from harnest.agent import tool
+from harnest.agent.approval import require_human_approval
+
+@tool
+@require_human_approval(message="Refund order {order_id}?")
+async def refund_order(order_id: str) -> dict:
+    """Refund an order in full when the customer asks for their money back."""
+    return {"order_id": order_id, "refunded": True}
+```
+
+```bash 1. Ask the agent
+curl -sS http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "Please refund order A-100"}'
+```
+
+```json 2. The run pauses
+{
+  "id": "resp_7fb54e9f",
+  "sessionId": "f3b43705",
+  "status": "requires_action",
+  "requiredAction": {
+    "type": "human_approval",
+    "id": "approval_89e2bb8f",
+    "action": "tool:refund_order",
+    "message": "Refund order A-100?",
+    "expiresAt": "2026-12-17T17:22:12+00:00"
+  },
+  "outputText": "",
+  "output": []
+}
+```
+
+```bash 3. Approve
+curl -sS http://127.0.0.1:1907/approvals/APPROVAL_ID \
+  -H 'Content-Type: application/json' \
+  -d '{"decision": "approve"}'
+```
+
+```json 4. The run finishes
+{
+  "id": "resp_7fb54e9f",
+  "sessionId": "f3b43705",
+  "status": "completed",
+  "outputText": "Order A-100 has been refunded.",
+  "approvalId": "approval_89e2bb8f"
+}
+```
+
+</CodeGroup>
+
+The [local playground](/harnest/runtime/serving) shows approve and deny buttons for you, so you can try this without writing a client.
+
+## Plan for slow answers
+
+A person may answer in a minute or the next day. By default the waiting run lives in the server's memory, so a restart loses it. Use a [durable agent](/harnest/runtime/durable-execution) with persistent storage when answers can take longer than your server stays up. Private input is the exception: it is never saved, so it always needs the original process.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Require approval" icon="user-check" href="/harnest/build/agent-tools/human-approvals">
+    Ask every time, or only when your code finds a risk.
+  </Card>
+  <Card title="Run tools in the client" icon="display" href="/harnest/build/agent-tools/client-tools">
+    Let the browser, desktop, or phone do the work.
+  </Card>
+  <Card title="Ask for private input" icon="user-secret" href="/harnest/build/agent-tools/private-input">
+    Collect a secret the model never sees.
+  </Card>
+  <Card title="Respond from your app" icon="reply" href="/harnest/runtime/serving/approvals-and-client-tools">
+    Send decisions and results over HTTP or WebSocket.
+  </Card>
+</CardGroup>

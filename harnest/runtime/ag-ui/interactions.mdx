@@ -1,25 +1,46 @@
 ---
 icon: "hand"
-title: "Handle AG-UI interactions"
-sidebarTitle: "Interactions"
-description: "Resume approvals and browser tools, and recover the status of external waits."
+title: "Ask the user"
+sidebarTitle: "Approvals and browser tools"
+description: "Show an approval, run a tool in the browser, or collect private input, and then let the agent continue."
 ---
 
-An agent can pause for a human decision or a frontend tool result. Harnest ends that transport run and keeps the original invocation waiting. Your client supplies the result in a new run on the same `threadId`.
+Sometimes the agent cannot go on alone. It needs a yes, or something that only the browser can do. AG-UI handles this in the same way each time: the run ends, your app does its part, and a **new run on the same thread** brings the answer. The agent then continues where it stopped.
 
-Pending interactions block new user input. Harnest validates the authenticated user, thread ownership, expiry, and one-time delivery before resuming. Repeated or unmatched submissions are rejected without repeating the action.
+CopilotKit does this for you with `useInterrupt` and `useFrontendTool`. See the [React guide](/harnest/runtime/ag-ui/copilotkit). The rest of this page shows what happens underneath, for your own client.
 
-## Human approval
+## Ask for approval
 
-When an agent requests approval, Harnest emits state and message snapshots, then `RUN_FINISHED` with an interrupt outcome. Show the decision in your UI and send a response for every open interrupt:
+The agent side is a [tool that needs approval](/harnest/build/agent-tools/human-approvals). The run ends with the question in `outcome.interrupts`:
 
-```json
+<CodeGroup>
+
+```json RUN_FINISHED
 {
-  "threadId": "your-thread",
-  "runId": "next-run",
+  "type": "RUN_FINISHED",
+  "threadId": "t1",
+  "runId": "r1",
+  "outcome": {
+    "type": "interrupt",
+    "interrupts": [
+      {
+        "id": "approval_ca69736d14b44be0ad54b087948e5d8d",
+        "reason": "confirmation",
+        "message": "Refund this order?",
+        "expiresAt": "2026-12-17T19:59:24+00:00"
+      }
+    ]
+  }
+}
+```
+
+```json Your answer
+{
+  "threadId": "t1",
+  "runId": "r2",
   "resume": [
     {
-      "interruptId": "approval_id_from_the_interrupt",
+      "interruptId": "approval_ca69736d14b44be0ad54b087948e5d8d",
       "status": "resolved",
       "payload": {"approved": true}
     }
@@ -27,67 +48,127 @@ When an agent requests approval, Harnest emits state and message snapshots, then
 }
 ```
 
-| Decision | Response |
-| --- | --- |
-| Approve | `status: "resolved"` with `payload: {"approved": true}` |
-| Decline | `status: "resolved"` with `payload: {"approved": false}` |
-| Abandon | `status: "cancelled"`, omitting `payload` |
+```js Complete client
+import { HttpAgent } from '@ag-ui/client';
 
-Argument edits are not accepted. Changed arguments require a new approval. See [Human approvals](/harnest/build/agent-tools/human-approvals) for requesting a decision from agent code.
+const agent = new HttpAgent({
+  url: process.env.AGENT_URL ?? 'http://127.0.0.1:1907/agui',
+  threadId: crypto.randomUUID(),
+});
+const askUser = async message => { console.log('ASK', message); return true; };
 
-## Browser tools
+let interrupts = [];
+const handlers = {
+  onRunStartedEvent: () => { interrupts = []; },
+  onRunFinishedEvent: ({ event }) => { interrupts = event.outcome?.interrupts ?? []; },
+  onTextMessageContentEvent: ({ event }) => process.stdout.write(event.delta),
+};
 
-Declare a capability with [`@client_tool`](/harnest/build/agent-tools/client-tools) in your Harnest agent and register its handler in the frontend. Harnest emits the tool call and finishes the transport run without an interrupt outcome, allowing the frontend handler to execute automatically.
+agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: 'Refund order A-100.' });
+await agent.runAgent({}, handlers);
 
-Append a standard AG-UI tool message to the current history and send it in a new run on the same thread. The appended message has this shape:
-
-```json
-{
-  "id": "tool-result-1",
-  "role": "tool",
-  "toolCallId": "tool_call_id_from_the_event",
-  "content": "{\"color\":\"violet\"}"
+while (interrupts.length) {
+  const resume = [];
+  for (const interrupt of interrupts) {
+    const approved = await askUser(interrupt.message);
+    resume.push({ interruptId: interrupt.id, status: 'resolved', payload: { approved } });
+  }
+  await agent.runAgent({ resume }, handlers);
 }
 ```
 
-`content` must be a string. Harnest decodes JSON strings before validating the tool's output contract and resuming the original invocation. Keep the current message history and state in the request so snapshots retain the conversation.
+</CodeGroup>
 
-The optional `CUSTOM` event named `harnest.client_tool` also supplies a request ID. Custom clients can submit that ID as `resume[].interruptId`, with `status: "resolved"` and the tool output in `payload`.
+Replace `askUser` with your own dialog. There can be several questions, and after an answer the agent may ask another, so the client uses a loop. Answer all open questions in one request.
 
-## Private client input
+| The user | Send | What happens |
+|---|---|---|
+| Says yes | `"payload": {"approved": true}` | The tool runs, and the answer follows |
+| Says no | `"payload": {"approved": false}` | The run ends with `RUN_ERROR` and "approval was denied" |
+| Closes the dialog | `"status": "cancelled"`, without `payload` | The same as no |
 
-[`@client_input`](/harnest/build/agent-tools/client-tools#private-client-input) ends the run with an interrupt whose `reason` is `private_input`. Its `responseSchema` describes the private form, and `metadata.harnest.privateInput` is `true`.
+A "no" arrives as an error, although nothing is broken. Check for it and show a friendly sentence. The tool did not run.
 
-Render a private form and submit its value only in `resume[].payload`:
+Each question can be answered once and expires at `expiresAt`. The user cannot change the tool's arguments. If they want a different refund, they say so in a new message.
 
-```json
+## Run a tool in the browser
+
+The agent side is a [`@client_tool`](/harnest/build/agent-tools/client-tools). The run ends after the tool call, without an `outcome`. Run the function, add its result to the messages, and start a new run:
+
+```js
+import { HttpAgent } from '@ag-ui/client';
+
+const agent = new HttpAgent({
+  url: process.env.AGENT_URL ?? 'http://127.0.0.1:1907/agui',
+  threadId: crypto.randomUUID(),
+});
+
+const browserTools = {
+  open_order: ({ order_id }) => { console.log('OPEN', order_id); return 'opened'; },
+};
+
+const handlers = {
+  onTextMessageContentEvent: ({ event }) => process.stdout.write(event.delta),
+};
+
+async function run() {
+  await agent.runAgent({}, handlers);
+  const last = agent.messages.at(-1);
+  const calls = (last?.toolCalls ?? []).filter(call => call.function.name in browserTools);
+  if (!calls.length) return;
+
+  for (const call of calls) {
+    const result = browserTools[call.function.name](JSON.parse(call.function.arguments));
+    agent.addMessage({
+      id: crypto.randomUUID(),
+      role: 'tool',
+      toolCallId: call.id,
+      content: JSON.stringify(result),
+    });
+  }
+  await run();
+}
+
+agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: 'Show me order A-100.' });
+await run();
+```
+
+The result must be text, so turn objects into JSON. Harnest turns them back before the agent sees them.
+
+A function in the browser can be changed by the user. Use browser tools for things like opening a page, reading the selected text, or choosing a file. Do not trust one to say that something was paid.
+
+## Ask for something private
+
+With [`@client_input`](/harnest/build/agent-tools/private-input), the user types something that the model must never see, such as a one-time code. It looks like an approval, with `"reason": "private_input"`. `responseSchema` describes the fields of the form.
+
+```json Your answer
 {
-  "threadId": "your-thread",
-  "runId": "private-input-resume",
+  "threadId": "t1",
+  "runId": "r2",
   "resume": [
     {
       "interruptId": "client_tool_id_from_the_interrupt",
       "status": "resolved",
-      "payload": {"token": "value-entered-in-the-private-form"}
+      "payload": {"code": "493021"}
     }
   ]
 }
 ```
 
-Omit `messages` and `state` from this resume. Harnest rejects private resumes containing either non-empty field, because transcript messages and state can be echoed in AG-UI snapshots. Do not append the value as a tool message or register this interaction as an automatic frontend tool result. Clear the form value after submission and exclude it from client logging and analytics.
+Send **only** `resume`. Harnest refuses the request if it also contains `messages` or `state`, because those can be sent back to the browser and saved. Clear the form afterwards, and keep the value out of your logs and analytics.
 
-Harnest delivers the value once to the trusted application handler. The handler must return `None`; only its separately declared response can become a model tool result. Cancellation uses `status: "cancelled"` without a payload. If the serving process restarts, begin a new interaction instead of replaying private input.
+## Wait for slow work
 
-## External waits
+If a tool waits for a [job that takes a long time](/harnest/runtime/durable-execution), the run ends with `"result": {"status": "in_progress"}`, and a `CUSTOM` event called `harnest.external_wait` gives you the response ID. Ask for the result from time to time:
 
-An external wait emits `CUSTOM` named `harnest.external_wait`, then ends the transport run with `result.status: "in_progress"`. Poll the supplied response ID using the same session and authenticated user:
-
-```http
-GET /responses/{responseId}?sessionId=...
+```bash
+curl http://127.0.0.1:1907/responses/RESPONSE_ID?sessionId=THREAD_ID
 ```
 
-Continue until the response completes or fails. See [Response status and recovery](/harnest/runtime/serving/neutral-api#response-status-and-recovery) and [Durable execution](/harnest/runtime/durable-execution) for storage and recovery behavior.
+The session ID is the `threadId`. See [check on a response](/harnest/runtime/serving/neutral-api#check-the-status-first).
 
-## Serving-process lifetime
+## More than one server
 
-Send AG-UI interrupt resumes to the process that issued them. After a restart, use the [neutral response API](/harnest/runtime/serving/approvals-and-client-tools#recover-a-response) for recoverable actions. Private input always requires a new interaction.
+An open question lives in the memory of the server that asked it. If you run several servers, send all requests of a thread to the same one. Most load balancers call this a sticky session.
+
+If that server restarts, the question is lost, and the user must ask again. [Durable agents](/harnest/runtime/serving/approvals-and-client-tools#recover-a-response) can keep approvals through a restart, but you then answer them with the HTTP API. Private input is never kept.

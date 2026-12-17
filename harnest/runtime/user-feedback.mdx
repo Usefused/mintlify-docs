@@ -1,0 +1,100 @@
+---
+icon: "thumbs-up"
+title: "User feedback"
+sidebarTitle: "Overview"
+description: "Let people rate answers, and use what they tell you."
+---
+
+Scores and metrics tell you whether an agent follows your rules. Only the people who use it can tell you whether an answer helped. Harnest can ask for a rating after each answer, with an optional reason and comment, and gives you an inbox to review them.
+
+You already have it. Run `harnest serve .`, ask the agent something in the playground, and use the thumbs below the answer. Select the same thumb again to take the vote back.
+
+## Set up feedback for production
+
+Two files are enough: one describes the form, and one says where votes are kept.
+
+<CodeGroup>
+
+```python lifecycle/feedback.py
+from harnest import lifecycle
+from harnest.feedback import Feedback, Reason
+
+@lifecycle.feedback.configure
+def feedback() -> Feedback:
+    return Feedback(
+        store="votes",
+        prompt="Did this resolve your issue?",
+        positive_label="Yes",
+        negative_label="No",
+        positive_reasons=(),
+        negative_reasons=(
+            Reason("inaccurate", "The answer was incorrect"),
+            Reason("incomplete", "I still need help"),
+        ),
+        require_reason_on_negative=True,
+        allow_comments=True,
+        max_comment_length=500,
+    )
+```
+
+```python lifecycle/votes.py
+import os
+
+from harnest import lifecycle
+from harnest.feedback import PostgresFeedbackStore
+
+@lifecycle.storage.custom("votes")
+def votes() -> PostgresFeedbackStore:
+    return PostgresFeedbackStore(os.environ["FEEDBACK_DATABASE_URL"])
+```
+
+```python One server: lifecycle/votes.py
+from harnest import lifecycle
+from harnest.feedback import SQLiteFeedbackStore
+
+@lifecycle.storage.custom("votes")
+def votes() -> SQLiteFeedbackStore:
+    return SQLiteFeedbackStore("/var/lib/support/feedback.sqlite3")
+```
+
+</CodeGroup>
+
+`store="votes"` must match the name in `@lifecycle.storage.custom("votes")`.
+
+You also need [authentication](/harnest/runtime/authentication-and-credentials) in production. Harnest uses it to make sure people can only rate their own answers.
+
+## Design the form
+
+Ask for a reason only when the answer was bad. A reason is what makes a vote useful: "incomplete" tells you where to look, while a thumb down alone does not. Keep the list short, and change the labels, not the codes, so old and new votes stay comparable.
+
+Comments and suggested corrections are off by default, because people may type personal information. Turn them on with `allow_comments` and `allow_corrections`. See [every `Feedback` option](/harnest/reference/api/feedback#feedback).
+
+To switch feedback off, set `enabled=False`. To hide it in the playground but keep the API, set `playground=False`.
+
+## What Harnest keeps
+
+Harnest saves the vote, the reason, any comment, and a reference to the answer. It does not copy the question or the answer. Votes are deleted 30 days after the answer. Change this with `retention_days`.
+
+| Where you run | Default storage |
+|---|---|
+| `harnest serve` on your machine | A SQLite file in `~/.harnest/feedback/` |
+| Production | None. You must set `store` |
+
+PostgreSQL tables are created on first start. If your database role may not create tables, let an administrator create them, then set `setup_schema=False`.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Review feedback" icon="inbox" href="/harnest/runtime/user-feedback/review">
+    Read votes and turn bad answers into tests.
+  </Card>
+  <Card title="Add it to your app" icon="display" href="/harnest/runtime/user-feedback/client">
+    Show the form in your own interface.
+  </Card>
+  <Card title="React to votes" icon="bolt" href="/harnest/runtime/user-feedback/hooks">
+    Check votes, or open a ticket after a bad one.
+  </Card>
+  <Card title="Feedback API" icon="code" href="/harnest/reference/api/feedback">
+    Classes, stores, and hooks.
+  </Card>
+</CardGroup>

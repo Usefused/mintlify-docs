@@ -2,33 +2,167 @@
 icon: "clipboard-check"
 title: "Evaluations"
 sidebarTitle: "Overview"
-description: "Score production traffic, review saved turns or test a new build against an offline suite."
+description: "Find out whether your agent gives good answers, before and after you ship."
 ---
 
-## Choose an evaluation
+Ordinary tests check that code returns the right value. An agent can word the same correct answer in a hundred ways, and a small prompt change can break something you did not touch. Evaluations score the agent's behavior instead: did it call the right tool, did it answer the question, did it stay within its rules?
 
-| Goal | Start with |
-| --- | --- |
-| Score responses and managed tool calls as they finish | [Online evaluation](/harnest/build/evaluations/online-evaluation) |
-| Send versioned checks to your evaluator | [Deferred assignments](/harnest/build/evaluations/online-evaluation#assign-metrics-for-your-own-evaluator) |
-| Retain selected evidence and MCP activity | [Production capture](/harnest/build/evaluations/production-capture) |
-| Try a new metric without repeating tool actions | [Score saved turns](/harnest/build/evaluations/online-evaluation#run-checks-on-a-saved-conversation) |
-| Test a new build in CI | [Author an eval set](/harnest/build/evaluations/eval-sets-and-configuration) and [run the suite](/harnest/build/evaluations/run-and-inspect-results) |
-| Generate follow-up turns | [Simulations](/harnest/build/evaluations/simulations-and-live-evaluation) |
+Harnest has two kinds. They use different data, and most teams end up using both.
 
-For offline suites, [compare built-in metrics](/harnest/build/evaluations/metrics) or [write a custom scorer](/harnest/build/evaluations/create-custom-evals). To share checks across routing and evaluation, [define a judge](/harnest/build/models-and-libraries/typed-decisions/judges). [Evaluation packages](/harnest/build/evaluations/components) can supply judges, runners and exporters.
+| | Offline evaluation | Online evaluation |
+|---|---|---|
+| **When** | Before you release | While real people use the agent |
+| **Input** | Questions you write | Real conversations |
+| **Answers** | "Did my change break anything?" | "How is the agent doing right now?" |
+| **Runs in** | Your laptop or CI | The server, after the reply is sent |
+| **Start with** | [Write an eval set](/harnest/build/evaluations/eval-sets-and-configuration) | [Score production replies](/harnest/build/evaluations/online-evaluation) |
+
+Start offline with five to ten questions that matter. Add online evaluation when the agent has users. When a real conversation goes wrong, [save it as an offline case](/harnest/build/evaluations/online-evaluation/saved-conversations#build-a-regression-case), so it cannot go wrong again unnoticed.
+
+## Test before you release
+
+An eval set is a list of questions with the answers or tool calls you expect. A config file says how to score them.
+
+<CodeGroup>
+
+```json tests/evals/city-facts.evalset.json
+{
+  "eval_set_id": "city-facts",
+  "name": "City fact answers",
+  "description": "Checks a verified answer and a context-dependent follow-up.",
+  "eval_cases": [
+    {
+      "evalId": "verify_paris",
+      "conversation": [
+        {
+          "userContent": {
+            "role": "user",
+            "parts": [{"text": "Use get_city_fact to verify Paris's country and one landmark."}]
+          },
+          "finalResponse": {
+            "role": "model",
+            "parts": [{"text": "Paris is the capital of France, and its verified landmark is the Eiffel Tower."}]
+          },
+          "intermediateData": {
+            "toolUses": [
+              {"name": "get_city_fact", "args": {"city": "Paris"}}
+            ],
+            "toolResponses": []
+          }
+        },
+        {
+          "userContent": {
+            "role": "user",
+            "parts": [{"text": "Which country is it the capital of? Do not call the tool again."}]
+          },
+          "finalResponse": {
+            "role": "model",
+            "parts": [{"text": "It is the capital of France."}]
+          },
+          "intermediateData": {
+            "toolUses": [],
+            "toolResponses": []
+          }
+        }
+      ],
+      "sessionInput": {
+        "appName": "city_facts",
+        "userId": "eval-user",
+        "state": {}
+      }
+    }
+  ]
+}
+```
+
+```json tests/evals/test_config.json
+{
+  "criteria": {
+    "tool_trajectory_avg_score": 1.0,
+    "response_match_score": 0.6
+  }
+}
+```
+
+```bash Run it
+harnest test . --evals
+```
+
+</CodeGroup>
+
+`tool_trajectory_avg_score` checks that the agent called the expected tools. `response_match_score` compares the wording with your reference answer. See [all metrics](/harnest/build/evaluations/metrics).
+
+You can also save a good conversation from the playground. Select **Save as eval** below the reply.
+
+## Score real replies
+
+An online evaluation is a function that looks at each finished reply and decides what to do with it. Scoring runs after the user has their answer, so it adds no delay.
+
+<CodeGroup>
+
+```python lifecycle/quality.py
+from harnest import evals
+
+@evals.online(store="quality", version="1", revision="support-v1")
+def support_quality(event: evals.Event):
+    """Check every refund, and one in ten of everything else."""
+    if event.used_tool("refund_order"):
+        return evals.evaluate(metrics=["completed", "tool_success"], reason="refund")
+    if event.sample(0.1):
+        return evals.evaluate(metrics=["completed"], reason="sample")
+    return None
+```
+
+```python lifecycle/quality_store.py
+from harnest import lifecycle
+from harnest.evals import SQLiteEvalStore
+
+@lifecycle.storage.custom("quality")
+def quality():
+    """Keep scores in one file. Use PostgresEvalStore for several servers."""
+    return SQLiteEvalStore("/var/lib/support/quality.db", namespace="support-prod")
+```
+
+</CodeGroup>
+
+`completed` and `tool_success` are built in and cost nothing. To judge whether an answer was *good*, add [a model judge](/harnest/build/evaluations/online-evaluation/judges-and-results).
+
+By default, Harnest does not store what people wrote. Scores are saved without the text. You choose what may be read by a judge or kept for review.
+
+## Find the right page
+
+<CardGroup cols={2}>
+  <Card title="Write an eval set" icon="list-ol" href="/harnest/build/evaluations/eval-sets-and-configuration">
+    Create cases and choose how strictly to score them.
+  </Card>
+  <Card title="Run and compare" icon="play" href="/harnest/build/evaluations/run-and-inspect-results">
+    Run suites in the CLI, the playground, or CI.
+  </Card>
+  <Card title="Score production replies" icon="wave-square" href="/harnest/build/evaluations/online-evaluation">
+    Choose which real turns to check.
+  </Card>
+  <Card title="Write a custom metric" icon="ruler" href="/harnest/build/evaluations/custom-metrics">
+    Turn a business rule into a score.
+  </Card>
+  <Card title="Simulate a user" icon="masks-theater" href="/harnest/build/evaluations/simulations-and-live-evaluation">
+    Let a model play the customer for several turns.
+  </Card>
+  <Card title="Capture conversations" icon="floppy-disk" href="/harnest/build/evaluations/production-capture">
+    Save selected details for later review.
+  </Card>
+</CardGroup>
 
 ## Framework support
 
-ADK and LangGraph agents run in their own frameworks and share the ADK offline evaluation format.
+ADK and LangGraph use the same eval files and commands.
 
 | Capability | ADK | LangGraph |
 |---|---:|---:|
-| Static text conversations | Yes | Yes |
-| Text conversation scenarios | Yes | Yes |
-| Built-in and custom ADK metrics | Yes | Yes |
-| Multi-turn session continuity | Yes | Yes |
-| Multimodal eval input or audio simulation | Yes | No |
-| `liveModelConfig` bidirectional inference | Yes | No |
+| Text conversations | Yes | Yes |
+| Simulated users | Yes | Yes |
+| Built-in and custom metrics | Yes | Yes |
+| Several turns in one session | Yes | Yes |
+| Images, audio, or files in eval input | Yes | No |
+| Live audio evaluation (`liveModelConfig`) | Yes | No |
 
-Review tool trajectories after switching frameworks. Use [smoke tests](/harnest/build/testing-and-compilation#smoke-tests) for LangGraph media or bidirectional behavior.
+After you switch frameworks, check your expected tool calls. The two frameworks can call the same tools in a different order. For media on LangGraph, use [smoke tests](/harnest/build/testing-and-compilation#smoke-tests).

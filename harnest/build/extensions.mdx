@@ -2,84 +2,141 @@
 icon: "puzzle-piece"
 title: "Harnest Extensions"
 sidebarTitle: "Overview"
-description: "Package reusable Python SDK wrappers, tools, skills, MCP servers, lifecycle policies, storage, or sandboxes that run inside an agent."
+description: "Package an integration once and use it in every agent that needs it."
 ---
 
-A **Harnest Extension** is a folder (`extensions/<name>/`) containing `extension.yaml`, `extension.py`, and optional Python dependencies or contributed resources. It runs inside the agent process and shares the agent's Python environment.
+Your first agent talks to the stock system: it opens a connection, checks the API key, and offers a tool. Then a second team wants the same thing. Copying the files works until someone fixes a bug in only one of the copies.
 
-```text
-extensions/warehouse/
-  extension.yaml     # identity, entrypoint, capabilities, and contributed folders
-  extension.py       # Extension singleton (and optional start/stop + request context)
-  pyproject.toml     # optional SDK dependencies (merged into harnest-runtime.lock)
-  tools/             # optional managed Agent Tools
-  lifecycle/         # optional hooks, policies, storage, or HTTP routes
-```
+A Harnest Extension is that integration in one folder. It can hold a client for another system, tools that use it, skills that explain it, and rules that apply to every tool call. You install the folder into an agent, and the agent gains all of it.
 
-## Official extensions
+An extension is Python code that runs inside your agent. It starts when the agent starts and stops when the agent stops, so it is a good place to keep a connection open.
 
-Use [Threadify](/harnest/build/extensions/official/threadify) for shared business workflows and event subscriptions. Harnest includes [MCP clients](/harnest/build/mcp-client) and a [local OpenAPI bridge](/harnest/build/openapi-mcp).
+## When to use one
 
-## Source examples
-
-These examples live in the Harnest repository. Review the source before installing a copy and maintain any changes in your agent.
-
-| Example | Directory in a Harnest checkout | When to use it |
-| --- | --- | --- |
-| Docker | `examples/extensions/docker` | Run code in a [named sandbox](/harnest/build/sandboxing). |
-| Hatchet | `examples/extensions/hatchet` | Connect to an existing Hatchet worker. Harnest handles [durable execution](/harnest/runtime/durable-execution) on its own. |
-| RAG | `examples/rag-agent/extensions/rag` | Index and retrieve documents with memory or PostgreSQL. |
-
-For example, run these commands from a Harnest checkout to copy the RAG implementation to another agent.
-
-```bash
-harnest extensions install ./examples/rag-agent/extensions/rag --project my-agent
-harnest env sync my-agent
-```
-
-## Ways to add an extension
-
-```bash
-# 1. Install from PyPI (short slug or full harnest-extension-* name)
-harnest extensions install warehouse
-harnest env sync .
-
-# 2. Install from a local directory
-harnest extensions install ../warehouse
-harnest env sync .
-
-# 3. Scaffold a new extension inside your agent
-harnest extensions init warehouse
-```
-
-Platform teams can also auto-attach extensions to every compiled agent without copying files into agent repos by listing them under `extensions:` in a [Harnest Pack](/harnest/build/project-packs/capabilities#enforce-policies-with-pack-owned-extensions).
-
-## Choose the right boundary
-
-| Need | Use |
+| You want to | Use |
 |---|---|
-| Portable skills and declarative `mcp.json` (no Python code) | [Agent Plugin](/harnest/build/agent-plugins) |
-| Reusable Python SDK wrapper, tools, policies, storage, HTTP routes, or sandbox provider | **Harnest Extension** |
-| One-off hooks or storage for a single agent | Root `lifecycle/` folder |
-| Enforce an extension automatically across every company agent | Pack-owned extension in [`pack.yaml`](/harnest/build/project-packs/capabilities#enforce-policies-with-pack-owned-extensions) |
+| Add a tool or a hook to one agent | The agent's own `tools/` and `lifecycle/` folders |
+| Share an integration between agents | **An extension** |
+| Share skills and MCP servers, with no Python code | An [agent plugin](/harnest/build/agent-plugins), which also works outside Harnest |
+| Apply company rules to every agent, without asking each team to install them | An extension inside a [pack](/harnest/build/project-packs/capabilities) |
 
-<Warning>
-Extensions share the agent's Python interpreter, event loop, and dependency lock (`harnest-runtime.lock`). They do not run in separate virtual environments.
-</Warning>
+Start without an extension. Move code into one when a second agent needs it.
+
+## Example: a stock service
+
+This extension connects to a stock service and gives the agent a tool to check it.
+
+<CodeGroup>
+
+```yaml extensions/stock/extension.yaml
+apiVersion: harnest.dev/v1alpha1
+kind: Extension
+metadata:
+  name: stock
+  version: 0.1.0
+contributes:
+  tools:
+    - tools
+capabilities:
+  - content.tools
+```
+
+```python extensions/stock/extension.py
+import os
+
+import httpx
+
+from harnest.extensions import Extension
+
+
+class StockExtension(Extension):
+    """Keeps one connection to the stock service open while the agent runs."""
+
+    def __init__(self) -> None:
+        self._client = None
+
+    async def start(self, context) -> None:
+        self._client = httpx.AsyncClient(
+            base_url=os.environ["STOCK_API_URL"],
+            headers={"Authorization": f"Bearer {os.environ['STOCK_API_KEY']}"},
+        )
+
+    async def stop(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+
+    async def count(self, sku: str) -> int:
+        response = await self._client.get(f"/items/{sku}")
+        response.raise_for_status()
+        return response.json()["in_stock"]
+
+
+extension = StockExtension()
+```
+
+```python extensions/stock/tools/check_stock.py
+from harnest.agent import tool
+from harnest.extensions.stock import extension as stock
+
+
+@tool
+async def check_stock(sku: str) -> str:
+    """Say how many of an item are in stock."""
+    return f"{await stock.count(sku)} in stock"
+```
+
+```toml extensions/stock/pyproject.toml
+[project]
+name = "harnest-extension-stock"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.27"]
+
+[tool.uv]
+package = false
+```
+
+</CodeGroup>
+
+- `extension.yaml` names the extension and lists what it adds. Harnest reads it before it runs any of your code.
+- `extension.py` holds the connection. Harnest calls `start` once when the server starts and `stop` once when it shuts down. The file must end with a variable called `extension`.
+- `tools/check_stock.py` is an ordinary [Agent Tool](/harnest/build/agent-tools/server-tools). The agent can call it as soon as the extension is installed.
+- `pyproject.toml` lists the Python packages that the extension needs. Harnest installs them with the agent's own.
+
+The agent's code can also call `stock.count(...)` directly. See [use an extension](/harnest/build/extensions/use#call-it-from-your-own-code).
+
+## What to know before you build one
+
+- **Nothing is picked up by folder name.** Each folder you add must be listed under `contributes`. Harnest stops with an error if it finds a `tools` or `skills` folder that the manifest does not mention.
+- **It shares everything with the agent.** There is one Python process and one set of installed packages. An extension is not a sandbox, so read the code of any extension you did not write.
+- **Names must be unique.** If the agent and the extension both define a tool called `check_stock`, compiling fails.
+
+## Extensions you can start from
+
+| Extension | What it adds | Where it is |
+|---|---|---|
+| [Threadify](/harnest/build/extensions/official/threadify) | Shared business workflows and notifications | `official-extensions/threadify` |
+| Docker | Containers for [sandboxed code](/harnest/build/sandboxing) | `examples/extensions/docker` |
+| RAG | Document search with memory or PostgreSQL | `examples/rag-agent/extensions/rag` |
+| Hatchet | Jobs on an existing Hatchet worker | `examples/extensions/hatchet` |
+
+The folders are in the Harnest repository. The last three are examples: copy one, read it, and maintain your copy.
+
+For MCP servers and OpenAPI services you do not need an extension. Harnest has [MCP clients](/harnest/build/mcp-client) and an [OpenAPI bridge](/harnest/build/openapi-mcp) built in.
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Use an extension" icon="plug" href="/harnest/build/extensions/use">
-    Search, install, and call an extension from tools or helper code.
+    Find one, install it, and call it.
   </Card>
   <Card title="Create an extension" icon="plus" href="/harnest/build/extensions/create">
-    Build a minimal extension, then add SDK lifecycle, typed context, and dependencies.
+    Build the stock example step by step and share it.
   </Card>
-  <Card title="Manifest (extension.yaml)" icon="file-code" href="/harnest/build/extensions/manifest">
-    Complete `extension.yaml` example, fields, and every capability flag.
+  <Card title="Startup, hooks, and requests" icon="arrows-rotate" href="/harnest/build/extensions/lifecycle">
+    Add rules, know who is asking, and record changes.
   </Card>
-  <Card title="Lifecycle & auditing" icon="arrows-rotate" href="/harnest/build/extensions/lifecycle">
-    Startup/shutdown order, lifecycle hooks, and OTEL mutation auditing.
+  <Card title="extension.yaml reference" icon="file-code" href="/harnest/build/extensions/manifest">
+    Every field and every capability.
   </Card>
 </CardGroup>

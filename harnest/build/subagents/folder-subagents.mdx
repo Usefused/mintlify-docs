@@ -1,49 +1,76 @@
 ---
-icon: "folder-tree"
-title: "Folder-owned SubAgents"
-sidebarTitle: "Folder-owned"
-description: "Give a SubAgent its own instructions, tools, MCP connections, skills, and sandbox."
+icon: "folder"
+title: "A SubAgent with its own tools"
+sidebarTitle: "SubAgents with tools"
+description: "Give a specialist tools, skills, and servers that no other agent can use."
 ---
 
-A folder SubAgent is a separate composition boundary.
+A billing specialist needs a tool for refunds. The main agent should not have it, because everyone talks to the main agent, and you want refunds to go through one careful specialist. Give the SubAgent a folder, and put the tool inside.
 
-```text
-subagents/researcher/
-├── agent.py
-├── instructions.md
-├── tools/
-├── mcp/
-├── skills/
-├── sandbox/
-└── subagents/       ADK-only recursive discovery
+<CodeGroup>
+
+```python subagents/billing/agent.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+
+billing = Agent(
+    name="billing",
+    model=LiteLLMModel.from_openai_environment(),
+    description="Answers questions about invoices and makes refunds.",
+)
 ```
 
-## Ownership properties
+```markdown subagents/billing/instructions.md
+You handle questions about money.
 
-| Resource | Child can own it? | Inherited from parent? |
-|---|---:|---:|
-| `instructions.md` | Yes | No |
-| `tools/` | Yes | No |
-| `mcp/` | Yes | No |
-| `skills/` | Yes | No |
-| [`sandbox/`](/harnest/build/sandboxing) | Yes, additional local names | Ancestor names are available; permissions are not inherited |
-| Agent `agent-plugins/` or Harnest `extensions/` | No | No |
-| `lifecycle/` | No | Root-owned |
-| `models/` and `lib/` | No | Root namespace |
+Look up the order before you make a refund.
+Always say the amount and the currency.
+```
 
-The child's private capabilities are not exposed to the parent merely because the directory is nested.
+```python subagents/billing/tools/refund_order.py
+from harnest.agent import tool
+from harnest.agent.approval import require_human_approval
 
-Each SubAgent must declare its own [`Agent(sandboxes=[...])`](/harnest/reference/api/agent#agent) assignments. Its tools can then call [`context.sandboxes["<name>"].execute(code)`](/harnest/reference/api/context#sandboxhandle) or `aexecute(code)`. Child-local names cannot duplicate ancestor names.
 
-## Discovery rules
+@tool
+@require_human_approval(message="Refund this order?")
+def refund_order(order_id: str) -> str:
+    """Refund an order."""
+    return f"Refunded {order_id}"
+```
 
-| Rule | Result |
+```text Folder
+subagents/
+  billing/
+    agent.py
+    instructions.md
+    tools/
+      refund_order.py
+```
+
+</CodeGroup>
+
+The folder, the variable in `agent.py`, and `name` must be the same: `billing`.
+
+Only the billing agent has `refund_order`. The main agent cannot call it, even if a user asks it to. It can only hand the question over.
+
+## What can be in the folder
+
+| In the folder | Who has it |
 |---|---|
-| `agent.py` export matches the folder name | Stable SubAgent identity |
-| Supported child folders are discovered by location | Sandbox names additionally require explicit per-agent assignment |
-| Unsupported root-only folder is populated | Compilation fails |
-| Parent references the child | Harnest wires the composition |
+| `instructions.md`, `tools/`, `mcp/`, `skills/` | Only this SubAgent |
+| `sandbox/` | This SubAgent. It may also use sandboxes of the agents above it, if it lists them in `sandboxes=[...]` |
+| `subagents/` | More specialists under this one. Only on ADK |
 
-<Card title="Framework behavior" icon="code-branch" href="/harnest/build/subagents/framework-behavior">
-  Check recursive discovery and portable graph behavior before choosing the layout.
-</Card>
+Some things exist only once, in the root of the project, for all agents: `lifecycle/`, `models/`, `lib/`, `extensions/`, and `agent-plugins/`. If you put one of them in a SubAgent's folder, compiling fails. Import shared code as `harnest.lib` from anywhere.
+
+Your [hooks](/harnest/runtime/lifecycle) apply to SubAgents too. A rule such as "no tool may delete data" covers `refund_order` without any extra work.
+
+<CardGroup cols={2}>
+  <Card title="Framework behavior" icon="code-branch" href="/harnest/build/subagents/framework-behavior">
+    How ADK and LangGraph connect SubAgents.
+  </Card>
+  <Card title="Start one from code" icon="bolt" href="/harnest/build/subagents/runtime-subagents">
+    For specialists that you only know during a request.
+  </Card>
+</CardGroup>

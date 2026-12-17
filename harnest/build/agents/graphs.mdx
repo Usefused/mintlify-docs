@@ -1,0 +1,124 @@
+---
+icon: "diagram-project"
+title: "Graphs"
+sidebarTitle: "Graphs"
+description: "Control the order of work with nodes and edges."
+---
+
+Use a graph when your code should decide what happens next. An agent chooses its own path, which is flexible but not predictable. A graph always follows the edges you draw. That makes it a good fit for processes with fixed steps, such as "clean the request, send it to the right specialist, then finish".
+
+A graph has two parts:
+
+- **Nodes** do the work. A node can be a Python function, an agent, or another graph.
+- **Edges** say which node runs next. An edge can have a `route`, so it is followed only when the previous node picks that route.
+
+The same graph runs on ADK and LangGraph.
+
+## Route a request
+
+This graph sends order questions to a specialist and everything else to a general agent.
+
+<CodeGroup>
+
+```python agent.py
+from harnest.graph import START, Edge, Event, Graph
+
+def classify(request: str) -> Event:
+    """Choose a route without calling a model."""
+    route = "order" if "order" in request.lower() else "general"
+    return Event(output=request, route=route)
+
+root_agent = Graph(
+    name="support_flow",
+    nodes={
+        "classify": classify,
+        "orders": "order_specialist",
+        "general": "general_support",
+    },
+    edges=(
+        Edge(START, "classify"),
+        Edge("classify", "orders", route="order"),
+        Edge("classify", "general", route="general"),
+    ),
+)
+```
+
+```python subagents/order_specialist.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+
+order_specialist = Agent(
+    name="order_specialist",
+    model=LiteLLMModel.from_openai_environment(),
+    instruction="Answer questions about orders. Ask for the order ID if it is missing.",
+)
+```
+
+```python subagents/general_support.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+
+general_support = Agent(
+    name="general_support",
+    model=LiteLLMModel.from_openai_environment(),
+    instruction="Answer general questions about the shop in two or three sentences.",
+)
+```
+
+</CodeGroup>
+
+`"order_specialist"` is a string because it names a [SubAgent](/harnest/build/subagents) in the `subagents/` folder. You can also pass an `Agent` object directly.
+
+## Return more than a value
+
+A function node can return a plain value, which becomes the input of the next node. Return an [`Event`](/harnest/reference/api/graph#event) when you need more:
+
+| Field | What it does |
+|---|---|
+| `output` | Passes a value to the next node |
+| `route` | Chooses which edge to follow |
+| `message` | Sends text to the user |
+| `state_delta` | Saves values that later nodes can read |
+
+See [node event fields](/harnest/reference/api/graph#node-event-fields) for the exact rules.
+
+## Wait for parallel work
+
+When several edges leave a node without routes, the branches run in parallel. Add a [`Join`](/harnest/reference/api/graph#join) to wait for all of them before you continue.
+
+Save each branch's result with `state_delta`, then read them all from the state. Add a second parameter called `context` to a function to receive it.
+
+```python agent.py
+from harnest.graph import START, Edge, Event, Graph, GraphContext, Join
+
+def prices(request: str) -> Event:
+    return Event(state_delta={"prices": "Prices checked"})
+
+def stock(request: str) -> Event:
+    return Event(state_delta={"stock": "Stock checked"})
+
+def finish(_, context: GraphContext) -> Event:
+    return Event(message=f"{context.state['prices']}. {context.state['stock']}.")
+
+root_agent = Graph(
+    name="product_check",
+    nodes={"prices": prices, "stock": stock, "both": Join(), "finish": finish},
+    edges=(
+        Edge(START, "prices"),
+        Edge(START, "stock"),
+        Edge("prices", "both"),
+        Edge("stock", "both"),
+        Edge("both", "finish"),
+    ),
+)
+```
+
+<Warning>
+  Do not rely on the value a node receives after a `Join`. ADK passes a dictionary with the output of every branch. LangGraph passes the output of only one branch. State works the same on both.
+</Warning>
+
+## Catch mistakes early
+
+Harnest checks the graph when it compiles the project. It rejects edges to nodes that do not exist, duplicate edges, and nodes nothing leads to. Run `harnest test .` to see these errors before you serve the agent.
+
+To make a graph continue from the same node after a crash, replace `Graph` with [`durable.Graph`](/harnest/runtime/durable-execution#choose-what-to-recover).

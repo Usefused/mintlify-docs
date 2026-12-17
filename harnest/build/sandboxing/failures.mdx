@@ -1,0 +1,80 @@
+---
+icon: "triangle-exclamation"
+title: "When code in a sandbox fails"
+sidebarTitle: "Failures and cleanup"
+description: "Tell a broken program from a broken sandbox, and help the agent to try again."
+---
+
+Two different things can go wrong:
+
+- **The code fails.** It has a mistake, or runs too long. This is normal when a model writes code. You get a result that says so, and the agent can often fix it.
+- **The sandbox fails.** Docker is not running, or the service is down. Harnest raises an error. The agent cannot fix this.
+
+## Example
+
+```python tools/run_analysis.py
+from harnest import context
+from harnest.agent import tool
+from harnest.sandbox import SandboxExecutionError, SandboxStatus
+
+
+@tool
+async def run_analysis(code: str) -> str:
+    """Run Python code and return what it prints."""
+    try:
+        result = await context.sandboxes["calculations"].aexecute(code)
+    except SandboxExecutionError:
+        return "The sandbox is not available. Do not try again. Tell the user."
+
+    if result.status is SandboxStatus.SUCCEEDED:
+        return result.stdout
+    if result.status is SandboxStatus.TIMED_OUT:
+        return "The code took too long. Use less data or a faster method."
+    if result.status is SandboxStatus.OUTPUT_LIMIT_EXCEEDED:
+        return "The code printed too much. Print only the result."
+    return f"The code failed. Fix it and try again.\n\n{result.stderr[-2000:]}"
+```
+
+Tell the model what to do next. "Fix it and try again" with the error message works well. Without "do not try again", it may call a broken sandbox ten times.
+
+Look at `status`, and not at `stderr`. A program can print warnings and still succeed.
+
+<Note>
+  Here, the model writes the code. Often it is safer if your tool writes it and the model gives only the data, as in the [first example](/harnest/build/sandboxing).
+</Note>
+
+## What can happen
+
+| What you see | What it means | What to do |
+|---|---|---|
+| `status` is `failed` | The program ended with an error | Give `stderr` to the model |
+| `status` is `timed_out` | It ran longer than `timeout_seconds` | Let the model simplify it. Raise the limit only if the work needs it |
+| `status` is `output_limit_exceeded` | It printed too much | Print less |
+| `SandboxExecutionError` | The sandbox itself does not work | Check that Docker runs, and that the image exists and has Python |
+| `ContextResourceError` | This agent may not use the sandbox | Add the name to its `sandboxes` list |
+| `ContextUnavailableError` | The request is over | Get `context.sandboxes[...]` inside the tool. Do not keep it in a variable for later |
+
+After a timeout or too much output, the container is thrown away. The next call gets a new one, without the files of the last.
+
+If the user cancels, the code is stopped too. Code that has not started yet never starts.
+
+The text of `SandboxExecutionError` contains no details, because it may reach the user. You find them in the logs of Docker or your provider. Do not write the generated code into your own logs. It can contain the user's data.
+
+## Clean up in a provider
+
+This part is only for people who [write a provider](/harnest/build/sandboxing/providers).
+
+When a request is cancelled, you still have to remove the container. But calls for a cancelled request are refused. `control.cleanup` gives you a few seconds in which you may finish:
+
+```python
+from harnest.sandbox import control
+
+
+def remove(client, container_id: str) -> None:
+    with control.cleanup(timeout_seconds=5) as cleanup:
+        client.remove(container_id, timeout=cleanup.remaining())
+```
+
+Pass the time that remains to each call, because Harnest cannot interrupt it. If removing fails, remember the ID and try again before you start a new container for the same user. Otherwise the old one may still be running.
+
+For a step with a shorter limit inside `execute`, use [`control.execute(timeout_seconds=...)`](/harnest/reference/api/sandbox#control-execute).

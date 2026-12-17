@@ -2,131 +2,74 @@
 icon: "diagram-project"
 title: "Architecture"
 sidebarTitle: "Architecture"
-description: "Understand how Harnest turns agent source into a framework-specific, portable server."
+description: "What happens between your files and an answer."
 ---
 
-Harnest validates your source, lowers it to ADK or LangGraph, and serves it through one neutral runtime.
+You do not need this page to build an agent. Read it if you want to know what Harnest does with your files, or if you need to explain it to someone else.
 
-## The path from source to server
+## From files to a server
 
-```text
-agent source → validate → compile for ADK or LangGraph → artifact → neutral server
+```mermaid
+flowchart LR
+  A[Your files] --> B[Check]
+  B --> C[Build for ADK<br/>or LangGraph]
+  C --> D[Compiled agent]
+  D --> E[Server]
+  E --> F[Your app]
 ```
 
-| Stage | Input | Output |
-|---|---|---|
-| Plan | `orchestrator.py` | Deployment plan JSON |
-| Discover | Agent directories | Validated resources and source digest |
-| Compile | Source plus framework selection | Self-contained artifact under `.harnest/` |
-| Serve | Compiled artifact plus `server.yaml` | HTTP, SSE, WebSocket, and playground surfaces |
-| Deploy | Deployment plan plus artifact | Fused-managed process |
+1. **Check.** Harnest reads the folders and looks at what is in them. A wrong name, a missing description, or a setting that does not exist stops it here, and not in front of a user.
+2. **Build.** It turns your agent, tools, and SubAgents into objects of ADK or LangGraph.
+3. **Compiled agent.** The result is a folder or a file with your code, the generated parts, and a list of versions. `harnest serve` does this too, in `.harnest/`.
+4. **Server.** It answers HTTP requests in the same way for both frameworks.
 
-<Note>
-  `orchestrator.py` is trusted project code. Rendering a plan imports it. In CI, you can inspect or store the JSON plan before deployment.
-</Note>
+## What happens with a message
 
-## Ownership
-
-| Owner | What it controls |
-|---|---|
-| Your source | Agent behavior and capabilities |
-| `config.yaml` | Framework, mode, entrypoint, runtime environment, and optional `server` overrides |
-| `harnest-deployment.yaml` | Workload resource limits, replicas, backing services, and deployment environment |
-| Compiled `server.yaml` | Generated operational copy of bind, limits, timeout, concurrency, and playground settings |
-| Compiler | Validation, adapters, manifest, digest, and launchers |
-| Runtime | Sessions, checkpoints, auth, telemetry, and transports |
-| Deployment engine | Process lifecycle and deployment environment |
-
-Treat `.harnest/` as generated output. Commit your source, `harnest.lock`, and
-`harnest-runtime.lock`; regenerate artifacts when the source, Harnest release,
-or selected framework changes.
-
-## Framework boundary
-
-The framework choice is explicit:
-
-```yaml
-spec:
-  entrypoint: agent:root_agent
-  framework:
-    name: adk          # adk | langgraph
-    mode: managed      # managed | advanced
+```mermaid
+sequenceDiagram
+  participant App as Your app
+  participant S as Server
+  participant A as Agent
+  participant T as Tool
+  App->>S: POST /responses
+  S->>S: Who is this? Load the conversation
+  S->>A: Message
+  A->>T: Call, after hooks and approval
+  T-->>A: Result
+  A-->>S: Answer
+  S->>S: Save the conversation
+  S-->>App: Answer
 ```
 
-| Mode | Harnest owns | You own |
-|---|---|---|
-| Managed | Discovery, wiring, framework adapters, and portable runtime behavior | Agent intent and portable source |
-| Advanced | Validation, packaging, and neutral serving | Native framework graph, middleware, state, and framework-specific behavior |
+Only one answer at a time is written for each conversation. Two messages at once cannot mix up its history.
 
-The manifest records the framework, mode, versions, and source digest. The runtime rejects mismatches.
+## Who does what
 
-<Card title="Compare ADK and LangGraph" icon="arrows-left-right" href="/harnest/runtime/adk-and-langgraph">
-  See what moves between frameworks unchanged and what remains framework-specific.
-</Card>
-
-## Filesystem composition
-
-Harnest uses location to discover capabilities. Public filenames define Python resource identity; Agent Plugins use the `name` in `plugin.json`.
-
-| Source | Discovered as |
+| | Does |
 |---|---|
-| `agent.py` | Root agent or graph |
-| `tools/*.py` | Agent Tools |
-| `tasks/*.py` | Queued application tasks |
-| `cron/*.py` | Fixed schedules and dynamic targets |
-| `subagents/` | SubAgents |
-| `mcp/*.py` | MCP connections |
-| `agent-plugins/<folder>/plugin.json` | Agent Plugins 1.0 packages with optional skills and MCP servers |
-| `extensions/<name>/extension.yaml` | Same-process Harnest Extensions |
-| `skills/` | Agent Skills |
-| `lifecycle/**/*.py` | Lifecycle hooks, providers and [online evaluations](/harnest/build/evaluations/online-evaluation) |
-| `models/` | Pydantic contracts |
-| `lib/` | Shared Python |
-| `tests/unit/`, `tests/smoke/`, `tests/evals/` | Unit tests, smoke tests and offline suites |
+| **You** | Instructions, tools, rules, and the choice of model and storage |
+| **Harnest** | Finding your files, building, sessions, sign-in, approvals, background work, traces, and the API |
+| **ADK or LangGraph** | The loop between the model and the tools |
+| **Your platform** | HTTPS, restarting, scaling, and running the database |
 
-Optional directories may be absent. Invalid or duplicate authored resources fail compilation. Portable Agent Plugins use component-level diagnostics so a bad skill or MCP entry does not disable valid siblings.
+In [advanced mode](/harnest/runtime/adk-and-langgraph#advanced-mode), you also do what is in the third row, and part of the second.
 
-## Runtime boundary
+## What is safe by default
 
-The neutral runtime keeps common product behavior consistent across ADK and LangGraph.
-
-| Concern | Neutral behavior |
+| | Why |
 |---|---|
-| Identity | One agent card and stable route set |
-| Sessions | User-scoped session state and transcript |
-| Execution | JSON responses, polling, SSE and live WebSockets |
-| Runtime SubAgents | Private sessions, up to three nested levels and [independent recovery](/harnest/build/subagents/runtime-subagents#recover-a-runtime-subagent) |
-| Tools | Server tools, client-hosted tools, MCP tools, and approvals |
-| Storage | Sessions, checkpoints, named assets, and domain repositories |
-| Security | Request principal and invocation-scoped credentials |
-| Observability | Structured logs, traces, and privacy-safe audit events |
+| The server listens only on your own computer | Nobody reaches it by accident |
+| Settings that do not exist are errors | A typing mistake does not switch off something important |
+| Logs and traces do not contain messages, tool data, or keys | They are often visible to more people than the conversations |
+| Requests, pages, and answers have a maximum size | One caller cannot use up the server |
+| Each approval is for one action of one user | A "yes" cannot be used again for something else |
+| Every read and write includes the user | Nobody can open another person's conversation |
 
-Use neutral routes for portable behavior. Native routes remain framework-owned.
+## Files that Harnest writes
 
-## Deployment plan
-
-Deployment execution requires the process opt-in `HARNEST_ENABLE_DEPLOYMENT=true`; it is disabled by default. See [Enable deployment](/harnest/runtime/serving/provisioning#enable-deployment). Rendering a plan remains available without the flag.
-
-An orchestrator selects agent folders and deployment settings. The Go engine receives the JSON plan, compiles each agent, and starts its artifact.
-
-The digest covers agent-owned inputs. A pre-rendered plan lets CI inspect the deployment without executing authored Python later.
-
-## Safety defaults
-
-| Default | Why it exists |
+| | |
 |---|---|
-| Local-only server bind | Avoid accidental network exposure |
-| Strict schemas and unknown-field rejection | Catch configuration drift early |
-| Redacted diagnostics | Keep secrets and payloads out of errors |
-| Bounded requests and pagination | Limit memory and transport abuse |
-| Explicit approval suspension | Bind approval to one operation. Protect earlier writes with [recorded steps](/harnest/runtime/durable-execution#record-work-and-wait-for-a-signal) |
-| Content-free runtime telemetry | Keep prompts, responses, credentials, and raw identifiers out of default traces |
+| `.harnest/` | Installed packages and compiled agents. You can delete it at any time, except `.harnest/provisioner/` if you use [deployments](/harnest/runtime/serving/provisioning) |
+| `*.lock` | Exact versions. [Commit them](/harnest/build/project-configuration#lock-files) |
 
-<CardGroup cols={2}>
-  <Card title="Build an agent" icon="diagram-project" href="/harnest/build/agent-concepts">
-    Follow each source concept from authoring to discovery.
-  </Card>
-  <Card title="Serve an agent" icon="server" href="/harnest/runtime/serving">
-    See the neutral API and production boundary.
-  </Card>
-</CardGroup>
+The compiled agent contains a manifest with the framework, the versions, and a checksum of your files. If they do not match what is installed, it does not start.

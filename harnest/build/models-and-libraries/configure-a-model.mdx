@@ -2,18 +2,38 @@
 icon: "microchip"
 title: "Configure a model"
 sidebarTitle: "Configure a model"
-description: "Choose an OpenAI-compatible model and endpoint, then supply credentials for local development, CI, deployment, and evaluations."
+description: "Connect your agent to a model: a hosted one, one behind a company gateway, or one on your own computer."
 ---
 
-Generated agents, eval judges, and text simulators use an OpenAI-compatible API. Choose your own endpoint and model; all calls inherit the Harnest command’s environment.
+A new Harnest agent does not have a model yet. You choose one by giving its name, its address, and, if needed, a key.
 
-| Variable | Purpose | Default |
-|---|---|---|
-| `OPENAI_MODEL` | Model ID served by your endpoint, including any namespace | Required; no default |
-| `OPENAI_BASE_URL` | OpenAI-compatible API URL, including the API prefix (commonly `/v1`) | Required; no default |
-| `OPENAI_API_KEY` | Optional credential for a protected endpoint | None |
+By default, Harnest talks to models in the OpenAI format. Most providers and gateways understand it, and so do tools for running models on your own computer, such as Ollama. You can also use a provider's own format.
 
-Use the shared helper in managed ADK or LangGraph agents:
+## Connect a model
+
+The agent reads three settings:
+
+<CodeGroup>
+
+```bash OpenAI
+export OPENAI_BASE_URL=https://api.openai.com/v1
+export OPENAI_MODEL=your-model
+export OPENAI_API_KEY=your-key
+harnest serve .
+```
+
+```bash Company gateway
+export OPENAI_BASE_URL=https://models.example.com/v1
+export OPENAI_MODEL=team/your-model
+export OPENAI_API_KEY=your-key
+harnest serve .
+```
+
+```bash Ollama on your computer
+export OPENAI_BASE_URL=http://localhost:11434/v1
+export OPENAI_MODEL=qwen3
+harnest serve .
+```
 
 ```python agent.py
 from harnest.agent import Agent
@@ -25,80 +45,99 @@ root_agent = Agent(
 )
 ```
 
-Before calling the model, export `OPENAI_MODEL` and `OPENAI_BASE_URL` in the shell that runs Harnest, or replace the example values in `config.yaml`. For local commands, exported settings take precedence over the two generated example values. Explicit project values take precedence over shell settings. If a configured URL reports a connection error, check that the process running Harnest can reach the model server and that the URL includes its API base path. Select a tool-capable model for agents that use Agent Tools. Compilation and offline tests do not contact this endpoint.
+</CodeGroup>
 
-For a local Ollama server, set `OPENAI_BASE_URL=http://localhost:11434/v1` and `OPENAI_MODEL` to the installed model ID.
+| Setting | What it is |
+|---|---|
+| `OPENAI_MODEL` | The name of the model, exactly as your provider writes it |
+| `OPENAI_BASE_URL` | The address, with the version at the end. This is usually `/v1` |
+| `OPENAI_API_KEY` | The key. Leave it out if the model does not need one |
 
-After configuring the model and endpoint, run from your agent folder:
+If the agent has tools, choose a model that can call tools. Not all small models can.
 
-```bash Local agent and evals
-harnest test . --evals
-```
+Compiling and unit tests do not call the model, so you can do both before you have a key.
 
-Set non-secret model configuration in `spec.environment` or the process environment. `spec.environment` takes precedence. Harnest neither loads nor packages `.env` files; use your CI secret store for credentials.
+## Put the settings in the project
 
-For a protected endpoint, export `OPENAI_API_KEY` before the command or inject it through the deployment engine. If omitted, Harnest sends the non-secret `not-required` SDK placeholder; this does not grant access to a protected server.
-
-<Warning>
-  Never put a credential value in `spec.environment`, agent source, or `tests/evals/test_config.json`. Those files are authored configuration and can be copied into artifacts or source control.
-</Warning>
-
-For a protected deployment endpoint, map the optional credential variable to an opaque secret reference:
+The name and the address are not secret. Write them in `config.yaml`, so that your colleagues do not have to set them:
 
 ```yaml config.yaml
 spec:
   environment:
     OPENAI_MODEL: your-model
-    OPENAI_BASE_URL: https://models.example.invalid/v1
+    OPENAI_BASE_URL: https://models.example.com/v1
+```
+
+Values in `config.yaml` win over the ones in your terminal. There is one exception: the example values that a new project contains. If you did not change them, your terminal wins.
+
+<Warning>
+  Never write a key in `config.yaml`, in the agent's code, or in an evaluation file. They are copied into the deployed agent and into Git. Harnest does not read `.env` files.
+</Warning>
+
+For a deployment, refer to the key in your secret store. The [deployment](/harnest/reference/deployment-configuration) fills it in:
+
+```yaml config.yaml
+spec:
   secrets:
     - environmentVariable: OPENAI_API_KEY
       secretRef: projects/example/secrets/model-api-key/latest
 ```
 
-The deployment engine injects `secretRef` as `OPENAI_API_KEY`. Local commands require the variable in their process environment. Use an endpoint reachable from the deployed agent.
+## Use another provider
 
-## Use explicit model configuration
+`LiteLLMModel` supports many providers through [LiteLLM](https://docs.litellm.ai/docs/providers). Write `provider/model`, and set the provider's own key:
 
-You can also configure the compatible protocol directly:
+<CodeGroup>
 
-```python
-import os
+```python agent.py
+from harnest.agent import Agent
 from harnest.model import LiteLLMModel
 
-model = LiteLLMModel(
-    "openai/team/your-model",
-    api_base="https://models.example.invalid/v1",
-    api_key=os.getenv("OPENAI_API_KEY") or "not-required",
+root_agent = Agent(
+    name="support",
+    model=LiteLLMModel("anthropic/claude-sonnet-5-5"),
 )
 ```
 
-The helper adds the `openai/` prefix: `team/your-model` becomes `openai/team/your-model`. Explicit `api_base` and `api_key` override environment values. For other providers, use [`LiteLLMModel("provider/model", ...)`](/harnest/reference/api/model#litellmmodel) with that provider’s configuration.
+```bash Terminal
+export ANTHROPIC_API_KEY=your-key
+```
 
-## Reuse an agent's model client
+</CodeGroup>
 
-Compatible eval judges and text simulators reuse your `LiteLLMModel` transport, including lifecycle-owned clients, API URLs, credentials, TLS options, and headers. Generation settings remain independent.
+To set everything in code, for example when two agents in one project use different gateways:
 
-Choosing a transport does not change the eval model ID. For example, an explicitly configured `openai/my-judge-model` can use an agent's custom OpenAI-compatible gateway while still requesting `my-judge-model`.
+```python agent.py
+import os
 
-| Available agent transports | Eval behavior |
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+
+root_agent = Agent(
+    name="support",
+    model=LiteLLMModel(
+        "openai/team/your-model",
+        api_base="https://models.example.com/v1",
+        api_key=os.getenv("SUPPORT_MODEL_KEY"),
+    ),
+)
+```
+
+`openai/` means "use the OpenAI format". What follows is the name that the gateway expects. `from_openai_environment()` adds this prefix for you.
+
+## Models for evaluations
+
+[Evaluations](/harnest/build/evaluations) can use more models: one that judges the answers, and one that plays the user. If you do not name them, they use `OPENAI_MODEL`.
+
+If you name another one, such as `openai/my-judge-model`, Harnest looks at your agent's connections. If one of them goes to the same provider, it is reused, with its address, its key, and its certificates. If there are two that could fit, Harnest stops with an "ambiguous" error. Give the evaluation the full name of a model that your agent uses, or remove one of the two.
+
+A model of another provider needs that provider's key. `OPENAI_API_KEY` does not work for Google's evaluation service. See [Google's evaluation service](/harnest/build/evaluations/metrics#use-googles-evaluation-service).
+
+## When it does not work
+
+| What you see | What to check |
 |---|---|
-| Exactly one binding for the eval's complete model ID | Reuse that exact binding, even when other same-provider bindings exist |
-| No exact match, but exactly one binding with the same provider prefix | Reuse that provider's transport with the selected eval model ID |
-| Multiple exact matches, or multiple same-provider matches without an exact match | Fail with an ambiguous-transport error instead of choosing a client |
-| No compatible binding | Use the eval model provider's normal configuration and credentials |
-
-Managed ADK and LangGraph expose these bindings automatically. Advanced ADK can expose Harnest-created bindings through its agent structure; clients hidden in advanced LangGraph closures are not discoverable.
-
-Borrowed clients retain their existing owner. Playground evaluations leave serving clients open; CLI evaluations close their own resources.
-
-## Shared judges
-
-Define [reusable judges](/harnest/build/models-and-libraries/typed-decisions/judges) in any module under `lib/` or in an installed Python package. `Judge(rubric="Rate completeness")` reads the same OpenAI-compatible configuration as `LiteLLMModel.from_openai_environment()`. Pass `model="team/fast"` to either constructor to select a different model on that endpoint. Credentials and endpoint settings are captured when you create the object.
-
-## Eval model overrides and native services
-
-Omitted judge and text-simulator model IDs use `OPENAI_MODEL`, `OPENAI_BASE_URL`, and optional `OPENAI_API_KEY`. Explicit IDs override them and use their selected provider’s credentials. For example, `judgeModel: "gemini-2.5-flash"` selects native Gemini.
-
-Vertex Gen AI evaluation metrics are a separate Google service, not calls to the configured judge model. The ADK evaluation facade uses `GOOGLE_API_KEY` when set. Otherwise, set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` and make Application Default Credentials available. The `cloud_tts` audio simulator also uses Application Default Credentials and treats `GOOGLE_CLOUD_PROJECT` as its quota project when present.
-
-`OPENAI_API_KEY` does not authenticate these native Google services. Keep model and metric selection in source or `test_config.json`; keep every credential in the process environment or deployment secret mapping.
+| A connection error | Can the computer that runs Harnest reach the address? Inside a container, `localhost` is the container itself |
+| `404` | Does the address end in `/v1`? Is the model's name right? |
+| `401` | Is `OPENAI_API_KEY` set in the terminal where you run Harnest? Without it, Harnest sends the word `not-required` |
+| The agent never uses its tools | Can the model call tools? |

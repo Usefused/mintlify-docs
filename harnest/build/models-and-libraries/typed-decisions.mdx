@@ -2,148 +2,291 @@
 icon: "code-branch"
 title: "Typed decisions"
 sidebarTitle: "Overview"
-description: "Give agents typed judgments with custom providers, explicit routing rules, and offline tests."
+description: "Ask a model a question with a fixed set of answers, and let your code act on the result."
 ---
 
-Define what your agent needs to decide, choose a provider, and handle the result in code. The same API works in ADK and LangGraph.
+Often your code needs a small judgment, not a paragraph. Which team should get this ticket? Is this draft ready to send? If you ask in a normal prompt, you get text back: "I think this is probably about billing." Then you have to guess what that means.
 
-| Question | Returns | Use for |
-|---|---|---|
-| [`Choice`](/harnest/reference/api/decisions#choice) | One allowed option | Routing and classification |
-| [`Score`](/harnest/reference/api/decisions#score) | A position on your ordered rubric | Relevance and quality |
-| [`Predicate`](/harnest/reference/api/decisions#predicate) | Probability that a statement is true | Grounding and readiness |
+A typed decision asks one question and allows only the answers you listed. You get a value that your code can use in an `if`. If the model gives something else, or does not answer, your code takes the safe path that you chose.
 
-<CardGroup cols={2}>
-  <Card title="Reusable judges" icon="scale-balanced" href="/harnest/build/models-and-libraries/typed-decisions/judges">
-    Share the configured gateway or an existing decision provider across routing and evaluation.
-  </Card>
-  <Card title="Use Jev" icon="bolt" href="/harnest/build/models-and-libraries/typed-decisions/jev">
-    Connect a live decision model with the TypeSafe SDK.
-  </Card>
-  <Card title="Provider reference" icon="code" href="/harnest/build/models-and-libraries/typed-decisions/providers">
-    Bring your own model and configure policies or failures.
-  </Card>
-</CardGroup>
+## When to use it
 
-## Try it offline
+| You want to | Use |
+|---|---|
+| Choose between fixed answers, with your code in control | **A typed decision** |
+| Let the agent decide for itself what to do next | A normal [agent with tools](/harnest/build/agents-and-graphs) |
+| Get several fields out of a text | [Structured output](/harnest/build/agents/structured-output) |
+| Decide something that a rule can decide | An `if`. It is free and always right |
 
-This quickstart returns a fixed billing answer so you can test the wiring without credentials.
+## Example: send a ticket to the right team
 
-<Steps>
-  <Step title="Define the decision and routes">
-    Keep the questions independent of the provider. Change `version` when you change the question or answer space.
+The model answers one question. The graph does the rest.
+
+<CodeGroup>
 
 ```python lib/triage.py
 from harnest.decisions import (
-    Choice, ChoicePolicy, DecisionAction, DecisionDefinition, DecisionOutcome,
+    Choice,
+    ChoicePolicy,
+    DecisionAction,
+    DecisionBinding,
+    DecisionDefinition,
+    DecisionOutcome,
+    Decisions,
 )
+from harnest.judges import Judge
+
+ASK_A_PERSON = DecisionOutcome(DecisionAction.REVIEW)
 
 TRIAGE = DecisionDefinition(
-    name="support_route",
+    name="triage",
     version="1",
-    questions=(Choice(
-        name="department",
-        instructions="Which team should handle the customer message in `ticket`?",
-        options={
-            "billing": "Charges and invoices",
-            "support": "Product help",
-            "other": "Anything else or insufficient information",
-        },
-    ),),
+    questions=(
+        Choice(
+            name="team",
+            instructions="Which team should handle the customer message in `ticket`?",
+            options={
+                "billing": "Charges, refunds, and invoices",
+                "support": "Help with using the product",
+                "other": "Anything else, or not clear",
+            },
+        ),
+    ),
 )
 
 ROUTING = ChoicePolicy(
-    question="department",
+    question="team",
     routes={
-        "billing": DecisionOutcome(DecisionAction.ROUTE, "billing_agent"),
-        "support": DecisionOutcome(DecisionAction.ROUTE, "support_agent"),
-        "other": DecisionOutcome(DecisionAction.REVIEW),
+        "billing": DecisionOutcome(DecisionAction.ROUTE, "billing"),
+        "support": DecisionOutcome(DecisionAction.ROUTE, "support"),
+        "other": ASK_A_PERSON,
     },
-    minimum_confidence=0.8,
+)
+
+DECISIONS = Decisions(
+    providers={"model": Judge(timeout_seconds=5)},
+    bindings=(DecisionBinding(TRIAGE, "model", ROUTING, on_error=ASK_A_PERSON),),
+)
+```
+
+```python agent.py
+from harnest.decisions import DecisionAction
+from harnest.graph import START, Edge, Event, Graph
+from harnest.lib.triage import DECISIONS
+
+
+async def classify(ticket: str) -> Event:
+    result = await DECISIONS.evaluate("triage", {"ticket": ticket})
+    outcome = result.outcome
+    route = outcome.route if outcome.action is DecisionAction.ROUTE else "person"
+    return Event(output=ticket, route=route)
+
+
+def billing(ticket: str) -> Event:
+    return Event(message="The billing team will look at this charge.")
+
+
+def support(ticket: str) -> Event:
+    return Event(message="Let's solve this together.")
+
+
+def person(ticket: str) -> Event:
+    return Event(message="A colleague will read your message.")
+
+
+root_agent = Graph(
+    name="helpdesk",
+    nodes={"classify": classify, "billing": billing, "support": support, "person": person},
+    edges=(
+        Edge(START, "classify"),
+        Edge("classify", "billing", route="billing"),
+        Edge("classify", "support", route="support"),
+        Edge("classify", "person", route="person"),
+    ),
+)
+```
+
+```python tests/unit/test_triage.py
+import asyncio
+
+import pytest
+
+from harnest.decisions import (
+    ChoiceResult,
+    DecisionBinding,
+    DecisionCapabilities,
+    DecisionResponse,
+    Decisions,
+    FixtureDecisionProvider,
+    QuestionKind,
+)
+from harnest.lib.triage import ROUTING, TRIAGE
+
+
+def decide(team: str):
+    """Run the policy with a fixed answer instead of a model."""
+    provider = FixtureDecisionProvider(
+        {("triage", "1"): DecisionResponse({"team": ChoiceResult(team)})},
+        capabilities=DecisionCapabilities(frozenset({QuestionKind.CHOICE})),
+    )
+    decisions = Decisions(
+        providers={"fixed": provider},
+        bindings=(DecisionBinding(TRIAGE, "fixed", ROUTING),),
+    )
+    return asyncio.run(decisions.evaluate("triage", {"ticket": "anything"})).outcome
+
+
+@pytest.mark.parametrize("team, route", [("billing", "billing"), ("other", None)])
+def test_routes(team, route):
+    assert decide(team).route == route
+```
+
+</CodeGroup>
+
+It uses the same `OPENAI_MODEL` and `OPENAI_BASE_URL` as your agent, so there is nothing else to set up. Run `harnest serve .` and write "I was charged twice".
+
+There are four parts:
+
+1. **The definition**, `TRIAGE`, is the question and the allowed answers. The descriptions matter, because the model chooses by them. Always include an answer for "not clear", or the model has to guess.
+2. **The policy**, `ROUTING`, says what each answer means for you. This is ordinary code that you can test.
+3. **The provider** answers the question. `Judge()` asks your normal model. You can [use another one](/harnest/build/models-and-libraries/typed-decisions/providers).
+4. **The binding** connects them. `on_error` is what happens if the model is slow, unreachable, or gives an answer that is not in the list. Here, a person takes over.
+
+An outcome is only a recommendation. Harnest does not start the billing agent for you. Your code reads `outcome.action` and `outcome.route` and decides.
+
+Increase `version` when you change the question or its answers. Saved results and tests refer to it.
+
+## Three kinds of questions
+
+<CodeGroup>
+
+```python Choice: one of a list
+from harnest.decisions import Choice
+
+Choice(
+    name="team",
+    instructions="Which team should handle the message in `ticket`?",
+    options={"billing": "Charges and refunds", "other": "Anything else"},
+)
+```
+
+```python Score: a position on a scale
+from harnest.decisions import Score
+
+Score(
+    name="urgency",
+    instructions="How urgent is the message in `ticket`?",
+    levels=("Can wait a week", "Should be answered today", "Someone is losing money now"),
+)
+```
+
+```python Predicate: how likely it is true
+from harnest.decisions import Predicate
+
+Predicate(
+    name="angry",
+    instructions="The writer of `ticket` is angry.",
+)
+```
+
+</CodeGroup>
+
+`Choice` gives the name of an option. `Score` gives a number that starts at 0 for the first level. `Predicate` gives a probability from 0 to 1.
+
+For the last two, use a `ThresholdPolicy`. It has a range in the middle for "not sure":
+
+```python lib/ready.py
+from harnest.decisions import DecisionAction, DecisionOutcome, ThresholdPolicy
+
+READY = ThresholdPolicy(
+    question="ready",
+    lower=0.4,
+    upper=0.8,
+    below=DecisionOutcome(DecisionAction.BLOCK),
+    above=DecisionOutcome(DecisionAction.PROCEED),
     uncertain=DecisionOutcome(DecisionAction.REVIEW),
 )
 ```
-  </Step>
-  <Step title="Register an offline provider">
-    Lifecycle creates the registry at application startup. The fixture is keyed by decision name and version.
+
+Choose the numbers by trying real examples. A 0.8 from one model does not mean the same as a 0.8 from another.
+
+You can leave out the policy and read the raw answer from `result.response.answers["team"].value`. If `on_error` was used, `result.response` is `None`.
+
+## Use it in a tool
+
+A decision works anywhere in your code. In a tool:
+
+```python tools/triage_ticket.py
+from harnest.agent import tool
+from harnest.lib.triage import DECISIONS
+
+
+@tool
+async def triage_ticket(message: str) -> str:
+    """Find out which team should handle a message."""
+    result = await DECISIONS.evaluate("triage", {"ticket": message})
+    return result.outcome.route or "Ask a colleague to read this."
+```
+
+## Let users see the decision
+
+By default, nobody outside sees that a decision was made. To show it in the answer's activity, share the decisions through the context and allow it in the output policy:
+
+<CodeGroup>
 
 ```python lifecycle/decisions.py
 from contextlib import contextmanager
 
 from harnest import context, lifecycle
-from harnest.decisions import (
-    ChoiceResult, DecisionBinding, DecisionCapabilities, DecisionResponse,
-    Decisions, FixtureDecisionProvider, QuestionKind,
-)
-from harnest.lib.triage import TRIAGE, ROUTING
+from harnest.lib.triage import DECISIONS
+
 
 @lifecycle.resource
 @context.provider("decisions")
 @contextmanager
 def decisions():
-    """Provide deterministic answers for development and offline tests."""
-    fixture = FixtureDecisionProvider(
-        {("support_route", "1"): DecisionResponse({
-            "department": ChoiceResult("billing", confidence=0.95),
-        })},
-        capabilities=DecisionCapabilities(
-            frozenset({QuestionKind.CHOICE}), confidence=True,
-        ),
-    )
-    yield Decisions(
-        providers={"fixture": fixture},
-        bindings=(DecisionBinding(TRIAGE, "fixture", ROUTING),),
-    )
+    yield DECISIONS
 ```
-  </Step>
-  <Step title="Call it from an agent tool">
-    Put this file in your agent's `tools/` directory, then run `harnest serve .` and ask the agent to triage a ticket.
+
+```python lifecycle/output.py
+from harnest import lifecycle
+from harnest.output import OutputPolicy
+
+
+@lifecycle.output_policy
+def output_policy() -> OutputPolicy:
+    return OutputPolicy(decision_results=True)
+```
 
 ```python tools/triage_ticket.py
 from harnest import context
 from harnest.agent import tool
 
+
 @tool
-async def triage_ticket(message: str) -> dict[str, str | None]:
-    """Recommend a support destination or request manual review."""
-    evaluation = await context.decisions.evaluate(
-        "support_route", {"ticket": message},
-    )
-    return {
-        "action": evaluation.outcome.action.value,
-        "route": evaluation.outcome.route,
-    }
+async def triage_ticket(message: str) -> str:
+    """Find out which team should handle a message."""
+    result = await context.decisions.evaluate("triage", {"ticket": message})
+    return result.outcome.route or "Ask a colleague to read this."
 ```
 
-    The fixture returns `{"action": "route", "route": "billing_agent"}`. Replace the fixture with [Jev](/harnest/build/models-and-libraries/typed-decisions/jev) or your own provider to classify real messages.
-  </Step>
-</Steps>
+</CodeGroup>
 
-## Decide when to evaluate
+Only decisions made with `context.decisions` appear. See [output policy](/harnest/runtime/lifecycle/output-policy#settings).
 
-Call [`context.decisions.evaluate(...)`](/harnest/reference/api/decisions#decisioncontext-evaluate) from a graph step or tool. Registration alone does not evaluate anything. The [Jev example](/harnest/build/models-and-libraries/typed-decisions/jev) evaluates each ticket before drafting a reply.
+## Next steps
 
-## Control public output
-
-| Setting | Effect |
-|---|---|
-| [`OutputPolicy(decision_results=False)`](/harnest/reference/api/output#outputpolicy) | Keep decision events private; the default |
-| `OutputPolicy(decision_results=True)` | Publish separate typed decision results |
-
-Both settings leave the result available to your code and the LLM. This policy does not redact values copied into tool results, final responses, or LLM text. The quickstart tool above returns its route as tool output; `tool_activity` controls that output separately. See [Output policy](/harnest/runtime/lifecycle/output-policy#choose-decision-results) for the lifecycle factory and transport behavior.
-
-## Choose what happens next
-
-| Need | Configure |
-|---|---|
-| Route a choice | [`ChoicePolicy`](/harnest/reference/api/decisions#choicepolicy) with one outcome per option |
-| Handle low confidence | `minimum_confidence` and `uncertain` |
-| Gate a score or probability | [`ThresholdPolicy`](/harnest/reference/api/decisions#thresholdpolicy) with lower and upper boundaries |
-| Handle evaluation failures | `DecisionBinding.on_error` or catch [`DecisionError`](/harnest/reference/api/decisions#decisionerror) |
-| Read answers without a policy | Omit the policy and use `evaluation.response.answers` |
-
-<Note>
-  Outcomes are recommendations for your code to handle. They do not dispatch agents, execute tools, or bypass approvals. The example's `0.8` threshold is illustrative; tune it against your provider and labeled examples.
-</Note>
-
-Use [`context.decisions`](/harnest/reference/api/decisions#decisioncontext) inside the invocation that obtained it. For standalone code and tests, construct [`Decisions`](/harnest/reference/api/decisions#decisions) directly. See the [provider reference](/harnest/build/models-and-libraries/typed-decisions/providers) for registration, batching, failures, and telemetry.
+<CardGroup cols={2}>
+  <Card title="Reuse a check" icon="scale-balanced" href="/harnest/build/models-and-libraries/typed-decisions/judges">
+    Write a judge once and use it for routing, for live scores, and in tests.
+  </Card>
+  <Card title="Use another provider" icon="plug" href="/harnest/build/models-and-libraries/typed-decisions/providers">
+    Connect a classifier or a service of your own.
+  </Card>
+  <Card title="Use Jev" icon="bolt" href="/harnest/build/models-and-libraries/typed-decisions/jev">
+    Get a confidence with each answer from a model made for decisions.
+  </Card>
+  <Card title="API reference" icon="code" href="/harnest/reference/api/decisions">
+    Every question, policy, and outcome.
+  </Card>
+</CardGroup>

@@ -1,0 +1,63 @@
+---
+icon: "brackets-curly"
+title: "Structured input and output"
+sidebarTitle: "Structured output"
+description: "Get validated data back instead of free text."
+---
+
+By default an agent takes text and returns text. When another program reads the answer, you usually want fields instead: a category, a priority, a list of IDs. Give the agent a Pydantic model, and Harnest asks the model for that shape, checks the answer, and returns it as JSON.
+
+You can do the same for input, so a request with a missing field is refused before the model runs.
+
+## Return typed data
+
+<CodeGroup>
+
+```python agent.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+from harnest.models.triage import Ticket, Triage
+
+root_agent = Agent(
+    name="triage",
+    model=LiteLLMModel.from_openai_environment(),
+    input_schema=Ticket,
+    output_schema=Triage,
+    history="turn",
+)
+```
+
+```python models/triage.py
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+class Ticket(BaseModel):
+    subject: str
+    body: str
+
+class Triage(BaseModel):
+    team: Literal["billing", "support", "sales"]
+    urgent: bool = Field(description="True when the customer cannot use the product.")
+    summary: str = Field(description="One sentence for the person who picks this up.")
+```
+
+```bash Request
+curl -sS http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input": {"subject": "Charged twice", "body": "I see two payments for May."}}'
+```
+
+</CodeGroup>
+
+Read the validated object from `result` in the response. `Field(description=...)` is worth writing: the model reads it, so it works like a small instruction for that field.
+
+The schemas also appear in the generated OpenAPI document, so clients in other languages get the same types. They apply to JSON, SSE, and WebSocket requests.
+
+## Validate media
+
+Input models can contain images, audio, and files. See [Accept multimodal data](/harnest/build/models-and-libraries/typed-multimodal-contracts).
+
+## Include framework details
+
+Add a [`FrameworkMetadata[...]`](/harnest/reference/api/structured#frameworkmetadata) field only when the caller needs native details about the turn. Harnest fills that field in. The model never sees it.

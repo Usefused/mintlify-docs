@@ -1,27 +1,136 @@
 ---
+icon: "code"
 title: "HTTP API reference"
 sidebarTitle: "HTTP API"
-description: "Routes, request fields, activity frames, and pagination for Harnest servers."
-icon: "code"
+description: "Every route, with the fields you send and receive."
 ---
 
-Start with the [serving guide](/harnest/runtime/serving/neutral-api). Enabled `/openapi.json` and `/openapi.yaml` routes describe each agent’s exact schemas, including custom routes. [Discover that schema](/harnest/runtime/serving/neutral-api#discover-the-api) before generating a client.
+This page lists what every Harnest server accepts and returns. To learn how to use it, start with [Serve an agent](/harnest/runtime/serving).
 
-## Response request
+Your own agent may have more routes, or typed input and output. Open `/docs` on the running server to see its exact API, or download `/openapi.json` to generate a client.
 
-| Request field | Use |
-|---|---|
-| `input` | Required non-empty message. Agents with a typed input contract require the object shown in their OpenAPI schema instead. |
-| `sessionId` | Omit for a new conversation. To continue, use an existing session ID returned by the server. An unknown or inaccessible ID returns `404`. |
-| `stream` | Optional boolean, default `false`. Set `true` for SSE. |
-| `metadata` | Optional JSON object for caller metadata; does not set user identity or authentication. |
+## Send a message
+
+`POST /responses` runs the agent once.
+
+<CodeGroup>
+
+```json Request
+{
+  "input": "Where is order A-100?",
+  "sessionId": "f3b43705",
+  "stream": false,
+  "metadata": {"channel": "web"}
+}
+```
+
+```json Completed
+{
+  "id": "resp_3836bfb2",
+  "sessionId": "f3b43705",
+  "status": "completed",
+  "outputText": "Order A-100 was delivered.",
+  "output": [
+    {"type": "agent_activity", "agent": "support", "activity": "started"},
+    {
+      "type": "tool_call",
+      "id": "call_1",
+      "name": "lookup_order",
+      "arguments": {"order_id": "A-100"},
+      "agent": "support"
+    },
+    {
+      "type": "tool_result",
+      "callId": "call_1",
+      "name": "lookup_order",
+      "output": {"id": "A-100", "status": "delivered"},
+      "agent": "support"
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [{"type": "output_text", "text": "Order A-100 was delivered."}],
+      "agent": "support"
+    },
+    {"type": "agent_activity", "agent": "support", "activity": "completed"}
+  ],
+  "metadata": {}
+}
+```
+
+```json Waiting for a person
+{
+  "id": "resp_7fb54e9f",
+  "sessionId": "f3b43705",
+  "status": "requires_action",
+  "requiredAction": {
+    "type": "human_approval",
+    "id": "approval_89e2bb8f",
+    "callId": "resp_7fb54e9f",
+    "action": "tool:refund_order",
+    "message": "Refund order A-100?",
+    "expiresAt": "2026-12-17T17:22:12+00:00"
+  },
+  "outputText": "",
+  "output": [],
+  "metadata": {}
+}
+```
+
+```text Stream
+event: response.created
+data: {"type": "response.created", "sequence": 0, "responseId": "resp_3836bfb2", "sessionId": "f3b43705", "metadata": {}}
+
+event: response.text.delta
+data: {"type": "response.text.delta", "sequence": 2, "responseId": "resp_3836bfb2", "sessionId": "f3b43705", "agent": "support", "delta": "Order A-100 was"}
+
+event: response.completed
+data: {"type": "response.completed", "sequence": 4, "responseId": "resp_3836bfb2", "sessionId": "f3b43705", "status": "completed", "outputText": "Order A-100 was delivered."}
+```
+
+</CodeGroup>
+
+### Response request
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `input` | string or object | Yes | The message. Agents with an [input schema](/harnest/build/agents/structured-output) expect an object with those fields. |
+| `sessionId` | string | No | Continue this conversation. Leave it out to start a new one. An ID that does not exist, or belongs to someone else, returns `404`. |
+| `stream` | boolean | No | `true` returns server-sent events. The default is `false`. |
+| `metadata` | object | No | Your own labels. They do not identify the user and are not checked, so do not rely on them for access. |
+
+### Response object
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | ID of this run. Use it to look the result up again. |
+| `sessionId` | string | The conversation. Send it with the next message. |
+| `status` | string | `completed`, `requires_action`, `in_progress`, `failed`, `denied`, or `cancelled`. |
+| `outputText` | string | The final answer as plain text. Empty while the run waits. |
+| `output` | array | Everything that happened, in order. See [activity frames](#activity-frames). |
+| `result` | object | The validated object, for agents with an [output schema](/harnest/build/agents/structured-output). |
+| `requiredAction` | object | Present when `status` is `requires_action`. |
+| `usage` | object | Token counts, when the provider reports them. |
+| `metadata` | object | The labels you sent. |
+
+### Required action
+
+| Field | Present for | Description |
+|---|---|---|
+| `type` | All | `human_approval` or `client_tool`. |
+| `id` | All | Send your answer to `/approvals/{id}` or `/client-tools/{id}`. |
+| `callId` | All | The run that is waiting. |
+| `expiresAt` | All | After this time, the request no longer counts. |
+| `action`, `message` | Approvals | What is protected, and the question to show. |
+| `name`, `arguments` | Client tools | The tool to run in your app, and its input. |
+| `privateInput`, `inputSchema` | [Private input](/harnest/build/agent-tools/private-input) | Show a form for these fields, and do not store the values. |
 
 ## Routes
 
 | Endpoint | Purpose |
 |---|---|
 | `GET /agent` | Agent identity and routes |
-| `HEAD /evaluations/online` | Check [review access](/harnest/build/evaluations/online-evaluation#review-results) when `endpoints.onlineEvaluations` is advertised |
+| `HEAD /evaluations/online` | Check [review access](/harnest/build/evaluations/online-evaluation/judges-and-results#read-the-scores) when `endpoints.onlineEvaluations` is advertised |
 | `GET /evaluations/online` | Page through scores and pending assignments for a configuration |
 | `POST /sessions` | Create a session |
 | `GET /sessions` | List sessions |
@@ -34,12 +143,32 @@ Start with the [serving guide](/harnest/runtime/serving/neutral-api). Enabled `/
 | `GET /responses/{id}?sessionId=...` | Read the latest response state or recover terminal output |
 | `POST /approvals/{id}` | [Approve or deny a call](/harnest/runtime/serving/approvals-and-client-tools#decide-an-approval) |
 | `POST /client-tools/{id}` | [Submit client output](/harnest/runtime/serving/approvals-and-client-tools#submit-a-client-tool-result) |
-| `GET /responses/{id}/events?sessionId=...&after=17` | [Replay SSE frames](/harnest/runtime/durable-execution#reconnect-to-a-stream) after a sequence and follow the response. Omit `after` to replay all retained frames. |
+| `GET /responses/{id}/events?sessionId=...&after=17` | [Replay SSE frames](/harnest/runtime/durable-execution/recover-and-reconnect#reconnect-to-a-stream) after a sequence and follow the response. Omit `after` to replay all retained frames. |
 | `GET /responses/{id}/steps?sessionId=...` | List up to 100 completed step names and `completedAt` timestamps. Send `nextCursor` back as `cursor` for another page. |
-| `POST /responses/{id}/signals/{name}?sessionId=...` | [Answer an open signal wait](/harnest/runtime/durable-execution#resume-a-waiting-run) with a JSON body such as `{"payload": {"verified": true}}`. |
+| `POST /responses/{id}/signals/{name}?sessionId=...` | [Answer an open signal wait](/harnest/runtime/durable-execution/steps-and-signals#resume-a-waiting-run) with a JSON body such as `{"payload": {"verified": true}}`. |
 | `WS /live` | Run a live WebSocket session when `server.live: true` |
 | `GET /healthz` | Check process health |
 | `GET /.well-known/agent-card.json` | Discover the Agent Card |
+
+## Errors
+
+Errors return a JSON body with a `detail` message.
+
+```json
+{"detail": "Session not found"}
+```
+
+| Status | Usual cause |
+|---|---|
+| `400` | A field is missing or has the wrong type, or a page cursor is not valid |
+| `401` | Authentication refused the caller |
+| `403` | The caller may not do this |
+| `404` | The ID does not exist, or it belongs to another user |
+| `409` | The action was already taken, such as an approval used twice |
+| `412` | Someone else changed the record first. Read it again and retry |
+| `422` | The content is not accepted, such as a feedback reason that does not exist |
+
+A `404` looks the same for "does not exist" and "not yours", so callers cannot find out which IDs are real.
 
 ## Activity frames
 
@@ -52,16 +181,6 @@ Start with the [serving guide](/harnest/runtime/serving/neutral-api). Enabled `/
 | Tool invocation | `tool_call` | `response.tool_call` |
 | Tool completion | `tool_result` | `response.tool_result` |
 
-## Pagination
-
-| Property | Value |
-|---|---|
-| Default limit | 100 |
-| Accepted limit | `1..100` |
-| Next page | Return `nextCursor` unchanged |
-| Final page | `nextCursor` is `null` |
-| Cursor scope | User; transcript cursors also bind to the session |
-
 ## Activity payloads
 
 `thinking` is observable agent activity enabled by `OutputPolicy(thinking=True)`. It is suppressed by default and is never part of `outputText`, the committed conversation transcript, or evaluation answer text. Providers do not always expose readable reasoning, so a response may contain no thinking events even after opting in.
@@ -71,3 +190,13 @@ Start with the [serving guide](/harnest/runtime/serving/neutral-api). Enabled `/
 `decision_result` is opt-in output from [`context.decisions.evaluate(...)`](/harnest/reference/api/decisions#decisioncontext-evaluate). Enable it with `OutputPolicy(decision_results=True)`. Each item has an optional `agent` and a `value` containing `decision`, `version`, `provider`, `providerVersion`, `answers`, `outcome`, `durationSeconds`, and `error`. Streaming uses `response.decision_result` with the same `agent` and `value`. Decision events do not contribute to `outputText`; hiding them does not prevent internal routing or remove fields explicitly copied into the final result.
 
 `agent_metadata` centralizes metadata for each reported model call. `usage` contains exact provider counts; Harnest does not estimate missing values. `model`, `provider`, and `finishReason` appear only when reported, and the finish-reason value keeps the provider's vocabulary. A completed JSON, SSE, or WebSocket response also includes top-level `usage` aggregated across its `agent_metadata` events. This is distinct from the response's `metadata`, which is caller-supplied invocation metadata.
+
+## Pagination
+
+| Property | Value |
+|---|---|
+| Default limit | 100 |
+| Accepted limit | `1..100` |
+| Next page | Return `nextCursor` unchanged |
+| Final page | `nextCursor` is `null` |
+| Cursor scope | User; transcript cursors also bind to the session |

@@ -1,192 +1,189 @@
 ---
 icon: "brain"
 title: "Long-term memory"
-description: "Explicitly save and retrieve user-scoped memories across sessions using PostgreSQL, Redis, or your own provider."
+sidebarTitle: "Long-term memory"
+description: "Remember facts about a user in every later conversation."
 ---
 
-Remember user preferences across sessions. Your Agent Tools decide what to save and when to retrieve it; Harnest does not extract memories or add them to prompts automatically.
+A conversation ends, but some things are worth keeping: the customer wants answers in French, or prefers short reports. Long-term memory saves small facts about a user, and your tools can read them in every later conversation.
 
-## Connect your existing database
+Harnest never saves a memory by itself. It does not read along and guess what might be important. Your tool decides. So you always know what is stored, and you can show it or delete it when a user asks.
 
-Create `lifecycle/memory.py` in your agent folder. Both database providers ship with the managed Harnest runtime.
+If something matters only in this conversation, use [session data](/harnest/runtime/session-storage#store-session-scoped-data).
+
+## Example
 
 <CodeGroup>
-```python PostgreSQL
+
+```python tools/remember.py
+from harnest import context
+from harnest.agent import tool
+
+
+@tool
+async def remember(topic: str, fact: str) -> str:
+    """Remember something about the user. Use it only when they ask you to.
+
+    Args:
+        topic: One or two words, such as "language" or "report style".
+        fact: What to remember, in one sentence.
+    """
+    await context.memory.put(key=topic, content=fact)
+    return "I will remember that."
+```
+
+```python tools/recall.py
+from harnest import context
+from harnest.agent import tool
+
+
+@tool
+async def recall() -> list[str]:
+    """Get everything that the user asked you to remember."""
+    page = await context.memory.list(limit=50)
+    return [f"{record.key}: {record.content}" for record in page.items]
+```
+
+```python tools/forget.py
+from harnest import context
+from harnest.agent import tool
+
+
+@tool
+async def forget(topic: str) -> str:
+    """Forget something about the user."""
+    deleted = await context.memory.delete(topic)
+    return "Forgotten." if deleted else "I had nothing about that."
+```
+
+```python lifecycle/memory.py
 import os
 
 from harnest import lifecycle
 from harnest_postgres import PostgresMemoryStore
 
+
 @lifecycle.storage.memory
 def memory() -> PostgresMemoryStore:
-    """Store explicit memories in our existing PostgreSQL database."""
-    return PostgresMemoryStore(
-        os.environ["DATABASE_URL"],
-        pool_options={"min_size": 1, "max_size": 5},
-    )
+    return PostgresMemoryStore(os.environ["DATABASE_URL"])
 ```
 
-```python Redis
-import os
-
-from harnest import lifecycle
-from harnest_redis import RedisMemoryStore
-
-@lifecycle.storage.memory
-def memory() -> RedisMemoryStore:
-    """Use a persistent Redis deployment for cross-session memories."""
-    return RedisMemoryStore(os.environ["REDIS_URL"])
-```
-
-```python Local tests
-from harnest import lifecycle
-from harnest.memory import InMemoryStore
-
-@lifecycle.storage.memory
-def memory() -> InMemoryStore:
-    """Keep test memories local to this process."""
-    return InMemoryStore()
-```
 </CodeGroup>
 
-Supply the connection URL through your environment or deployment secrets. From your agent folder:
+`put` with a key that exists already replaces the old fact. Saving "language: French" today and "language: German" tomorrow leaves only German.
 
-```bash
-harnest env sync .
-harnest test .
-harnest serve .
+Each memory belongs to the signed-in user and to this agent. Without [sign-in](/harnest/runtime/authentication-and-credentials), all callers are the same anonymous user and share their memories. So set up sign-in first.
+
+## Use memories without asking for them
+
+In the example, the model must decide to call `recall`. To be sure that it knows the user's language, add the memory to the user's message each time the model is called:
+
+```python lifecycle/preferences.py
+from dataclasses import replace
+
+from harnest import context, lifecycle
+
+
+@lifecycle.model.before
+async def add_language(_context, request):
+    """Tell the model which language the user prefers."""
+    record = await context.memory.get("language")
+    if record is None:
+        return None
+
+    messages = list(request.messages)
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        if message.role in ("user", "human") and message.text:
+            note = f"(Saved preference, language: {record.content})"
+            messages[index] = replace(message, text=f"{note}\n\n{message.text}")
+            return replace(request, messages=tuple(messages))
+    return None
 ```
 
-| Provider | Setup |
-| --- | --- |
-| PostgreSQL | Creates `harnest_memories` using its own pool; no vector extension needed. Requires table-creation permission, or `setup_schema=False` for a pre-provisioned table. |
-| Redis | Configure persistence, backups, replication, and no eviction. A cache-only deployment is not durable. |
-| [`InMemoryStore`](/harnest/reference/api/memory#inmemorystore) | For tests; loses memories when the process exits. |
+Only the model sees the note. It is not saved in the conversation. A hook can change messages but not add new ones, which is why the note goes in front of the user's own text.
 
-Harnest starts and closes the provider. Omit the memory factory when unused.
+## Find a memory
 
-## Write deliberately from a tool
+```python
+page = await context.memory.search("report", limit=5)
+```
 
-Save a preference only when the user asks:
+`search` finds memories that contain this text. It does not look for a similar meaning: "report" does not find "summary". Most users have only a few memories, and then `list` is enough: give them all to the model.
 
-```python tools/remember_report_preference.py
-from harnest import context
-from harnest.agent import tool
+Both return a page. If `page.next_cursor` is not `None`, there is more. Pass it as `after=`.
 
-@tool
-async def remember_report_preference(preference: str) -> dict:
-    """Remember a reporting preference the user explicitly asks us to save."""
-    record = await context.memory.put(
-        key="report-preference",
-        content=preference,
-        metadata={"category": "preferences"},
+## Choose a store
+
+| Store | Import | Keep in mind |
+|---|---|---|
+| PostgreSQL | `from harnest_postgres import PostgresMemoryStore` | Makes its own table. With `setup_schema=False` you make it yourself |
+| Redis | `from harnest_redis import RedisMemoryStore` | Turn on persistence, and do not let it delete keys when memory is full |
+| In memory | `from harnest.memory import InMemoryStore` | For tests. Gone after a restart |
+
+You do not install these. They come with Harnest.
+
+## Let memories expire
+
+```python
+import time
+
+await context.memory.put(
+    key="holiday",
+    content="Away until the end of the month.",
+    expires_at=time.time() + 30 * 24 * 3600,
+)
+```
+
+After that time, nobody can read it. It is still in the database until you remove it with [`purge_expired`](/harnest/reference/api/memory#memorystore-purge_expired), for example in a nightly job.
+
+## Delete a user's memories
+
+Deleting a conversation does not delete memories. When a user closes their account, delete them from your own code, outside the agent:
+
+```python scripts/delete_user.py
+import asyncio
+import os
+import sys
+
+from harnest_postgres import PostgresMemoryStore
+
+
+async def main(application_id: str, user_id: str) -> None:
+    store = PostgresMemoryStore(os.environ["DATABASE_URL"])
+    await store.start()
+    try:
+        print(await store.delete_user(application_id, user_id), "memories deleted")
+    finally:
+        await store.close()
+
+
+asyncio.run(main(sys.argv[1], sys.argv[2]))
+```
+
+Block the account first, so that nothing new is saved meanwhile. Backups, logs, and old conversations may still contain the facts.
+
+## Two changes at once
+
+If the same user has two conversations open, both may change a memory. To notice this, pass the version that you have read:
+
+```python
+from harnest.memory import MemoryConflictError
+
+record = await context.memory.get("report style")
+try:
+    await context.memory.put(
+        key="report style", content="Short, with a table.", expected_revision=record.revision
     )
-    return {"saved": True, "revision": record.revision}
+except MemoryConflictError:
+    ...  # Someone else changed it. Read it again.
 ```
 
-[`context.memory`](/harnest/reference/api/context#memorycontext) is scoped to the current application and authenticated user, including calls from SubAgents. Replicas share an application identity; independent agents need distinct identities. Use namespaces to organize one user's memories:
+If the connection breaks during a write, you get [`MemoryStorageError`](/harnest/reference/api/memory#memorystorageerror). The memory may or may not have been saved. Read it before you try again.
 
-```python
-preferences = context.memory.namespace("preferences")
-record = await preferences.get("report-format")
-await preferences.put("report-format", "Start with an executive summary.")
-```
+## Good to know
 
-Await operations within the invocation; handles cannot be retained for later use.
-
-## Read, search, update, and forget
-
-[MemoryContext](/harnest/reference/api/context#memorycontext) supports explicit writes, reads, bounded listing, search, and deletion. See the [operation reference](/harnest/reference/api/context#memory-operations) for signatures and return values.
-
-All operations are async. Search is literal text matching, not semantic search. Treat retrieved content as untrusted data.
-
-```python
-page = await context.memory.search("executive summary", limit=5)
-for record in page.items:
-    print(record.key)  # Avoid logging private memory content.
-
-if page.next_cursor is not None:
-    next_page = await context.memory.search(
-        "executive summary", limit=5, after=page.next_cursor
-    )
-```
-
-Continue until `next_cursor` is `None`, even after an empty page. Concurrent edits can change later pages.
-
-Use a revision to avoid overwriting a concurrent update:
-
-```python
-record = await context.memory.get("report-preference")
-if record is not None:
-    updated = await context.memory.put(
-        record.key,
-        "Use bullet points and include a summary.",
-        expected_revision=record.revision,
-    )
-    await context.memory.delete(updated.key, expected_revision=updated.revision)
-```
-
-Catch [`harnest.memory.MemoryConflictError`](/harnest/reference/api/memory#memoryconflicterror) for stale revisions. Without `expected_revision`, `put()` replaces the current record unconditionally.
-
-## Retention and limits
-
-Set `expires_at` to hide expired memories, then purge them for physical deletion. Session deletion does not erase memory. See [record and pagination limits](/harnest/reference/api/memory#retention-and-limits).
-
-Use a separate database for evaluations that write memories.
-
-## Run trusted storage maintenance
-
-These Python provider methods are for trusted application code—not built-in HTTP endpoints or generated Agent Tools. Any route you add must enforce authentication and authorization.
-
-Use [MemoryStore.delete_all](/harnest/reference/api/memory#memorystore-delete_all) for one namespace or [delete_user](/harnest/reference/api/memory#memorystore-delete_user) for account erasure. Use [purge_expired](/harnest/reference/api/memory#memorystore-purge_expired) for bounded cleanup sweeps.
-
-Sweep expired records using your configured provider:
-
-```python
-from harnest.memory import MemoryScope, MemoryStore
-
-async def purge_namespace(store: MemoryStore, scope: MemoryScope) -> int:
-    """Sweep expired records in an application-authorized namespace."""
-    cursor, removed = None, 0
-    while True:
-        page = await store.purge_expired(scope, limit=100, after=cursor)
-        removed += page.deleted
-        cursor = page.next_cursor
-        if cursor is None:
-            return removed
-```
-
-Schedule repeated sweeps with your maintenance worker or [Harnest cron](/harnest/build/scheduled-tasks).
-
-Before account erasure, authorize the owner and revoke writes to prevent new memories. Redis deletes namespaces in batches; retry after a partial failure. Deletion does not erase backups, database logs, transcripts, or previously returned copies.
-
-## Handle connection failures
-
-[`MemoryStorageError`](/harnest/reference/api/memory#memorystorageerror) can mean the database committed but its acknowledgement was lost. Read the key again before retrying, and use revision checks to avoid overwriting a later update. Harnest does not automatically replay Redis writes after a lost acknowledgement.
-
-## Implement a custom provider
-
-Implement the [MemoryStore contract](/harnest/reference/api/memory#memorystore) and its associated record, scope, and error types.
-
-Register your provider with [`@lifecycle.storage.memory`](/harnest/reference/api/lifecycle#storage-memory). Follow [`MemoryStore`](/harnest/reference/api/memory#memorystore) for isolation, atomic revisions, and detached results; subclassing is optional. Keep explicit [`MemoryScope`](/harnest/reference/api/memory#memoryscope) values in trusted code.
-
-Run the bundled conformance suite against an isolated real database:
-
-```python
-import unittest
-
-from harnest.testing import MemoryStoreConformanceMixin
-from my_storage import MyMemoryStore
-
-class CustomMemoryTests(MemoryStoreConformanceMixin,
-                        unittest.IsolatedAsyncioTestCase):
-    async def make_store(self):
-        """Return an unstarted provider for an isolated test database."""
-        return MyMemoryStore(...)
-```
-
-The mixin uses a unique application scope per test. Add test-data cleanup and provider-specific crash, rollback, and connection-loss checks; also verify your deployment's persistence settings.
-
-## API reference
-
-See `harnest_postgres`, `harnest_redis` for signatures, options, and return values.
+- `context.memory` works only during a request. Do not keep it in a variable for later.
+- To keep kinds of memories apart, use `context.memory.namespace("preferences")`.
+- When you run [evaluations](/harnest/build/evaluations), use a separate database, so that tests do not change real memories.
+- For another database, write a class with the methods of [`MemoryStore`](/harnest/reference/api/memory#memorystore), and check it with [`MemoryStoreConformanceMixin`](/harnest/reference/api/testing#memorystoreconformancemixin).

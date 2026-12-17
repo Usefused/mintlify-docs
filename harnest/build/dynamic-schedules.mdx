@@ -1,88 +1,98 @@
 ---
 icon: "calendar-plus"
-title: "Dynamic schedules"
-sidebarTitle: "Dynamic schedules"
-description: "Create and control user-owned recurring tasks from managed code."
+title: "Let users create schedules"
+sidebarTitle: "User-created schedules"
+description: "When a user says 'send me this every Monday', create a schedule that belongs to them."
 ---
 
-Use dynamic schedules when users choose recurring work, such as a weekly report they can pause or reschedule. Harnest stores each schedule for the active user. For deployment-wide work owned by your application, use [Cron schedules](/harnest/build/scheduled-tasks).
+"Send me this report every Monday" is something only the user can decide, so you cannot write the schedule in advance. Instead, you prepare the *work*, and a tool adds the *time* during the conversation. The schedule belongs to the user who asked. Later, they can ask the agent to change or stop it.
 
-## Setup
+## Example
 
-Run `harnest add cron build-report --dynamic` to create a target without a fixed expression. Multiple users can schedule the same function with different arguments. Use `cron.list()` for the current user’s jobs.
+<CodeGroup>
 
-## Create a schedule from a Tool
+```python cron/build_report.py
+from harnest import durable
 
-<Steps>
-<Step title="Declare recurring work">
 
-<Tabs>
-  <Tab title="Local">
-    ```python cron/build_report.py
-    from harnest.cron import cron
-
-    @cron(queue="reports", max_retries=3)
-    async def build_report(account_id: str) -> dict:
-        """Build one account report on the reports queue."""
-
-        return {"account_id": account_id, "status": "ready"}
-    ```
-  </Tab>
-  <Tab title="Recoverable">
-    ```python cron/build_report.py
-    from harnest import durable
-
-    @durable.cron(queue="reports", max_retries=3)
-    async def build_report(account_id: str) -> dict:
-        """Build one account report on the reports queue."""
-
-        return {"account_id": account_id, "status": "ready"}
-    ```
-
-    [Persist the schedule](/harnest/runtime/task-storage) to resume after restart.
-  </Tab>
-</Tabs>
-
-</Step>
-
-<Step title="Create a schedule for the caller">
+@durable.cron(max_retries=3)
+async def build_report(account_id: str) -> dict:
+    """Build the report of an account."""
+    return {"account_id": account_id, "status": "ready"}
+```
 
 ```python tools/schedule_report.py
 from harnest import cron
 from harnest.agent import tool
 
-@tool
-async def schedule_report(account_id: str, expression: str) -> dict:
-    """Schedule a recurring UTC report for the current user."""
 
+@tool
+async def schedule_report(account_id: str, expression: str) -> str:
+    """Send a report regularly.
+
+    Args:
+        account_id: The account.
+        expression: A cron expression with five fields, in UTC.
+    """
     job = await cron.create(
-        key=f"weekly-report:{account_id}",
+        key=f"report:{account_id}",
         expression=expression,
         task="build_report",
         arguments={"account_id": account_id},
     )
-    return {
-        "id": job.id,
-        "expression": job.expression,
-        "status": job.status,
-        "timezone": job.timezone,
-    }
+    return f"Scheduled: {job.expression} UTC."
 ```
 
-</Step>
-</Steps>
+```python tools/stop_report.py
+from harnest import cron
+from harnest.agent import tool
 
-Names resolve to deployed `@cron` and `@durable.cron` functions in the current application, including fixed schedules. Unknown targets or invalid arguments fail before storage.
 
-Choose a stable `key` for the user's logical schedule. Repeating the same key and definition returns the existing job, even if paused or cancelled. Reusing the key with different settings conflicts; use [`update`](/harnest/reference/api/cron#update) when the user intends to change that schedule.
+@tool
+async def stop_report(account_id: str) -> str:
+    """Stop sending a report regularly."""
+    stopped = 0
+    for job in await cron.list():
+        if job.key == f"report:{account_id}" and job.status == "active":
+            await job.cancel()
+            stopped += 1
+    return "Stopped." if stopped else "There was no such schedule."
+```
 
-## Limit runs and failures
+</CodeGroup>
 
-Pass `max_runs` to stop after that many occurrences have been queued. Pass `max_consecutive_failures` to stop after that many occurrences finish in failure. A successful occurrence resets the failure count. These are optional positive integers and are part of the schedule's definition. The returned job exposes `run_count` and `consecutive_failures`.
+The function in `cron/` has no time. It waits to be scheduled. `harnest add cron build-report --dynamic` creates it. `task="build_report"` refers to it by name. The same work can have any number of schedules, each with its own arguments.
+
+`@durable.cron` keeps the schedules in your [database](/harnest/runtime/task-storage). With a plain `@cron`, they are forgotten when the server restarts, and users do not expect that.
+
+## Choose a good key
+
+The `key` is the name of this schedule for this user. If the user asks for the same report twice, `cron.create` with the same key and the same settings returns the schedule that is already there, and they do not get two reports.
+
+With the same key and *different* settings, `create` raises an error. Use `await job.update(expression=...)` when the user wants to change the time.
+
+## Let users look after their schedules
+
+| Method | What it does |
+|---|---|
+| `cron.list()` | All schedules of this user |
+| `cron.get(id)` | One of them |
+| `job.update(...)` | Changes the time or the arguments |
+| `job.pause()`, `job.resume()` | Stops for a while, and starts again. Missed runs are not made up |
+| `job.cancel()` | Stops for good, and keeps the record |
+| `job.delete()` | Removes it |
+
+These methods see only the schedules of the user who is asking.
+
+Work that has already started is not stopped. It finishes, or you [cancel the task](/harnest/build/queued-tasks#check-on-a-task-or-cancel-it).
+
+## Stop by itself
+
+A schedule that fails every week for a year helps nobody. Set limits when you create it:
 
 ```python
 job = await cron.create(
-    key="weekly-report:acct-123",
+    key="report:acct-123",
     expression="0 9 * * 1",
     task="build_report",
     arguments={"account_id": "acct-123"},
@@ -91,57 +101,49 @@ job = await cron.create(
 )
 ```
 
-The decorator's `max_retries` controls retries of one occurrence. The schedule failure limit counts only its final failed outcome, after those retries. Reaching either schedule limit cancels future occurrences. Already queued or running work remains independent.
+This one ends after eight weeks, or after two failures in a row. A run counts as failed only when all its retries have failed.
 
-## Continue an existing conversation
+## Write into the conversation
 
-A dynamic cron job can carry an existing session ID in its arguments. Inside the scheduled task, call [`context.agent.open_session(session_id)`](/harnest/reference/api/context#localagentruntime-open_session) and invoke the agent to add a later turn to that same conversation. The session must still exist and belong to the schedule's user.
+The result of a scheduled task is not shown to anyone by itself. To tell the user, continue their conversation. Save its ID when you create the schedule:
 
-```python
-from harnest import context, cron
+<CodeGroup>
 
-# In the tool that creates the schedule:
-await cron.create(
-    key="daily-reminder",
-    expression="0 9 * * *",
-    task="reminder",
-    arguments={"session_id": context.session_id, "text": "Take a break"},
-)
+```python cron/weekly_tip.py
+from harnest import context, durable
 
-```
 
-```python cron/reminder.py
-from harnest import context
-from harnest.cron import cron
-
-@cron()
-async def reminder(session_id: str, text: str) -> None:
-    """Continue the selected conversation with a scheduled reminder."""
-
+@durable.cron()
+async def weekly_tip(session_id: str, topic: str) -> None:
+    """Write a tip into the user's conversation."""
     session = await context.agent.open_session(session_id)
-    await session.invoke(f"Remind the user: {text}")
+    await session.invoke(f"Give the user one short tip about {topic}.")
 ```
 
-The new turn is saved in that session's transcript. A chat client must watch the session or deliver the resulting message through its own transport to alert the user immediately.
+```python tools/subscribe_tips.py
+from harnest import context, cron
+from harnest.agent import tool
 
-## Reuse an existing Task
 
-Use `cron.create(task=existing_task, ...)` for registered [`@task`](/harnest/reference/api/task#task) work. Follow the [shared-library pattern](/harnest/build/queued-tasks#define-and-call-a-task) so the tool and task export share the same callable; separately imported or redecorated copies are rejected.
+@tool
+async def subscribe_tips(topic: str) -> str:
+    """Send the user a tip every Monday."""
+    await cron.create(
+        key=f"tips:{topic}",
+        expression="0 8 * * 1",
+        task="weekly_tip",
+        arguments={"session_id": context.session_id, "topic": topic},
+    )
+    return "You will get a tip every Monday."
+```
 
-## Let users manage their schedules
+</CodeGroup>
 
-Save the job ID to retrieve or change it later. [`cron.get()`](/harnest/reference/api/cron#get) and [`cron.list()`](/harnest/reference/api/cron#list) check the active user’s ownership on every call.
+The message waits in the conversation. Your app has to notice it, or send a notification.
 
-Use pause for a temporary break. Resume starts future runs at the next matching UTC minute. Use cancel when the schedule should stop permanently but you want to retain its record, or delete to remove it. See [`CronJob` methods](/harnest/reference/api/cron#cronjob) and [return behavior](/harnest/reference/api/cron#dynamic-schedule-behavior).
+## Good to know
 
-<Warning>
-  Pausing, cancelling, or deleting a schedule affects future occurrences. It does not stop tasks already queued or running. Cancelled schedules cannot be updated or resumed.
-</Warning>
-
-## Ownership and execution caveats
-
-Create and manage schedules inside a managed Harnest invocation with the cron worker enabled. Standalone Python scripts and module imports do not have the active user and runtime required by these APIs.
-
-Dynamic schedules run as their creating user with fresh context and empty grants. If the scheduled task invokes an agent that needs governed capabilities, configure an explicit [service principal](/harnest/runtime/agent-runtime-principals). Keep arguments free of credentials; resolve credentials when work executes.
-
-Expressions use UTC, so explain the timezone to users and account for daylight-saving changes. Make task side effects idempotent because workers may retry. For validation failures and conflicting changes, see [Cron errors](/harnest/reference/api/cron#errors).
+- **Times are in UTC.** The model often forgets this. Say so in the tool's description, as above, and let the tool repeat the time in its answer.
+- **The schedule runs as the user who created it**, but with a fresh start: it does not have the permissions of the moment when it was made. For agents with [restricted tools](/harnest/runtime/agent-runtime-principals), set up a service identity.
+- **Do not put passwords or tokens in `arguments`.** They are saved. Get them when the work runs.
+- `cron.create` works only inside a request to a running agent. In a script, it raises an error. See [cron errors](/harnest/reference/api/cron#errors).

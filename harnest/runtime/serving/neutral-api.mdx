@@ -1,312 +1,228 @@
 ---
 icon: "code"
-title: "Neutral API"
-description: "Use portable sessions, responses, SSE events, WebSockets, and the playground."
+title: "Call the API"
+sidebarTitle: "Call the API"
+description: "Send messages from your app, continue a conversation, show text while it is written, and cancel."
 ---
 
-Call your agent through the same HTTP API whether it uses ADK or LangGraph. The default address is `http://127.0.0.1:1907`.
+Your app talks to the agent over HTTP. One address, `POST /responses`, does most of the work. The API is the same for ADK and LangGraph, so your app does not need to know what is underneath.
 
-## Send your first request
+Start the agent with `harnest serve .`, then try the examples. For every field, see the [HTTP API reference](/harnest/reference/http-api).
 
-Run `harnest serve .` from the agent folder. Send a request from another terminal.
-
-<Tabs>
-  <Tab title="New session">
-    ```bash
-    curl --fail-with-body -sS http://127.0.0.1:1907/responses \
-      -H 'Content-Type: application/json' \
-      -d '{"input":"Hello! What can you help me with?"}'
-    ```
-
-    Read `outputText` and keep `sessionId` for follow-up turns.
-  </Tab>
-  <Tab title="Continue a session">
-    ```bash
-    curl --fail-with-body -sS http://127.0.0.1:1907/responses \
-      -H 'Content-Type: application/json' \
-      -d '{"input":"Tell me more.","sessionId":"REPLACE_WITH_RETURNED_SESSION_ID"}'
-    ```
-  </Tab>
-  <Tab title="Stream events">
-    ```bash
-    curl --fail-with-body -sS -N http://127.0.0.1:1907/responses \
-      -H 'Content-Type: application/json' \
-      -d '{"input":"Hello!","stream":true}'
-    ```
-
-    `-N` disables curl’s output buffering.
-  </Tab>
-</Tabs>
-
-Check the [response status](#response-status-and-recovery) before displaying the answer. A turn can pause for [approval or client input](/harnest/runtime/serving/approvals-and-client-tools).
-
-<Note>
-  For bearer authentication, add `-H "Authorization: Bearer $HARNEST_TOKEN"`. Keep credentials out of [request metadata](/harnest/reference/http-api#response-request).
-</Note>
-
-## Discover the API
-
-Fetch [`/agent`](http://127.0.0.1:1907/agent) for enabled routes. Resolve relative schema URIs against the server address. For typed input, check `POST /responses` in [Swagger UI](http://127.0.0.1:1907/docs) or download the schema.
-
-<Tabs>
-  <Tab title="JSON">
-    ```bash
-    curl --fail-with-body -sS http://127.0.0.1:1907/openapi.json -o openapi.json
-    ```
-  </Tab>
-  <Tab title="YAML">
-    ```bash
-    curl --fail-with-body -sS http://127.0.0.1:1907/openapi.yaml -o openapi.yaml
-    ```
-  </Tab>
-</Tabs>
-
-Set [`server.openapi: false`](/harnest/runtime/serving/server-configuration#hide-api-documentation) to hide documentation routes.
-
-## Endpoints
-
-See the [HTTP route reference](/harnest/reference/http-api#routes) for sessions, media, responses, discovery, and health endpoints. Availability depends on the deployed configuration.
-
-## AG-UI clients
-
-Connect an agent-facing UI through `POST /agui`. Harnest supports streamed text, shared state, frontend tools, and human approval on ADK and LangGraph. See [AG-UI](/harnest/runtime/ag-ui) for supported capabilities, client integration, and interaction contracts.
-
-## Try the CopilotKit demo
-
-Run the [CopilotKit example](/harnest/runtime/ag-ui/copilotkit) to test both frameworks with a local React UI, without a model API key.
-
-## A2A bindings
-
-Declare an A2A HTTP+JSON or JSON-RPC interface in `agent-card.yaml` to mount it beside the neutral API.
-
-See [Agent2Agent (A2A)](/harnest/runtime/a2a) for discovery, Tasks, streaming, and recovery.
-
-## Response modes
-
-<Tabs>
-  <Tab title="JSON">
-    Read `status` and `output` from the response body.
-  </Tab>
-  <Tab title="SSE">
-    Set `"stream": true`. The stream starts with `response.created` and ends with `response.completed` or `error`.
-
-    Cancel by aborting or closing the HTTP request, such as with `AbortController`. SSE is server-to-client only, so it has no cancel frame or terminal acknowledgement after disconnection. Harnest cancels the managed response and awaits cleanup.
-  </Tab>
-  <Tab title="WebSocket">
-    Set `server.live: true` in `config.yaml`, then connect to `/live` on the HTTP server’s host and port. Send a `connect` frame, wait for `session.connected`, then send `response.create` frames. See [Enable WebSockets](/harnest/runtime/serving/server-configuration#enable-websockets).
-
-    Cancel the active response with its server-issued ID:
-
-    ```json
-    {"type":"response.cancel","responseId":"resp_..."}
-    ```
-
-    Harnest waits for managed model and tool cleanup, then sends `response.completed` with `status: "cancelled"`. Partial deltas are not reported as committed output, and the socket remains ready for another `response.create`.
-
-    [Decide an approval](/harnest/runtime/serving/approvals-and-client-tools#decide-an-approval) on the same socket or over HTTP. The socket receives `approval.resolved` before output resumes.
-
-    <Note>Cancellation is cooperative. It does not undo tool or external side effects that already completed.</Note>
-  </Tab>
-</Tabs>
-
-## Response status and recovery
-
-Use the [response lookup](/harnest/runtime/durable-execution#poll-a-response) for JSON, SSE or WebSocket requests. The server returns `404` if the authenticated user or session differs from the original invocation.
-
-To poll or [replay events](/harnest/runtime/durable-execution#reconnect-to-a-stream) across processes, use a durable entrypoint with shared persistent storage. [Recover pending actions](/harnest/runtime/serving/approvals-and-client-tools#recover-a-response) from the original response. Private client input always requires the original process.
-
-Advanced mode keeps the same API where Harnest owns the neutral transport. Recovery is best effort when your application replaces the graph, checkpointer, transport, or tool wiring; Harnest leaves those user-owned boundaries alone.
-
-JSON carries [activity](/harnest/reference/http-api#activity-frames) in `output`. SSE and WebSocket deliver `response.*` frames. [Output policy](/harnest/runtime/lifecycle/output-policy) controls which events reach callers.
+## Send a message and continue
 
 <CodeGroup>
 
-```json JSON output
-[
-  {"type":"agent_activity","agent":"researcher","activity":"started"},
-  {
-    "type":"thinking",
-    "agent":"researcher",
-    "content":[{"type":"thinking_text","text":"Check the constraints"}]
-  },
-  {
-    "type":"agent_metadata",
-    "agent":"researcher",
-    "framework":"langgraph",
-    "model":"provider-model",
-    "finishReason":"stop",
-    "usage":{"inputTokens":42,"outputTokens":9,"totalTokens":51}
-  }
-]
+```bash curl
+curl -sS http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "Where is order A-100?"}'
+
+# Continue with the sessionId from the answer
+curl -sS http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "And when did it arrive?", "sessionId": "f3b43705"}'
 ```
 
-```jsonl Stream frames
-{"type":"response.agent_activity","sequence":1,"responseId":"resp_123","sessionId":"session_123","agent":"researcher","activity":"started"}
-{"type":"response.thinking.delta","sequence":2,"responseId":"resp_123","sessionId":"session_123","agent":"researcher","delta":"Check the constraints"}
-{"type":"response.agent_metadata","sequence":3,"responseId":"resp_123","sessionId":"session_123","agent":"researcher","framework":"langgraph","model":"provider-model","finishReason":"stop","usage":{"inputTokens":42,"outputTokens":9,"totalTokens":51}}
+```python Python
+import httpx
+
+agent = httpx.Client(base_url="http://127.0.0.1:1907", timeout=300)
+
+first = agent.post("/responses", json={"input": "Where is order A-100?"}).json()
+print(first["outputText"])
+
+second = agent.post(
+    "/responses",
+    json={"input": "And when did it arrive?", "sessionId": first["sessionId"]},
+).json()
+print(second["outputText"])
+```
+
+```js JavaScript
+async function ask(input, sessionId) {
+  const response = await fetch("http://127.0.0.1:1907/responses", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ input, sessionId }),
+  });
+  if (!response.ok) throw new Error((await response.json()).detail);
+  return response.json();
+}
+
+const first = await ask("Where is order A-100?");
+const second = await ask("And when did it arrive?", first.sessionId);
+console.log(second.outputText);
 ```
 
 </CodeGroup>
 
-[Raw metadata](/harnest/runtime/lifecycle/output-policy#choose-agent-metadata) can persist in durable output. Native fields in structured output use the `adk` or `langgraph` namespace. See [activity payloads](/harnest/reference/http-api#activity-payloads).
+If the agent requires a [login](/harnest/runtime/authentication-and-credentials), add the header `Authorization: Bearer ...` to each request.
 
-See [multimodal contracts](/harnest/build/models-and-libraries/typed-multimodal-contracts) for typed input, output and media.
+## Check the status first
 
-## Collect feedback on an answer
+`outputText` is the answer only if `status` is `completed`:
 
-Run `harnest serve .` locally and rate a completed answer in Playground. Select the same rating again to withdraw it. Local feedback uses a per-project SQLite file under `~/.harnest/feedback/` and expires 30 days after the answer by default. The browser keeps a private cookie for ownership. API clients using anonymous local mode must retain cookies from `GET /agent` or `POST /responses` across requests. Call `GET /agent` before opening a live socket.
+| `status` | What to do |
+|---|---|
+| `completed` | Show `outputText` |
+| `requires_action` | Someone must approve something, or your app must run a tool. See [respond from your app](/harnest/runtime/serving/approvals-and-client-tools) |
+| `in_progress` | The agent is waiting for something slow. Ask again later with `GET /responses/{id}?sessionId=...` |
+| `failed`, `denied`, `cancelled` | There is no answer |
 
-### Configure the form in Python
+## Show the text while it is written
 
-Define one synchronous factory in `lifecycle/feedback.py`. This example requires a reason for a negative vote and allows a short comment.
+Add `"stream": true`. The server then sends small events instead of one answer:
 
-```python
-from harnest import lifecycle
-from harnest.feedback import Feedback, Reason
+<CodeGroup>
 
-
-@lifecycle.feedback.configure
-def feedback() -> Feedback:
-    return Feedback(
-        prompt="Did this resolve your issue?",
-        positive_label="Yes",
-        negative_label="No",
-        positive_reasons=(),
-        negative_reasons=(
-            Reason("inaccurate", "The answer was incorrect"),
-            Reason("incomplete", "I still need help"),
-        ),
-        require_reason_on_negative=True,
-        allow_comments=True,
-        max_comment_length=500,
-    )
+```bash curl
+curl -sSN http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "Hello!", "stream": true}'
 ```
 
-Set `enabled=False` to turn off feedback, or `playground=False` to keep only the API. Comments and corrections are off by default. Use `allow_corrections=True` for suggested answers. Each text field accepts up to 2,000 characters. Reduce those limits with `max_comment_length` and `max_correction_length`.
+```python Python
+import json
 
-For a deployment, configure [authentication](/harnest/runtime/authentication-and-credentials), register a durable store and set `store="votes"` on the form. The following single-host example needs a writable persistent directory.
+import httpx
 
-```python
-from harnest import lifecycle
-from harnest.feedback import SQLiteFeedbackStore
-
-
-@lifecycle.storage.custom("votes")
-def votes() -> SQLiteFeedbackStore:
-    return SQLiteFeedbackStore("/var/lib/support/feedback.sqlite3")
+with httpx.stream(
+    "POST",
+    "http://127.0.0.1:1907/responses",
+    json={"input": "Hello!", "stream": True},
+    timeout=300,
+) as response:
+    for line in response.iter_lines():
+        if not line.startswith("data: "):
+            continue
+        event = json.loads(line[6:])
+        if event["type"] == "response.text.delta":
+            print(event["delta"], end="", flush=True)
+        elif event["type"] == "response.completed":
+            print("\nStatus:", event["status"])
 ```
 
-For multiple hosts, install `harnest[postgres]` and replace the SQLite factory with a PostgreSQL factory. Configure the same database and agent ID on each replica.
+```js JavaScript
+const controller = new AbortController(); // controller.abort() cancels the answer
 
-```python
-import os
+const response = await fetch("http://127.0.0.1:1907/responses", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ input: "Hello!", stream: true }),
+  signal: controller.signal,
+});
 
-from harnest import lifecycle
-from harnest.feedback import PostgresFeedbackStore
-
-
-@lifecycle.storage.custom("votes")
-def votes() -> PostgresFeedbackStore:
-    return PostgresFeedbackStore(
-        os.environ["FEEDBACK_DATABASE_URL"],
-        pool_options={"min_size": 1, "max_size": 5},
-    )
-```
-
-The first startup creates `harnest_feedback`, `harnest_feedback_outbox` and their indexes. Once provisioned, set `setup_schema=False` to run with a role that can read and write those tables without creating them.
-
-Set `retention_days` on the form to change expiry for new answers. Both stores hide expired entries immediately and prune them in batches as new answers arrive. Edits keep the original expiry. The stores retain references and vote details without copying prompts or replies. Comments and corrections may contain personal information.
-
-### Review feedback
-
-Open **Feedback** in Playground to filter by review status, rating, reason code or completion date. Local anonymous sessions share a reviewer inbox only within the same browser profile and project. In an authenticated app, set the boolean claim `harnest:feedback:review` to `True` on the `AuthPrincipal` only after verifying the caller's reviewer role. This grants access to all submitted votes, comments and corrections for that agent. A reviewer can mark a vote reviewed or reopen it. Only its owner can edit or withdraw it.
-
-After reviewing a negative vote, choose **Draft eval**. Enter a sanitized example and an independently verified expected response. Save the case to a suite or download it when workspace editing is unavailable. Both fields start blank to keep private conversation text and unverified corrections out of the regression suite.
-
-For a custom client, discover `endpoints.feedbackInbox` on `GET /agent`. A custom store must implement `FeedbackInbox` to expose these routes.
-
-| Request | Result |
-| --- | --- |
-| `HEAD /feedback/inbox` | Returns 204 for authorized reviewers. |
-| `GET /feedback/inbox?reviewed=false&rating=negative&limit=25` | Returns the newest matching votes and a `nextCursor`. Pass it as `cursor` for the next page. The maximum page size is 100. |
-| `PUT /feedback/inbox/{responseId}` | Send `{"revision":1,"reviewed":true}` using the current vote revision. Send `false` to reopen. Refresh after a 412. |
-
-You can also filter by `reason` and completion time in Unix seconds, with inclusive `since` and exclusive `until`. Each vote's `updatedAt` uses Unix milliseconds. The totals `eligible`, `positive`, `negative` and `pending` cover the whole completion window across all pages and vote filters. Editing a vote reopens it. Withdrawing a vote removes it from the inbox.
-
-### Handle feedback changes
-
-Add hooks alongside your feedback factory. Each accepts two arguments, can be synchronous or asynchronous and must return `None`.
-
-```python
-import logging
-
-from harnest import lifecycle
-from harnest.feedback import FeedbackRejected
-
-logger = logging.getLogger(__name__)
-
-
-@lifecycle.feedback.before
-def validate(ctx, vote):
-    if vote.comment and "@" in vote.comment:
-        raise FeedbackRejected()
-
-
-@lifecycle.feedback.after
-async def changed(ctx, event):
-    logger.info("Feedback change %s", event.kind)
-
-
-@lifecycle.feedback.on_error
-def failed(ctx, failure):
-    logger.warning("Feedback %s failed with %s", failure.phase, failure.error_type)
-```
-
-- `before` runs on a changed vote after ownership and form validation. Raise `FeedbackRejected` to return 422. Withdrawal always bypasses this hook.
-- `after` receives `created`, `updated` or `withdrawn` events with a revision, rating and reason code. The event omits free text. Each listener gets a durable notification in the same transaction as the vote. Use `ctx.event_id` to deduplicate side effects across retries. Keep the listener's file path and function name stable while deliveries are pending.
-- `on_error` receives the phase and exception type for unexpected validation, vote storage or notification callback failures. A rejected vote is an expected policy decision.
-
-The server retries failed notifications in revision order per listener and response. It stops after five failed attempts or when the response expires. A callback failure leaves the committed vote intact. Custom stores need `FeedbackOutbox` for `after` hooks. Both built-in stores support all three hooks.
-
-### Integrate a client
-
-Check `endpoints.feedback` on `GET /agent`. Keep the session ID and the completed answer's `id` (JSON) or `responseId` (SSE and live). Wait for `status: completed`, including after approval. All three methods use `/responses/{responseId}/feedback?sessionId={sessionId}` with the original user's credentials.
-
-| Method | Result |
-| --- | --- |
-| GET | Read `form`, `vote` (initially null), `revision` and `expiresAt` in Unix seconds. |
-| PUT | Replace the vote. Omitted optional fields are cleared. |
-| DELETE | Withdraw the vote and remove its text. Returns 204. |
-
-Use `form.positive` and `form.negative` for labels, reason choices and `requireReason`. A zero `maxCommentLength` or `maxCorrectionLength` disables that field. Translate labels in your client and submit stable codes. For the form above, a negative vote could look like this.
-
-```json
-{
-  "rating": "negative",
-  "reason": "inaccurate",
-  "comment": "The total included a cancelled item."
+const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+let buffer = "";
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buffer += value;
+  const events = buffer.split("\n\n");
+  buffer = events.pop();
+  for (const text of events) {
+    const data = text.split("\n").find((line) => line.startsWith("data: "));
+    if (!data) continue;
+    const event = JSON.parse(data.slice(6));
+    if (event.type === "response.text.delta") show(event.delta);
+    if (event.type === "response.completed") finish(event);
+  }
 }
 ```
 
-Send JSON with `Content-Type: application/json`. To protect concurrent edits, copy the last response's `ETag` into `If-Match` on PUT or DELETE. Refresh after a 412. Invalid fields return 422. Unknown, expired and other users' answers return 404. To restore a transcript, use `GET /sessions/{sessionId}/feedback` with up to 50 repeated `responseId` query parameters.
+```text What the server sends
+event: response.created
+data: {"type": "response.created", "sequence": 0, "responseId": "resp_9eb8", "sessionId": "0deb", "metadata": {}}
 
-## Pagination properties
+event: response.text.delta
+data: {"type": "response.text.delta", "sequence": 2, "responseId": "resp_9eb8", "sessionId": "0deb", "agent": "support", "delta": "Hello"}
 
-Follow `nextCursor` unchanged until it is `null`. Cursors are scoped to the user and, for transcripts, the session. See [pagination limits](/harnest/reference/http-api#pagination).
+event: response.completed
+data: {"type": "response.completed", "sequence": 4, "responseId": "resp_9eb8", "sessionId": "0deb", "status": "completed", "outputText": "Hello"}
+```
 
-Malformed or cross-user cursors return `400`.
+</CodeGroup>
 
-## Playground
+The last event is `response.completed`, with the whole answer, or `error`. `response.completed` can also have the status `requires_action`, so check it here too. Other events tell you that a [tool is running](/harnest/reference/http-api#activity-frames). Ignore the types that you do not know.
 
-The playground uses the neutral API for conversations and activity. **Live** is available only when the server advertises `/live`.
+To cancel, close the connection. The agent stops. What a tool has already done, such as sending an email, is not undone.
 
-Use the copy icon below a message to copy the original prompt or Markdown reply. A checkmark confirms the copy. Tool activity and feedback stay out of the copied text. Use the thumbs beside the copy icon to [rate a completed answer](#collect-feedback-on-an-answer).
+## Keep one connection open
 
-Open `/?session=<id>` to restore an owned session. Enter its full ID if it is outside the session picker’s current page.
+A WebSocket lets both sides send at any time. Use it for voice, or if you want to cancel and approve without new requests. Turn it on first:
 
-| Auth path | Browser behavior |
+<CodeGroup>
+
+```yaml config.yaml
+server:
+  live: true
+```
+
+```js In the browser
+const socket = new WebSocket("ws://127.0.0.1:1907/live");
+const send = (message) => socket.send(JSON.stringify(message));
+let running;
+
+socket.onopen = () => send({ type: "connect" }); // add sessionId to continue one
+
+socket.onmessage = ({ data }) => {
+  const event = JSON.parse(data);
+  switch (event.type) {
+    case "session.connected":
+      send({ type: "response.create", input: "Hello!" });
+      break;
+    case "response.created":
+      running = event.responseId;
+      break;
+    case "response.text.delta":
+      show(event.delta);
+      break;
+    case "approval.requested":
+      send({
+        type: "approval.decision",
+        responseId: event.responseId,
+        approvalId: event.approval.id,
+        decision: confirm(event.approval.message) ? "approve" : "deny",
+      });
+      break;
+  }
+};
+
+function cancel() {
+  send({ type: "response.cancel", responseId: running });
+}
+```
+
+</CodeGroup>
+
+Wait for `session.connected` before you send the first message. After a cancelled answer, the connection stays open for the next one.
+
+A browser cannot add a login header to a WebSocket. Use a cookie from the same website instead.
+
+## Reconnect
+
+If the connection breaks while the agent works, a [durable](/harnest/runtime/durable-execution) run goes on. Your app can get the result later, or continue the stream where it stopped. See [recover and reconnect](/harnest/runtime/durable-execution/recover-and-reconnect).
+
+## Show old conversations
+
+`GET /sessions` lists the user's conversations, and `GET /sessions/{id}/messages` returns the messages of one. You get up to 100 at a time. If `nextCursor` is not `null`, send it back as `cursor` to get the next ones.
+
+## Find out what an agent offers
+
+| Address | |
 |---|---|
-| HTTP and SSE bearer token | Kept in page memory |
-| Authenticated WebSocket | Requires a same-origin cookie |
+| `/agent` | The name of the agent, and the endpoints that are on |
+| `/docs` | Try the API in the browser |
+| `/openapi.json` | Generate a client for your language. It includes [typed input and output](/harnest/build/agents/structured-output) and [your own routes](/harnest/runtime/custom-http-endpoints) |
 
-Browsers cannot add arbitrary authorization headers to a WebSocket handshake.
+## Other ways to connect
+
+<CardGroup cols={2}>
+  <Card title="AG-UI" icon="window" href="/harnest/runtime/ag-ui">
+    Use CopilotKit or another ready-made chat interface.
+  </Card>
+  <Card title="A2A" icon="network-wired" href="/harnest/runtime/a2a">
+    Let another agent call this one.
+  </Card>
+</CardGroup>

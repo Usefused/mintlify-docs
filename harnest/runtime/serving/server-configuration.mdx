@@ -1,39 +1,52 @@
 ---
 icon: "sliders"
-title: "Server configuration"
-sidebarTitle: "Server config"
-description: "Override standalone server defaults in your project config."
+title: "Configure the server"
+sidebarTitle: "Configure the server"
+description: "Change the port, the limits, and which parts of the API are on."
 ---
 
-Local `harnest serve` listens on `127.0.0.1:1907` with the playground enabled by default. Compiled launchers serve the agent API without the playground. You do not need a separate server configuration file.
-
-Add a root `server:` section to `config.yaml` only when you want to change a default. Each section and setting is optional:
+Without any settings, the server listens on `127.0.0.1:1907`. Only your own computer can reach it. That is right while you build. Before you deploy, you usually change a few things.
 
 ```yaml config.yaml
-# Alongside apiVersion, kind, metadata, and spec:
+# Below apiVersion, kind, metadata, and spec:
 server:
+  live: true
   http:
-    port: 9090
+    host: 0.0.0.0
+    port: ${PORT}
+    allowRemote: true
+    requestTimeoutSeconds: 600
+    maxConcurrentRequests: 50
   limits:
     maxRequestBytes: 10MiB
 ```
 
-This changes the port and request-size limit. Every other server setting retains its default.
+Write only what you want to change. For all settings and their defaults, see the [reference](/harnest/reference/server-configuration).
+
+| This example | |
+|---|---|
+| `live` | Turns on the [WebSocket](/harnest/runtime/serving/neutral-api#keep-one-connection-open) at `/live` |
+| `host`, `allowRemote` | Other computers can connect. You need both, so that it does not happen by accident |
+| `port: ${PORT}` | The value comes from an environment variable when the server starts |
+| `requestTimeoutSeconds` | An answer may take ten minutes |
+| `maxConcurrentRequests` | 50 requests at the same time. The next one gets `503` |
+| `maxRequestBytes` | A request may have 10 MB, for example with a photo |
+
+<Warning>
+  `allowRemote: true` opens the door. It does not add a lock. Set up [sign-in](/harnest/runtime/authentication-and-credentials) and HTTPS before others can reach the server.
+</Warning>
+
+## How many requests at once?
+
+The limit protects the server, your database, and your account with the model provider. Most of the time, an agent waits for the model, so one server can handle many requests. Start low, test with real questions, and raise it while answers stay fast.
+
+This is for each server. If one is not enough, run [more of them](/harnest/runtime/serving/production). It is not a limit per user or per minute.
 
 ## Enable WebSockets
 
-AG-UI is enabled by default. Set `server.agui: false` to disable `POST /agui` and remove its discovery entry. It accepts a boolean or an exact environment reference such as `${AGUI_ENABLED}`. Embedding applications can pass `agui_enabled=False` to `create_fastapi_app` or `create_neutral_app`. Rebuild and restart after changing authored settings.
+Set `live: true`. The WebSocket uses the same address and port as everything else. Behind HTTPS, clients use `wss://`.
 
-Set `live: true` under `server` to enable live WebSocket connections:
-
-```yaml config.yaml
-server:
-  live: true
-```
-
-This enables `WS /live` on the same host and port as HTTP, such as `ws://127.0.0.1:1907/live`. It does not open a second listener or require another port. Use `wss://` when your deployment terminates TLS.
-
-With `live: false`, HTTP and SSE remain available, but all WebSocket routes are disabled. The playground hides its live transport.
+AG-UI is on by default. To turn it off, set `agui: false`.
 
 ## Hide API documentation
 
@@ -42,64 +55,25 @@ server:
   openapi: false
 ```
 
-This disables `/docs`, `/redoc`, `/openapi.json`, and `/openapi.yaml`, and removes their links from the playground, `/agent`, and startup output. The agent API still works. Hiding documentation is not authentication; protect the API separately for deployment.
+This removes `/docs`, `/redoc`, and `/openapi.json`. The API still works. It hides the description, and does not protect anything.
 
-With `openapi: true`, local and compiled servers expose both schema formats. Local startup prints their URLs.
+## Values from the environment
 
-## Server properties
+`${NAME}` must be the whole value. `${HOST}:8080` does not work. If the variable is missing, or is not a number where one is needed, the server does not start and tells you which one.
 
-See the [server settings reference](/harnest/reference/server-configuration) for all properties and defaults. Configure only the values your deployment needs; omitted settings retain their defaults.
+Options on the command line win over the file, for this one start: `harnest serve . --port 9090`.
 
-## Environment references
+## After you compile
 
-Use exact `${NAME}` values when a setting comes from the server's startup environment:
+[Compiling](/harnest/build/compile) writes the settings to `server.yaml` in the output. Whoever runs the server can change them there and restart, without the source code.
 
-```yaml config.yaml
-server:
-  live: ${LIVE_ENABLED}
-  http:
-    port: ${PORT}
-  playground:
-    enabled: ${PLAYGROUND_ENABLED}
-```
+In your project, you can also keep the settings in a `server.yaml` of your own in place of the `server:` section. Use one or the other, not both. In `server.yaml`, `live` is on by default.
 
-Compilation preserves these references. The standalone launcher resolves and type-checks them at startup. Partial interpolation and missing, empty, or invalid values fail. Boolean environment values must be `true` or `false`.
+## What does not belong here
 
-## Concurrency and throughput
+- Passwords and keys: in [environment variables](/harnest/build/project-configuration)
+- Who may connect: [sign-in](/harnest/runtime/authentication-and-credentials)
+- Where data is saved: [storage](/harnest/runtime/checkpoints-and-storage)
+- Number of servers, memory, and CPU: [containers](/harnest/runtime/serving/provisioning)
 
-`server.http.maxConcurrentRequests` limits concurrent in-flight requests in each server process. It counts requests in progress, not open connections, so idle keep-alive connections do not use slots. The limit applies to Harnest's routes and ADK's native routes alike. Requests over the limit receive HTTP `503 Service Unavailable`.
-
-With `harnest serve`, Playground page and file loads (`GET /` and `/_harnest/*`) do not count toward the limit. Playground actions, such as evaluation runs, still count.
-
-This is an admission limit, not a requests-per-second rate limit or a throughput promise. Tune concurrency against model quotas and downstream capacity; raising it can worsen saturation.
-
-Choose the value from load tests that use representative agents and production dependencies. Scale replicas separately through your deployment platform.
-
-## Configuration boundary
-
-| Put in `config.yaml` → `server` | Configure elsewhere |
-|---|---|
-| Bind address | Authentication |
-| Timeout and concurrency | TLS |
-| Request-size limits | Secrets |
-| Playground toggle | Durable storage |
-| Local operator settings | Replicas and network policy |
-
-Use [`harnest-deployment.yaml`](/harnest/runtime/serving/provisioning) for infrastructure limits and replicas.
-
-<Warning>
-  `allowRemote: true` only permits the bind. It does not add authentication, TLS, or network policy.
-</Warning>
-
-Explicit serve flags temporarily override server settings.
-
-## Separate server configuration
-
-An authored `server.yaml` can supply server settings. It is mutually exclusive with the root `server:` section in `config.yaml`. In `server.yaml`, `live` defaults to `true`.
-
-## Compiled artifacts
-
-Compilation writes `server.yaml` beside the launcher. Operators can replace it and restart, or edit project configuration and recompile.
-
-Python applications that directly embed `create_fastapi_app` or `create_neutral_app` can pass `live_enabled=False` to disable WebSockets. `live_enabled` defaults to `True` in these embedding APIs; the standalone launcher passes its resolved server setting.
-Pass `agent_principal_required=True` to apply the same [invocation grant policy](/harnest/reference/server-configuration) when embedding the server directly.
+If you start the server from your own Python program with `create_fastapi_app`, pass the settings as arguments. See the [runtime reference](/harnest/reference/api/runtime).

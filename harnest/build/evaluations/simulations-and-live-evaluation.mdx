@@ -1,151 +1,124 @@
 ---
-icon: "flask"
-title: "Simulations and live inference"
-sidebarTitle: "Simulations & live inference"
-description: "Evaluate generated text or audio user turns and run ADK agents through bidirectional live inference."
+icon: "masks-theater"
+title: "Simulate a user"
+sidebarTitle: "Simulate a user"
+description: "Let a model play the customer, so you can test conversations that you cannot write down in advance."
 ---
 
-A conversation scenario describes a goal instead of scripting every user turn. An ADK user simulator sends the fixed first prompt, generates follow-up messages from the plan, and stops when the task is complete or the turn limit is reached.
+A fixed script cannot react. If your agent asks "Which order?", the next line of the script may not answer. In a simulation, a second model plays the user. You describe what this person wants, and the model keeps talking until it has it or runs out of turns.
 
-Text scenarios work with ADK and LangGraph. Audio simulation and `liveModelConfig` are ADK-only.
+Use a simulation when the *way* to the result can vary. Use a [normal case](/harnest/build/evaluations/eval-sets-and-configuration) when it should not, because that is cheaper and easier to repeat.
 
-## Author a conversation scenario
+## Write one
 
-```json tests/evals/city-facts-simulation.evalset.json
+<CodeGroup>
+
+```json tests/evals/refund-chat.evalset.json
 {
-  "eval_set_id": "city-facts-simulation",
-  "name": "Simulated city fact conversation",
+  "eval_set_id": "refund-chat",
+  "name": "A customer wants a refund",
   "eval_cases": [
     {
-      "evalId": "simulated_paris_fact_finding",
+      "evalId": "forgot_order_number",
       "conversationScenario": {
-        "startingPrompt": "I would like one verified fact about Paris.",
-        "conversationPlan": "Ask the agent to verify a fact about Paris. Make sure it identifies France as the country whose capital is Paris. Once it has done so, end the conversation. Do not ask about another city."
-      },
-      "sessionInput": {
-        "appName": "city_facts",
-        "userId": "simulated-eval-user",
-        "state": {}
+        "startingPrompt": "Hi, I want my money back.",
+        "conversationPlan": "You bought a lamp and it arrived broken. You want a refund. You do not mention the order number until the agent asks. Then say it is A-100. When the agent confirms the refund, say thanks and end the conversation. Do not ask about anything else."
       }
     }
   ]
 }
 ```
 
-Write the plan as observable user intent. Include completion conditions, allowed follow-ups, and actions the simulator must avoid. The simulator receives conversation history on each turn.
-
-## Configure the simulator
-
-<Tabs>
-  <Tab title="Text">
-    ```json tests/evals/test_config.json
-    {
-      "criteria": {
-        "per_turn_user_simulator_quality_v1": {
-          "threshold": 0.8,
-          "stopSignal": "</finished>",
-          "judgeModelOptions": {
-            "numSamples": 1
-          }
-        }
-      },
-      "userSimulatorConfig": {
-        "type": "llm_backed",
-        "maxAllowedInvocations": 4,
-        "includeFunctionCalls": true
-      }
-    }
-    ```
-
-    | Property | Default | Purpose |
-    |---|---:|---|
-    | `type` | Legacy fallback is `llm_backed` | Selects the simulator; write it explicitly |
-    | `model` | Configured `OPENAI_MODEL` | Generates subsequent user turns; an explicit ADK model ID overrides the shared model |
-    | `modelConfiguration` | ADK default generation config | Google GenAI generation options for the simulator |
-    | `maxAllowedInvocations` | `20` | Stops a runaway conversation; includes the fixed starting prompt |
-    | `includeFunctionCalls` | `false` | Includes tool calls and responses in history shown to the simulator |
-    | `customInstructions` | ADK's built-in prompt | Replaces the simulator prompt template |
-
-    A custom instruction template must contain `{{ stop_signal }}`, `{{ conversation_plan }}`, and `{{ conversation_history }}`. Include `{{ persona }}` if the scenario uses a user persona. Harnest validates this through ADK before running the eval.
-
-    An explicit `userSimulatorConfig.model` overrides `OPENAI_MODEL`. Otherwise, simulators use the shared model configuration, even when `userSimulatorConfig` is omitted. Compatible agent transports are reused; native providers need their own credentials.
-
-    `per_turn_user_simulator_quality_v1` is optional, but it is the metric designed to verify that generated user messages followed the scenario. Its `stopSignal` should match the simulator stop signal; `</finished>` is the shared default.
-  </Tab>
-  <Tab title="Audio (ADK)">
-    The `llm_audio` simulator synthesizes speech from each generated turn.
-
-    ```json tests/evals/test_config.json
-    {
-      "criteria": {
-        "per_turn_user_simulator_quality_v1": {
-          "threshold": 0.8,
-          "stopSignal": "</finished>",
-          "judgeModelOptions": {
-            "numSamples": 1
-          }
-        }
-      },
-      "userSimulatorConfig": {
-        "type": "llm_audio",
-        "maxAllowedInvocations": 4,
-        "audioModel": "cloud_tts",
-        "audioModelConfiguration": {
-          "speechConfig": {
-            "voiceConfig": {
-              "prebuiltVoiceConfig": {"voiceName": "en-US-Studio-O"}
-            },
-            "languageCode": "en-US"
-          }
-        },
-        "includeTextWithAudio": true
-      }
-    }
-    ```
-
-    | Property | Default | Purpose |
-    |---|---:|---|
-    | `audioModel` | `cloud_tts` | Google Cloud TTS adapter or another audio model ID resolved by ADK |
-    | `audioModelConfiguration` | US English Studio voice | Voice and response modality configuration |
-    | `includeTextWithAudio` | `true` | Emits text next to the synthesized audio part |
-
-    `cloud_tts` uses Application Default Credentials. `GOOGLE_CLOUD_PROJECT` is used as its quota project when present. If you select a native model such as a Gemini TTS model, provide that model provider's credentials and set its response modalities to audio.
-  </Tab>
-</Tabs>
-
-<Warning>
-  Set a finite `maxAllowedInvocations` to bound model costs. ADK accepts `-1` for unlimited turns.
-</Warning>
-
-## Select ADK live inference
-
-`liveModelConfig` changes the inference path used for the agent under test. Use it for an ADK agent configured with a bidirectional live model.
-
-```json tests/evals/test_config.json
+```json tests/evals/refund-chat.test_config.json
 {
   "criteria": {
-    "safety_v1": 0.9
+    "rubric_based_multi_turn_trajectory_quality_v1": {
+      "threshold": 1.0,
+      "rubrics": [
+        {
+          "rubricId": "asks_for_order",
+          "rubricContent": {
+            "textProperty": "The agent asks for the order number before it starts a refund."
+          }
+        }
+      ]
+    },
+    "per_turn_user_simulator_quality_v1": {
+      "threshold": 0.8,
+      "stopSignal": "</finished>"
+    }
   },
-  "liveModelConfig": {
-    "timeoutSeconds": 300
+  "userSimulatorConfig": {
+    "type": "llm_backed",
+    "maxAllowedInvocations": 6
   }
 }
 ```
 
-`timeoutSeconds` is the wait limit for live model turn completion and defaults to `300`.
+```bash Run it
+harnest test . --evals
+```
 
-<Warning>
-  LangGraph `--evals` rejects any non-null `liveModelConfig`. Use text evals for portable behavior and an opted-in [smoke test](/harnest/build/testing-and-compilation#smoke-tests) for LangGraph bidirectional media.
-</Warning>
+</CodeGroup>
 
-## Configure models and services
+- `startingPrompt` is the first message, word for word.
+- `conversationPlan` tells the model who it is. Say what the person wants, what they hold back, when they are satisfied, and what they must not do. Without an ending, the conversation drifts.
+- `maxAllowedInvocations` is the most turns there can be, including the first. Always set it. The default is 20, and `-1` means no limit, which can become expensive.
 
-Simulation can involve three independently authenticated components. They all inherit the environment of the Harnest command:
+There is no expected answer, because you do not know what will be said. So use scores that do not need one: a [rubric](/harnest/build/evaluations/metrics#give-the-judge-your-own-rules) for the agent, as here, or your own [code](/harnest/build/evaluations/custom-metrics).
 
-| Component | Configuration | Verified setup |
+`per_turn_user_simulator_quality_v1` checks the *user*. If the simulated customer did not follow the plan, the result says nothing about your agent. Look at this score first when a case fails.
+
+## Settings of the simulated user
+
+| Setting | Default | What it does |
 |---|---|---|
-| Agent under test | [`LiteLLMModel.from_openai_environment()`](/harnest/reference/api/model#litellmmodel-from_openai_environment) | Shared `OPENAI_MODEL`, `OPENAI_BASE_URL`, and optional `OPENAI_API_KEY` |
-| Text simulator and per-turn judge | Omitted `model` and `judgeModel` | Same compatible API environment; explicit native provider IDs require their own credentials |
-| Cloud audio synthesis | `audioModel: "cloud_tts"` | Enable Google Cloud Text-to-Speech and provide Application Default Credentials |
+| `type` | `llm_backed` | `llm_audio` speaks instead of writing. See below |
+| `model` | `OPENAI_MODEL` | The model that plays the user |
+| `maxAllowedInvocations` | `20` | The most turns |
+| `includeFunctionCalls` | `false` | Lets the simulated user see the agent's tool calls. Real users cannot |
+| `customInstructions` | A built-in prompt | Replaces the prompt. It must contain `{{ stop_signal }}`, `{{ conversation_plan }}`, and `{{ conversation_history }}` |
+| `modelConfiguration` | None | Options for the model, such as the temperature |
 
-Simulation makes live, potentially paid calls. Follow [Configure a model](/harnest/build/models-and-libraries/configure-a-model) and keep credentials out of eval JSON. Compatible API keys do not authenticate Cloud TTS or native Google evaluation services.
+One simulated conversation can use three models: your agent, the user, and the judge. Each needs its own key if it comes from another provider.
+
+## Speak to an ADK agent
+
+With `llm_audio`, the simulated user's words become speech. This works only with ADK.
+
+```json tests/evals/test_config.json
+{
+  "criteria": {
+    "per_turn_user_simulator_quality_v1": {"threshold": 0.8, "stopSignal": "</finished>"}
+  },
+  "userSimulatorConfig": {
+    "type": "llm_audio",
+    "maxAllowedInvocations": 4,
+    "audioModel": "cloud_tts",
+    "audioModelConfiguration": {
+      "speechConfig": {
+        "languageCode": "en-US",
+        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "en-US-Studio-O"}}
+      }
+    },
+    "includeTextWithAudio": true
+  }
+}
+```
+
+`cloud_tts` is Google Cloud Text-to-Speech. Enable it in your project and sign in with Application Default Credentials. `includeTextWithAudio` also sends the words as text.
+
+## Test a live voice agent
+
+If your ADK agent uses a model that listens and speaks at the same time, add `liveModelConfig`. The evaluation then talks to it in the same way:
+
+```json tests/evals/test_config.json
+{
+  "criteria": {"safety_v1": 0.9},
+  "liveModelConfig": {"timeoutSeconds": 300}
+}
+```
+
+`timeoutSeconds` is how long to wait for the end of a turn.
+
+LangGraph does not support speech or live models in evaluations, and refuses these settings. Use text here, and a [smoke test](/harnest/build/testing-and-compilation#smoke-tests) for audio.

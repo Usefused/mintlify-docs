@@ -1,0 +1,106 @@
+---
+icon: "lock"
+title: "Limit which MCP tools the agent can use"
+sidebarTitle: "Permissions"
+description: "Hide tools from everyone, ask before dangerous ones, or decide for each user."
+---
+
+When you connect an MCP server, the agent gets every tool that it offers. A server for your shop may have `search_products`, but also `delete_product`. You did not write these tools, and you may not even know all of them. So decide which ones the agent may use.
+
+| You want | Do this |
+|---|---|
+| Nobody should have a tool | Leave it out of `tools` |
+| A person should agree first | Use `@require_human_approval` |
+| Some users may, others may not | Give the tools permissions |
+
+## Hide tools from everyone
+
+List what you want. The agent does not see the others, also if the server adds new ones later:
+
+```python mcp/catalog.py
+import os
+
+from harnest.mcp import MCPClient
+
+
+def client() -> MCPClient:
+    return MCPClient.streamable_http(
+        os.environ["CATALOG_MCP_URL"],
+        tools=["search_products", "get_product"],
+    )
+```
+
+`harnest mcp inspect catalog` shows you all the names. This is the best start for every server, also because the model chooses better from a short list.
+
+## Decide for each user
+
+Here, everyone may search, but only managers may change a product. Give each tool the name of a permission, and say which permissions each user has:
+
+<CodeGroup>
+
+```python mcp/catalog.py
+import os
+
+from harnest.mcp import MCPClient
+
+
+def client() -> MCPClient:
+    return MCPClient.streamable_http(
+        os.environ["CATALOG_MCP_URL"],
+        tool_permissions={
+            "search_products": "catalog.read",
+            "get_product": "catalog.read",
+            "update_product": "catalog.write",
+        },
+    )
+```
+
+```python lifecycle/permissions.py
+from harnest import lifecycle
+from harnest.agent import AgentRuntimePrincipal
+
+
+@lifecycle.http.agent_principal
+def permissions_for(_connection, principal) -> AgentRuntimePrincipal:
+    permissions = {"catalog.read"}
+    if principal.claims.get("role") == "manager":
+        permissions.add("catalog.write")
+    return AgentRuntimePrincipal.create(permissions=permissions)
+```
+
+</CodeGroup>
+
+A tool that is not in the list is not available to anyone. This protects you when the server adds a tool that you have not heard of.
+
+Your own tools in `tools/` then need permissions too. See [limit permissions](/harnest/runtime/agent-runtime-principals), which also shows how to set permissions by rule, for a server with a hundred tools.
+
+The server's [documents and prompts](/harnest/build/mcp-client/resources-and-prompts) are not available either, unless you add `permission="catalog.use"` to the client. Users then need `catalog.use` for everything from this server, and the permission in the list as well.
+
+## Ask a person first
+
+Put `@require_human_approval` above `client()`, and name the tools:
+
+```python mcp/catalog.py
+import os
+
+from harnest.agent.approval import require_human_approval
+from harnest.mcp import MCPClient
+
+
+@require_human_approval(
+    message="Change the product catalog?",
+    tools=["update_product", "delete_product"],
+)
+def client() -> MCPClient:
+    return MCPClient.streamable_http(os.environ["CATALOG_MCP_URL"])
+```
+
+The agent searches freely. Before it changes something, the user sees the question and decides. See [human in the loop](/harnest/build/human-in-the-loop) for what happens in your app.
+
+Without `tools`, it asks before *every* tool of this server.
+
+If one of the names does not exist on the server, the connection fails. So a typing mistake cannot switch off the question.
+
+## The server has the last word
+
+All of this decides what *your agent* tries to do. The server must still check who is calling, because others can call it too. To send each user's own login, and not one shared token, see [use the caller's own account](/harnest/build/mcp-client#use-the-callers-own-account).

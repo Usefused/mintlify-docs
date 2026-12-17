@@ -1,0 +1,76 @@
+---
+icon: "inbox"
+title: "Review feedback"
+sidebarTitle: "Review feedback"
+description: "Read the votes, and turn bad answers into tests."
+---
+
+A thumb down tells you that something went wrong. It helps only if someone looks at it, finds the reason, and makes sure that it does not happen again. Harnest has an inbox for this.
+
+## In the playground
+
+Run `harnest serve .`, rate an answer, and open **Feedback**. You can filter by rating, reason, and date, and mark a vote as reviewed when you have dealt with it.
+
+For a bad answer, choose **Draft eval**. You write down a question like the one that went wrong, and the answer that would have been right. Harnest adds it to your [evaluations](/harnest/build/evaluations). From then on, each release is checked against it.
+
+Both fields are empty on purpose. The user's own words may be private, and their correction may be wrong. Write an example of your own.
+
+## In production
+
+The playground is not part of a deployed agent. There, the inbox is an API, and you can show it in your own admin tool. First say who may read it. People with this claim can see **all** votes and comments for the agent:
+
+```python lifecycle/auth.py
+from harnest import lifecycle
+from harnest.auth import AuthenticationError, AuthPrincipal
+from harnest.lib.identity import check_token
+
+
+@lifecycle.authenticate
+async def authenticate(connection, _principal):
+    user = await check_token(connection.headers.get("authorization"))
+    if user is None:
+        raise AuthenticationError()
+    return AuthPrincipal(
+        user_id=user.id,
+        claims={"harnest:feedback:review": "support-lead" in user.roles},
+    )
+```
+
+The claim must be `True` or `False`. `check_token` is your own code.
+
+<CodeGroup>
+
+```bash Get open complaints
+curl -sS "https://support.example.com/feedback/inbox?rating=negative&reviewed=false" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```bash Mark one as reviewed
+curl -sS -X PUT https://support.example.com/feedback/inbox/resp_3836bfb2 \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"revision": 1, "reviewed": true}'
+```
+
+```bash May I review?
+curl -sS -o /dev/null -w '%{http_code}\n' -I https://support.example.com/feedback/inbox \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+</CodeGroup>
+
+| Filter | |
+|---|---|
+| `rating` | `positive` or `negative` |
+| `reviewed` | `true` or `false` |
+| `reason` | One of your reason codes |
+| `since`, `until` | When the answer was given, in seconds since 1970 |
+| `limit`, `cursor` | Up to 100 at a time. Send `nextCursor` back as `cursor` |
+
+The answer also contains totals: how many answers there were, and how many were rated. They ignore your filters, except for the dates.
+
+`revision` is the version of the vote that you have read. If the user has changed the vote since, you get `412`. Read it again. When a user changes a vote, it becomes open again. When they withdraw it, it disappears.
+
+The last command returns `204` if you may review. Use it to decide whether to show the page.
+
+A reviewer cannot change what the user wrote.

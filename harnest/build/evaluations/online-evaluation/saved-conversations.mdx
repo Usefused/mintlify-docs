@@ -1,0 +1,98 @@
+---
+icon: "clock-rotate-left"
+title: "Learn from saved conversations"
+sidebarTitle: "Saved conversations"
+description: "Save real conversations, try a new score on them, and turn a failure into a test."
+---
+
+Suppose you write a new rule today: the agent must look up an order before it makes a refund. How often did it break this rule last week? If you saved the conversations, you can find out now, without asking the agent anything again.
+
+## Save whole conversations
+
+The agent sees one reply at a time. To find the replies of one conversation again, they need a common ID. The real session ID would work, but it leads straight to a customer. Instead, Harnest can make a code from it with a secret that only you have:
+
+```python lifecycle/archive.py
+import os
+
+from harnest import evals
+
+
+@evals.online(
+    store="quality",
+    conversation_secret=bytes.fromhex(os.environ["CAPTURE_KEY_HEX"]),
+)
+def archive(event: evals.Event):
+    return evals.capture(
+        reason="review",
+        conversation_id=event.conversation_id,
+        tool_calls=event.tool_calls,
+    )
+```
+
+Make the secret once with `openssl rand -hex 32` and use it on all servers. Harnest also reads this file when it compiles, so set the variable there too. Any valid value will do for compiling. If you change it, old and new replies no longer belong together.
+
+This saves the names of the tools and whether they failed. It does not save what was said. To keep the text as well, [decide which text](/harnest/build/evaluations/production-capture#save-the-text-of-a-conversation) first.
+
+<Warning>
+  Ask whether you may keep the data. A flag in the request, such as `save_for_review`, is not proof that the user agreed, because whoever sends the request can set it.
+</Warning>
+
+You have to save each reply when it happens. You cannot go back later for the earlier ones.
+
+## Try a new score
+
+This script checks the rule on one saved conversation. Run it from the agent's folder, with the same environment variables:
+
+```python review.py
+import asyncio
+
+from harnest.evals import Event, Metric, SQLiteEvalStore, evaluate_capture
+
+
+def lookup_before_refund(event: Event) -> float | None:
+    """1 if the agent looked up the order first, 0 if it did not."""
+    names = [call.name for call in event.tool_calls]
+    if "refund_order" not in names:
+        return None
+    return float("lookup_order" in names[:names.index("refund_order")])
+
+
+async def main() -> None:
+    rule = Metric("lookup_first", lookup_before_refund, version="1", threshold=1)
+    store = SQLiteEvalStore("/var/lib/support/quality.db", namespace="support-prod")
+    await store.start()
+    try:
+        seen = set()
+        for record in await store.list(limit=100):
+            group = record.conversation_id
+            if group is None or group in seen:
+                continue
+            seen.add(group)
+            for turn in await store.conversation(group, limit=100):
+                for score in await evaluate_capture(turn, metrics=[rule]):
+                    print(group[:8], score.metric, score.status, score.score)
+    finally:
+        await store.close()
+
+
+asyncio.run(main())
+```
+
+The path and the `namespace` must be the same as in your [store](/harnest/build/evaluations/online-evaluation#choose-a-store). `evaluate_capture` only returns the scores. It does not change what is saved.
+
+If the rule works, add it to your [online evaluation](/harnest/build/evaluations/online-evaluation#choose-what-to-check), so that new replies are checked too.
+
+Tool *arguments* are not saved. The rule can see that an order was looked up, but not which one.
+
+To try a [judge](/harnest/build/evaluations/online-evaluation/judges-and-results), you need the saved text. Pass `project`, `store`, and `max_calls_per_day` to `evaluate_capture` as well.
+
+## Build a regression case
+
+When a real conversation goes wrong, make it a test. In the Playground, open the result under **Evals → Online** and click **Draft regression case**. Then:
+
+1. Replace names, numbers, and everything else that belongs to a real person.
+2. Write down what the agent *should* have done. Do not copy what it did.
+3. Save it in `tests/evals/`, and [run it](/harnest/build/evaluations/run-and-inspect-results). It should fail.
+4. Fix the agent until it passes.
+
+You can also [write the case by hand](/harnest/build/evaluations/eval-sets-and-configuration). Point the tools at test data first, because the test calls them for real.

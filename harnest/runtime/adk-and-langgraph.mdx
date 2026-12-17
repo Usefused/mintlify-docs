@@ -1,104 +1,122 @@
 ---
 icon: "arrows-rotate"
 title: "ADK and LangGraph"
-sidebarTitle: "ADK & LangGraph"
-description: "Choose a framework, understand portability, and migrate between ADK and LangGraph."
+sidebarTitle: "ADK and LangGraph"
+description: "Which framework to choose, what changes if you switch, and when to use the framework directly."
 ---
 
-Select a built-in framework and authoring mode in `config.yaml`.
+ADK (from Google) and LangGraph (from LangChain) are frameworks that run the loop between a model and its tools. Harnest uses one of them underneath, and gives you the same project on top of both.
 
-```yaml
-apiVersion: harnest.dev/v1alpha1
-kind: Agent
+If you have no preference, take either one. You can change your mind later.
+
+```yaml config.yaml
 spec:
   entrypoint: agent:root_agent
   framework:
-    name: adk          # adk or langgraph
-    mode: managed      # managed or advanced
+    name: adk          # or langgraph
+    mode: managed      # or advanced
 ```
+
+## What is different
+
+Tools, skills, instructions, MCP, storage, sign-in, approvals, hooks, and the HTTP API are the same on both. These are not:
+
+| | ADK | LangGraph |
+|---|---|---|
+| SubAgents in a folder | The main agent finds them | You connect them in a [graph](/harnest/build/agents/graphs) |
+| After parallel steps meet in a `Join` | The next step gets the output of all branches | The next step gets the output of one. Save the others in state |
+| Durable tools | Run again from the start after a wait | Run again from the start after a wait |
+| Extra building blocks | ADK plugins, ADK evaluations | LangGraph middleware |
 
 ## Managed mode
 
-Managed mode is the portable default. Harnest discovers your resources and builds the selected framework target.
-
-| Moves between frameworks | Remains native |
-|---|---|
-| Agents, graphs, instructions, contracts, and named sandbox assignments | ADK plugins, evals, and native executor providers |
-| Tools, MCP clients, Agent Plugins, Harnest Extension content, and Agent Skills | LangGraph middleware and native nodes |
-| Portable lifecycle hooks | Framework-owned checkpoints |
-| Sessions, auth, approvals, transports, and tests | Arbitrary native framework calls |
-
-<Note>
-  A nested LangGraph [`Agent`](/harnest/reference/api/agent#agent) cannot consume a discovered child `subagents/` folder. Express that topology in the portable root graph.
-</Note>
+This is the normal way, and what all pages in these docs show. You write `Agent` or `Graph`, put files in folders, and Harnest builds the ADK or LangGraph objects.
 
 ## Advanced mode
 
-In advanced mode, you construct a native target and export it through [`Agent.advanced(...)`](/harnest/reference/api/agent#agent-advanced).
+Use this if you already have an agent written for ADK or LangGraph, or need something that Harnest does not offer. You build the framework's object yourself and hand it to Harnest:
 
-| Harnest still owns | Your native target owns |
-|---|---|
-| Neutral server and transports | Routing and state |
-| Sessions and request authentication | Native checkpoints |
-| Approvals and tracing | Middleware or plugins |
-| Portable invocation hooks | Capability wiring and native model calls |
+<CodeGroup>
 
-Advanced mode enforces [Agent Runtime Principals](/harnest/runtime/agent-runtime-principals) only at Harnest-owned boundaries. Apply equivalent policy to native paths and downstream gateways; see Agent Runtime Principals.
+```python LangGraph
+from typing import TypedDict
 
-Before moving a project from managed to advanced mode, run the read-only audit:
+from harnest.agent import Agent
+from langgraph.graph import END, START, StateGraph
 
-```bash
-harnest mode advanced AGENT_DIR --check
+
+class State(TypedDict):
+    question: str
+    answer: str
+
+
+def answer(state: State) -> dict:
+    return {"answer": f"You asked: {state['question']}"}
+
+
+builder = StateGraph(State)
+builder.add_node("answer", answer)
+builder.add_edge(START, "answer")
+builder.add_edge("answer", END)
+
+root_agent = Agent.advanced(
+    builder.compile(),
+    input_adapter=lambda text, state: {"question": text},
+    output_adapter=lambda state: state["answer"],
+)
 ```
 
-Preserve `agent.py`; do not run `init` over the project.
+```python ADK
+from google.adk.agents import LlmAgent
+
+from harnest.agent import Agent
+
+root_agent = Agent.advanced(
+    LlmAgent(
+        name="support",
+        model="gemini-flash-latest",
+        instruction="You help customers of a shop.",
+    )
+)
+```
+
+</CodeGroup>
+
+You still get the server, sessions, sign-in, approvals, traces, and the hooks around a request. You give up the rest: Harnest does not add the tools, skills, and SubAgents from your folders, and does not see model calls that you make yourself.
+
+To see what would change for an existing project, without changing anything:
+
+```bash
+harnest mode advanced . --check
+```
+
+You can also keep managed mode and wrap only one [SubAgent](/harnest/build/subagents/framework-behavior#use-an-agent-you-already-have). That is often enough.
 
 ## Switch frameworks
 
-Switch a managed project by changing `spec.framework.name` and validating its framework-dependent behavior.
-
 <Steps>
-  <Step title="Establish the current baseline">
-    Preserve the source and run the existing unit tests.
+  <Step title="Finish what is running">
+    Conversations survive a switch. Runs in progress, for example one that waits for an approval, do not. Let them finish first.
   </Step>
-  <Step title="Find framework-specific dependencies">
-    Inspect `agent.py`, framework extensions, custom graph nodes, nested SubAgents, sandboxes, eval assets, and active checkpoints.
+  <Step title="Change the name">
+    Set `spec.framework.name` in `config.yaml`. Do not add ADK or LangGraph to `pyproject.toml`. Harnest installs the version it was tested with.
   </Step>
-  <Step title="Change the framework">
-    Update only `spec.framework.name`. Do not add Harnest-owned framework packages to `pyproject.toml`.
-  </Step>
-  <Step title="Test the target">
-    Run `harnest test AGENT_DIR` and your smoke tests against the target framework. Check tool calls, persisted state, and recovery against the existing behavior.
+  <Step title="Run the tests">
+    ```bash
+    harnest env sync .
+    harnest test .
+    ```
+
+    Compiling tells you about SubAgents that are no longer connected. Then look at your graphs with a `Join`, and at [framework extensions](/harnest/runtime/lifecycle/framework-extensions), which belong to one framework.
   </Step>
 </Steps>
 
-<Warning>
-  Committed session state can survive a switch. Active framework checkpoints cannot be translated. Finish or deliberately abandon in-progress runs first.
-</Warning>
+## Versions
 
-## Choose a framework
+Each release of Harnest is tested with certain versions of ADK and LangGraph, and installs one of them. `harnest.lock` records it. To get a newer one, [upgrade Harnest](/harnest/get-started/upgrade).
 
-| Choose | When |
-|---|---|
-| Managed ADK | You want portability plus ADK's ecosystem |
-| Managed LangGraph | You want portability plus LangGraph's ecosystem |
-| Advanced ADK | ADK-native agents, plugins, evals, or code execution define the design |
-| Advanced LangGraph | Native graph state, middleware, or graph primitives define the design |
+## Good to know
 
-All choices use the same Harnest agent card, sessions, API, events, WebSocket protocol, and playground.
-
-Durable managed tools use each framework's native suspension boundary. Review the different replay semantics in [Durable execution](/harnest/runtime/durable-execution).
-
-## Version compatibility
-
-Harnest installs a tested framework version and records it in the manifest. Upgrade Harnest to adopt a newer version; do not override it in `pyproject.toml`.
-
-## Build using the configured framework
-
-Harnest selects the framework before importing `agent.py`, library modules, and lifecycle factories. Managed projects export model connectors and agent or graph definitions. Advanced integrations obtain framework objects through `model.build()`, `agent.build()`, or `graph.build()`. `resolve_model(model)` and `bundle_agent(__file__, agent)` use the same selection.
-
-These helpers require Harnest compilation or an active invocation.
-
-Use `durable.Agent.advanced(target)` for [advanced checkpoint recovery](/harnest/runtime/checkpoints#configure-advanced-framework-ownership).
-
-Python hosts load an exposed framework application with `load_framework_app()`. When embedding the server, use `session_store=` for a portable store or `framework_session_storage=` for a supported framework storage factory.
+- To use a different framework than these two, see [framework plugins](/harnest/runtime/framework-plugins).
+- In advanced mode, `model.build()` turns a Harnest model into the framework's model object, so that you can use the same [model settings](/harnest/build/models-and-libraries/configure-a-model).
+- To continue advanced agents after a restart, see [checkpoints](/harnest/runtime/checkpoints#configure-advanced-framework-ownership).

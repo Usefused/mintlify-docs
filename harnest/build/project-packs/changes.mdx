@@ -1,108 +1,111 @@
 ---
-title: "Files, YAML, and templates"
-sidebarTitle: "Files, YAML, and templates"
-description: "ProjectContext and ChangePlan operations for reading and editing agent files and YAML inside pack.py hooks."
+icon: "file-pen"
+title: "Files and YAML"
+sidebarTitle: "Files and YAML"
+description: "Every change a pack can make to an agent, and how to decide who owns a file."
 ---
 
-Every `@pack.initialize` and `@pack.migration` hook receives [`context: ProjectContext`](/harnest/reference/api/authoring#projectcontext) and returns a [`ChangePlan`](/harnest/reference/api/authoring#changeplan). Hooks never write directly to disk—Harnest validates and applies the plan atomically.
+Your `@pack.initialize` and `@pack.migration` functions receive a `context` and return a [`ChangePlan`](/harnest/reference/api/authoring#changeplan). Each method below creates one change for the plan. Nothing is written until Harnest has checked the whole plan.
 
-## `ProjectContext` and `ChangePlan` reference
+```python pack.py
+from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
 
-| Member | Type / returns | Purpose |
-|---|---|---|
-| [`context.name`](/harnest/reference/api/authoring#projectcontext) | `str` | Target agent directory name (for example `"sales"`). |
-| [`context.options`](/harnest/reference/api/authoring#projectcontext) | `BaseModel \| None` | Validated CLI `--option` values, or `None`. |
-| [`context.files.read_text(path)`](/harnest/reference/api/authoring#projectcontext-files-read_text) | `str` | Read a staged UTF-8 file. |
-| [`context.files.write_text(path, content, *, policy=...)`](/harnest/reference/api/authoring#projectcontext-files-write_text) | Operation | Create or update a text file. |
-| [`context.files.from_template(path, *, template, values=None, policy=...)`](/harnest/reference/api/authoring#projectcontext-files-from_template) | Operation | Copy a UTF-8 file from `templates/` with optional `$var` substitution. |
-| [`context.files.from_file(path, *, source, policy=...)`](/harnest/reference/api/authoring#projectcontext-files-from_file) | Operation | Copy text or binary bytes verbatim from `templates/` (no `$` substitution). |
-| [`context.files.from_folder(path, *, source=None, policy=...)`](/harnest/reference/api/authoring#projectcontext-files-from_folder) | `ChangePlan` | Recursively copy every file in a folder under `templates/` (defaults `source` to `path`). |
-| [`context.files.delete(path)`](/harnest/reference/api/authoring#projectcontext-files-delete) | Operation | Delete an unchanged pack-owned file. |
-| [`context.yaml.read(path)`](/harnest/reference/api/authoring#projectcontext-yaml-read) | `dict[str, Any]` | Read a staged YAML mapping (`{}` if absent). |
-| [`context.yaml.set(path, *, key, value, policy=...)`](/harnest/reference/api/authoring#projectcontext-yaml-set) | Operation | Set one nested YAML key tuple while keeping unrelated keys. |
-| [`context.yaml.rename_key(path, *, source, destination)`](/harnest/reference/api/authoring#projectcontext-yaml-rename_key) | Operation | Rename a YAML key while keeping the team's current value. |
-| [`ChangePlan(*operations)`](/harnest/reference/api/authoring#changeplan) | `ChangePlan` | Ordered operations to apply (`ChangePlan()` for no-op). |
-| [`WritePolicy`](/harnest/reference/api/authoring#writepolicy) | Enum | `WritePolicy.IF_MISSING` (default) or `WritePolicy.MANAGED`. |
+pack = ProjectPack(schema_version=1)
 
-Set `templates="templates"` on [`ProjectPack`](/harnest/reference/api/authoring#projectpack) when using `from_template` or `from_file`.
 
-## Write text, templates, and verbatim files
-
-```text templates/team-notes.txt
-Agent: $agent
-Team: $team
+@pack.initialize
+def initialize(context: ProjectContext) -> ChangePlan:
+    return ChangePlan(
+        context.files.write_text("docs/contact.md", "Ask in #agents.\n"),
+        context.yaml.set("acme-agent.yaml", key=("deployment", "region"), value="eu-west"),
+    )
 ```
+
+Return `ChangePlan()` if there is nothing to do.
+
+## Files
+
+All paths are relative to the agent. The folder you name in `ProjectPack(templates=...)` is the source for the three `from_` methods.
+
+| Method | What it does |
+|---|---|
+| `context.files.write_text(path, content)` | Writes text from your code |
+| `context.files.from_template(path, template=..., values=...)` | Copies a text file and fills in `$name` placeholders. Write `$$` for a real dollar sign |
+| `context.files.from_file(path, source=...)` | Copies any file unchanged, including images and PDFs |
+| `context.files.from_folder(path, source=...)` | Copies a folder. Without `source`, it uses the same path in your templates |
+| `context.files.read_text(path)` | Returns the current text |
+| `context.files.delete(path)` | Deletes a file that your pack created, if nobody has edited it |
+
+## YAML
+
+| Method | What it does |
+|---|---|
+| `context.yaml.set(path, key=..., value=...)` | Sets one value and leaves the rest of the file |
+| `context.yaml.rename_key(path, source=..., destination=...)` | Renames a key and keeps the team's value |
+| `context.yaml.read(path)` | Returns the file as a dictionary, or `{}` if there is none |
+
+A key is a tuple, with one entry per level. This makes a difference when a name contains a dot:
+
+<CodeGroup>
+
+```python Two levels
+context.yaml.set("acme-agent.yaml", key=("deployment", "region"), value="eu-west")
+```
+
+```yaml Result
+deployment:
+  region: eu-west
+```
+
+```python One name with a dot
+context.yaml.set("acme-agent.yaml", key=("deployment.region",), value="eu-west")
+```
+
+```yaml Result
+deployment.region: eu-west
+```
+
+</CodeGroup>
+
+Changing a YAML file this way removes its comments. Tell teams to keep notes somewhere else, or write the file once and leave it alone.
+
+## Choose who owns a file
+
+After your pack has written a file, someone will edit it. A write policy says what your pack may do then.
+
+| Policy | If the file is not there | If it is there |
+|---|---|---|
+| `WritePolicy.IF_MISSING` (default) | Creates it | Leaves it alone |
+| `WritePolicy.MANAGED` | Creates it | Replaces it, but only if nobody has changed it since your pack wrote it |
+
+Use the default for a starting point that the team takes over. Use `MANAGED` for a file that you want to keep up to date, such as a build workflow:
 
 ```python pack.py
 from harnest.authoring import ChangePlan, ProjectContext, ProjectPack, WritePolicy
 
-pack = ProjectPack(schema_version=1, templates="templates")
+pack = ProjectPack(schema_version=2, templates="templates")
 
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        # Inline text
-        context.files.write_text("company-notes.md", "Contact #platform.\n"),
-        # Render `$var` placeholders (use `$$` for a literal `$`; omit `values` for raw copy)
-        context.files.from_template(
-            "team-notes.txt",
-            template="team-notes.txt",
-            values={"agent": context.name, "team": context.options.team},
-        ),
-        # Copy verbatim (Markdown, JSON, PDFs, images — never substitutes `$`)
-        context.files.from_file("docs/handbook.pdf", source="handbook.pdf"),
-        # Copy an editable starter lifecycle hook
-        context.files.from_file("lifecycle/output.py", source="lifecycle/output.py"),
-        # Recursively copy a whole folder from templates/ (source defaults to path)
-        context.files.from_folder("lib", policy=WritePolicy.MANAGED),
-    )
-```
 
-## Read, set, and rename YAML keys
-
-Keys are **tuples** of strings so dotted keys stay unambiguous:
-
-```python pack.py
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        # Writes `deployment: { region: "eu-west" }`
-        context.yaml.set("acme-agent.yaml", key=("deployment", "region"), value="eu-west"),
-        # Writes literal key `"deployment.region": "eu-west"`
-        context.yaml.set("acme-agent.yaml", key=("deployment.region",), value="eu-west"),
-    )
-
-@pack.migration(from_version=1, to_version=2)
-def migrate(context: ProjectContext) -> ChangePlan:
-    current = context.yaml.read("acme-agent.yaml")
-    if "owner" not in current:
-        return ChangePlan()
-    return ChangePlan(
-        context.yaml.rename_key("acme-agent.yaml", source=("owner",), destination=("team",)),
-    )
-```
-
-## Write policies
-
-| Policy | Target absent | Target already exists |
-|---|---|---|
-| `WritePolicy.IF_MISSING` *(default)* | Create and record ownership. | Leave untouched. |
-| `WritePolicy.MANAGED` | Create and record ownership. | Replace only if unchanged since the pack wrote it; otherwise block for review. |
-
-```python pack.py
 @pack.migration(from_version=1, to_version=2)
 def update_workflow(context: ProjectContext) -> ChangePlan:
     return ChangePlan(
-        context.files.from_template(
+        context.files.from_file(
             ".github/workflows/agent.yml",
-            template="ci.yml",
+            source="agent.yml",
             policy=WritePolicy.MANAGED,
         ),
     )
 ```
 
-## Constraints
+If the team did edit the file, Harnest never overwrites their work. It stops the upgrade and names the file, so a person can [decide](/harnest/build/project-packs/plans-and-recovery#when-the-plan-is-blocked).
 
-- **Paths:** Canonical agent-relative POSIX paths only—no `/`, `..`, symlinks, `.git/`, `.harnest/`, `.venv/`, or `harnest-packs.lock`.
-- **YAML:** Single-document mappings with unique keys; comments and formatting are normalized on write.
-- **Snapshots & conflicts:** Reads reflect the state before the current hook ran. Overlapping ownership between two packs blocks the plan; see [resolve blockers](/harnest/build/project-packs/plans-and-recovery#resolve-blockers).
+Harnest knows what your pack wrote because it keeps a fingerprint of each file and each YAML value in `harnest-packs.lock`.
+
+## Good to know
+
+- **Reading shows the state before your function.** If you set a value and then read it in the same function, you get the old value.
+- **`context.name`** is the name of the agent's folder, and **`context.options`** holds the `--option` values. During an upgrade, `context.options` is usually `None`.
+- **Two packs cannot own the same thing.** If both write the same file or the same YAML value, the plan is blocked.
+- **Some places are off limits:** `.git/`, `.harnest/`, `.venv/`, `harnest-packs.lock`, symbolic links, and anything outside the agent.
+
+See the [authoring API](/harnest/reference/api/authoring) for every parameter.

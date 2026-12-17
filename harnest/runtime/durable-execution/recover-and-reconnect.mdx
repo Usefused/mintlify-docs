@@ -1,0 +1,107 @@
+---
+icon: "plug-circle-check"
+title: "Recover runs and reconnect clients"
+sidebarTitle: "Recover and reconnect"
+description: "What happens when a server or a connection stops, and how your app still gets the answer."
+---
+
+A run can live longer than the connection that started it. The phone loses its signal, you deploy a new version, or the agent waits until tomorrow for an approval. This page is about the two sides of that: how the server continues the work, and how your app finds the answer.
+
+Both need a [durable agent](/harnest/runtime/durable-execution#choose-what-to-recover) and a [database](/harnest/runtime/task-storage#choose-a-provider).
+
+## On the server
+
+Nothing to do. While a server works on a run, it keeps saying "I am still here" in the database. If it stops, another server, or the same one after a restart, notices after a short time and takes the run over from the last checkpoint.
+
+How long that takes is `lease_seconds`. A run that waits for something, such as an approval, simply stays in the database until the answer comes.
+
+If a run cannot be continued, or has failed too many times, its status is `failed`. The user can then send a new message. Before you repeat the work, check what has already been done, such as a payment.
+
+## Run multiple replicas
+
+Several servers can share the work. Give all of them the same agent, the same version, and the same database for [sessions and durable work](/harnest/runtime/task-storage#share-a-python-provider). It does not matter which server a request reaches.
+
+If you use [LangGraph's own checkpoints](/harnest/runtime/checkpoints#configure-advanced-framework-ownership), a run may be able to continue only on the server where it started.
+
+## In your app
+
+Save the `id` and the `sessionId` of a response as soon as you have them. In a stream, they are in the first event.
+
+### Poll a response
+
+```http
+GET /responses/{id}?sessionId={sessionId}
+```
+
+| `status` | What to do |
+|---|---|
+| `in_progress` | The agent works or waits. Ask again in a few seconds |
+| `requires_action` | [Show the question](/harnest/runtime/serving/approvals-and-client-tools) |
+| `completed` | Show the answer |
+| `failed` | Tell the user, and let them try again |
+
+A `404` means that there is no such response for this user. For somebody else's response, you get the same answer.
+
+### Reconnect to a stream
+
+Each event in a stream has a number, `sequence`. Remember the last one, and continue from there:
+
+```http
+GET /responses/{id}/events?sessionId={sessionId}&after=17
+Accept: text/event-stream
+```
+
+You get everything after number 17, and then the new events as they happen. Without `after`, you get all of them from the start.
+
+<CodeGroup>
+
+```js reconnect.js
+export async function follow(id, sessionId, onEvent) {
+  let last = -1;
+  while (true) {
+    try {
+      const query = new URLSearchParams({ sessionId, after: last });
+      const response = await fetch(`/responses/${id}/events?${query}`, {
+        headers: { Accept: "text/event-stream" },
+      });
+      if (response.status === 404) return; // unknown, or too old
+      for await (const event of readEvents(response)) {
+        last = event.sequence;
+        onEvent(event);
+        if (event.type === "response.completed" || event.type === "error") return;
+      }
+    } catch {
+      // The connection broke. Try again below.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+```
+
+```js readEvents.js
+export async function* readEvents(response) {
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buffer += value;
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop();
+    for (const part of parts) {
+      const data = part.split("\n").find((line) => line.startsWith("data: "));
+      if (data) yield JSON.parse(data.slice(6));
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+A browser's `EventSource` cannot send a login header, which is why this uses `fetch`.
+
+## Limits
+
+- [Private input](/harnest/build/agent-tools/private-input) needs the server that asked for it. The values are never saved.
+- A saved answer can have up to 4 MiB.
+- Saved events and answers are deleted after their [retention period](/harnest/runtime/durable-execution/steps-and-signals#choose-what-to-record).

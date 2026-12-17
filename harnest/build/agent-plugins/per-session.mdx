@@ -1,0 +1,79 @@
+---
+icon: "message-plus"
+title: "Add a plugin to one conversation"
+sidebarTitle: "Per-session plugins"
+description: "Send a plugin with the request that starts a session."
+---
+
+Sometimes you do not know the plugin when you build the agent. In a desktop app, each user may pick their own. Your app can send the plugin when it starts a conversation, and only that conversation gets it.
+
+Put the plugin in a ZIP file with `plugin.json` at the top level, and send it in the request that creates the session:
+
+<CodeGroup>
+
+```python send_plugin.py
+import base64
+import hashlib
+from pathlib import Path
+
+import httpx
+
+package = Path("warehouse.zip").read_bytes()
+
+response = httpx.post(
+    "http://127.0.0.1:1907/sessions",
+    json={
+        "plugins": [
+            {
+                "type": "inline",
+                "name": "warehouse",
+                "sha256": hashlib.sha256(package).hexdigest(),
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/zip",
+                    "data": base64.b64encode(package).decode(),
+                },
+            }
+        ]
+    },
+)
+session = response.raise_for_status().json()
+print(session["id"], session["metadata"]["plugins"])
+```
+
+```bash Make the ZIP file
+cd warehouse
+zip -r ../warehouse.zip plugin.json mcp.json skills
+```
+
+</CodeGroup>
+
+Use the returned session ID for the [messages that follow](/harnest/runtime/serving/neutral-api). `sha256` is optional. If you send it, Harnest checks that the file arrived unchanged.
+
+Harnest saves the ZIP with the session, so the conversation still has the plugin after a server restart.
+
+## Limits
+
+<Note>
+  Turn off the Playground on the server that receives plugins. While it is on, Harnest answers `dynamic Agent Plugins require a managed root Agent`, even if your agent qualifies. A [deployed agent](/harnest/runtime/serving/production) has no Playground. For `harnest serve`, set `server.playground.enabled: false` in `config.yaml`.
+</Note>
+
+- The plugins of a session cannot change. To add, update, or remove one, start a new session.
+- The agent must have an [`Agent`](/harnest/reference/api/agent#agent) as its root. Graphs and agents in advanced mode keep the tools they were built with.
+- MCP servers of type `stdio` are refused, because they would run a program from a user on your server. Use `streamable-http` or `sse`.
+
+| What | Most |
+|---|---|
+| Plugins in a session | 16 |
+| Files in a plugin | 256 |
+| One file | 4 MiB |
+| The ZIP | 8 MiB |
+| Everything unpacked | 32 MiB |
+
+The server's own [request size limit](/harnest/reference/server-configuration) also applies, and may be lower. A file grows by a third when it is encoded for the request.
+
+Harnest refuses a ZIP with a password, with links, or with paths that point outside the plugin.
+
+<Warning>
+  Harnest does not download plugins from an address. If your app lets users paste one, download it in the app, limit the size and the time, and send the file.
+</Warning>

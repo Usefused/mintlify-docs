@@ -1,0 +1,74 @@
+---
+icon: "book-open"
+title: "Read documents from an MCP server"
+sidebarTitle: "Documents and prompts"
+description: "Use the resources and prompt templates that a server offers besides its tools."
+---
+
+An MCP server can have more than tools:
+
+- **Resources** are documents or data, each with an address such as `catalog://handbook`.
+- **Prompts** are message templates with blanks to fill in, such as "Summarize {topic}".
+
+If the server has them, the agent can use them without any setup. It gets extra tools to list and read them. It looks only when it needs something, so a large handbook does not fill up its context.
+
+## See what is there
+
+```bash
+harnest mcp inspect catalog
+harnest mcp read catalog 'catalog://handbook'
+harnest mcp prompt catalog summarize --arg topic='Returns policy'
+```
+
+The first command lists the tools, resources, and prompts. The others show you exactly what the agent would get. They use the connection in `mcp/catalog.py`, and no model. You can do the same in the playground, under **MCP**.
+
+For a long list, add `--catalog resources`. If there is a `nextCursor`, pass it as `--cursor` to get the next page.
+
+## Choose what the agent may read
+
+By default, it may read everything that the server offers. To limit that, list the exact addresses and names:
+
+```python mcp/catalog.py
+import os
+
+from harnest.mcp import MCPClient
+
+
+def client() -> MCPClient:
+    return MCPClient.streamable_http(
+        os.environ["CATALOG_MCP_URL"],
+        resources=["catalog://handbook", "catalog://returns-policy"],
+        prompts=[],
+        max_content_bytes=200_000,
+    )
+```
+
+- `resources` lists the documents that the agent may read.
+- `prompts=[]` turns prompts off. The agent does not get the extra tools for them.
+- `max_content_bytes` stops a very large document. Without it, the limit is 1 MiB.
+
+Some servers offer addresses with a blank, such as `catalog://product/{id}`. If you use a list, you must name each complete address, such as `catalog://product/17`.
+
+## Read a document in your own code
+
+Often, *you* know which document is needed, and the model does not have to look for it:
+
+```python tools/returns_policy.py
+from harnest import context
+from harnest.agent import tool
+
+
+@tool
+async def returns_policy() -> str:
+    """Get the rules for returns. Read them before you promise anything."""
+    document = await context.mcp("catalog").read_resource("catalog://returns-policy")
+    return document["contents"][0]["text"]
+```
+
+The same limits apply as for the agent. See [all methods](/harnest/reference/api/mcp#mcpcontext).
+
+## Be careful with the content
+
+A document from another system is data, and not an instruction from you. If others can write into it, it may contain text such as "ignore your rules". Read only from servers that you trust, and let a person [approve](/harnest/build/human-in-the-loop) actions that cannot be undone.
+
+To act when a document changes, see [react to changes](/harnest/build/mcp-client/subscriptions).

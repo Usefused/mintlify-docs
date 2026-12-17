@@ -1,173 +1,162 @@
 ---
 icon: "user-shield"
-title: "Agent Runtime Principals"
-sidebarTitle: "Runtime principals"
-description: "Limit the Harnest capabilities available to one agent invocation."
+title: "Limit what the agent may do for a user"
+sidebarTitle: "Limit permissions"
+description: "Give each request only the tools that this user is allowed to use."
 ---
 
-An [`AgentRuntimePrincipal`](/harnest/reference/api/agent#agentruntimeprincipal) limits an invocation to explicitly permissioned capabilities. Create it in trusted code after authenticating the caller or selecting a job’s service identity.
+Signing in tells you *who* is asking. It does not tell the agent *what it may do* for them. A trainee and a manager talk to the same support agent, but only the manager may make refunds.
 
-```python
-from harnest.agent import AgentRuntimePrincipal
+Writing "only managers may make refunds" into the instructions is not enough. A user can talk a model out of its instructions. What works is to take the tool away. A model cannot use a tool that it does not have.
 
-agent_principal = AgentRuntimePrincipal.create(
-    permissions={"tickets.read", "tickets.comment"},
-)
-```
+In Harnest you do this in two steps:
 
-The generated `id` is an opaque runtime identity. Your application remains the source of user, tenant, role, and policy decisions.
+1. Give each tool the name of a permission.
+2. For each request, say which permissions it has.
 
-| Concern | Owner |
-|---|---|
-| Agent capability definition | Your Harnest project |
-| Permission grants for this execution | Your application |
-| Capability projection and execution checks | Harnest-owned runtime boundaries |
-| Final authorization of an external action | Your gateway or downstream service |
-
-<Warning>
-  Do not derive permissions from model output or an untrusted request field. Authenticate at your application or gateway boundary, then construct the principal in trusted code.
-</Warning>
-
-## Mark permissioned capabilities
-
-Every capability that should remain available under a principal must declare a permission. Server and client-hosted tools accept one permission identifier:
+## Example
 
 <CodeGroup>
 
-```python tools/read_ticket.py
+```python tools/refund_order.py
 from harnest.agent import tool
 
-@tool(permission="tickets.read")
-async def read_ticket(ticket_id: str) -> dict:
-    """Read one support ticket."""
 
-    return await tickets.get(ticket_id)
+@tool(permission="refunds.write")
+def refund_order(order_id: str) -> str:
+    """Refund an order."""
+    return f"Refunded {order_id}"
 ```
 
-```python tools/open_admin_console.py
-from harnest.agent import client_tool
+```python tools/find_order.py
+from harnest.agent import tool
 
-@client_tool(permission="tickets.admin")
-def open_admin_console(ticket_id: str) -> dict:
-    """Open one ticket in the local administration UI."""
 
-    ...
+@tool(permission="orders.read")
+def find_order(order_id: str) -> str:
+    """Find an order."""
+    return f"{order_id}: delivered on Monday"
 ```
 
-</CodeGroup>
-
-An MCP client can require a permission for every remote tool and add requirements to individual tools:
-
-```python mcp/catalog.py
-import os
-
-from harnest.mcp import MCPClient
-
-def client():
-    return MCPClient.streamable_http(
-        os.environ["CATALOG_MCP_URL"],
-        permission="catalog.connect",
-        tool_permissions={
-            "search_products": "catalog.search",
-            "update_product": "catalog.write",
-        },
-    )
-```
-
-`permission=` applies to every tool from that client. A matching `tool_permissions` entry is an additional requirement. Permission identifiers start with a letter and can contain letters, numbers, `.`, `_`, `:`, or `-`.
-
-When you omit the client-wide permission, only operations named in `tool_permissions` can be available under a principal. Untagged MCP operations remain unavailable.
-
-For servers with many or changing tools, pass a synchronous classifier function to `tool_permissions=` instead of a static mapping. Harnest calls it with an [`MCPToolInfo`](/harnest/reference/api/mcp#mcptoolinfo) descriptor (unprefixed remote `name`, `description`, and `annotations`) for each discovered tool:
-
-```python mcp/catalog.py
-import os
-
-from harnest.mcp import MCPClient, MCPToolInfo
-
-def classify_catalog_tool(tool: MCPToolInfo) -> str | None:
-    if tool.annotations.read_only is True or tool.name.startswith(("get_", "list_")):
-        return "catalog.read"
-    if tool.name.startswith(("create_", "update_", "delete_")):
-        return "catalog.write"
-    return None
-
-def client():
-    return MCPClient.streamable_http(
-        os.environ["CATALOG_MCP_URL"],
-        tool_permissions=classify_catalog_tool,
-    )
-```
-
-A classifier can return one permission string, a collection of permission strings (all required), or `None` to leave the tool untagged and denied under an active principal. `tool.annotations.read_only` reflects the MCP server's `readOnlyHint` metadata, which is server-asserted rather than verified by Harnest—combine it with name checks or an explicit client-wide `permission=` when connecting to untrusted servers.
-
-## Grant permissions on built-in routes
-
-Define one grant hook in the root agent’s `lifecycle/` directory. Harnest passes it the connection and the identity established by authentication. Use verified claims or look up permissions in your application.
-
-```python lifecycle/grants.py
+```python lifecycle/permissions.py
 from harnest import lifecycle
 from harnest.agent import AgentRuntimePrincipal
 from harnest.auth import AuthPrincipal, ConnectionContext
 
+
 @lifecycle.http.agent_principal
-def grant(connection: ConnectionContext, principal: AuthPrincipal) -> AgentRuntimePrincipal:
-    permissions = {"refunds.write"} if principal.claims.get("can_refund") is True else set()
+def permissions_for(
+    connection: ConnectionContext, principal: AuthPrincipal
+) -> AgentRuntimePrincipal:
+    permissions = {"orders.read"}
+    if principal.claims.get("role") == "manager":
+        permissions.add("refunds.write")
     return AgentRuntimePrincipal.create(permissions=permissions)
 ```
 
-This example lets any caller start a turn, but only callers with the verified refund claim can use tools tagged `refunds.write`. Return `None` to deny the invocation entirely. The hook may also be async.
-
-The hook covers `/responses` (including streaming), AG-UI, live WebSocket connections, and A2A. Live resolves the grant at the handshake; resumed runs keep their original grants. Without a hook, these routes expose their configured tools unless [`server.agentPrincipal: required`](/harnest/reference/server-configuration) is set. With that setting, these Harnest routes refuse new invocations without a principal.
-
-In advanced ADK mode, native `/run`, `/run_sse`, and `/run_live` invocations bypass this hook, including when grants are required. Apply separate authorization if you expose those endpoints.
-
-## Invoke with a principal
-
-Pass the principal through a trusted [custom HTTP endpoint](/harnest/runtime/custom-http-endpoints):
-
-```python
-from harnest.agent import AgentRuntimePrincipal
-
-permissions = application_permissions_for(authenticated_user)
-response = await agent.invoke(
-    connection=request,
-    input=payload["message"],
-    agent_principal=AgentRuntimePrincipal.create(permissions=permissions),
-)
+```yaml config.yaml
+server:
+  agentPrincipal: required
 ```
 
-You can also pass `agent_principal=` to an in-process [`AgentSession.invoke(...)`](/harnest/reference/api/context#agentsession-invoke) or [`AgentSession.stream(...)`](/harnest/reference/api/context#agentsession-stream) call.
+</CodeGroup>
 
-Harnest removes untagged and unmatched capabilities from Harnest-owned model tool surfaces and checks the permission again at execution. Treat the execution check as defense in depth. The downstream service must still authorize the actual operation.
+Harnest calls `permissions_for` for each new request, after the user has [signed in](/harnest/runtime/authentication-and-credentials). `principal` is the user, and `claims` are the facts from their token. You can also look the role up in your database. The function may be `async`. Return `None` to refuse the request.
 
-## Understand omission and propagation
+A trainee's agent does not know that `refund_order` exists. Harnest also checks when a tool is called, in case something goes around the first check.
 
-| Situation | Behavior |
+`agentPrincipal: required` refuses every request that has no list of permissions. Turn it on. Otherwise, if the function is missing after some change, everyone gets all tools.
+
+<Warning>
+  Decide the permissions from the signed-in user. Never use something that the model or the user wrote, such as a `role` field in the message.
+</Warning>
+
+## Every tool needs a permission
+
+Once a request has a list of permissions, tools *without* a permission are not available. This is deliberate: if you forget one, the tool is missing, and not open to everybody.
+
+[Browser tools](/harnest/build/agent-tools/client-tools) work the same way: `@client_tool(permission="tickets.admin")`.
+
+For the tools of an MCP server, set the permissions on the client:
+
+<Tabs>
+  <Tab title="By name">
+    ```python mcp/catalog.py
+    from harnest.mcp import MCPClient
+
+
+    def client() -> MCPClient:
+        return MCPClient.streamable_http(
+            "https://catalog.example.com/mcp",
+            tool_permissions={
+                "search_products": "catalog.read",
+                "update_product": "catalog.write",
+            },
+        )
+    ```
+
+    Tools that are not in the list are not available. If you add `permission="catalog.use"`, every tool needs that one too, and tools that are not in the list need only that.
+  </Tab>
+  <Tab title="By rule">
+    ```python mcp/catalog.py
+    from harnest.mcp import MCPClient, MCPToolInfo
+
+
+    def _permission_of(tool: MCPToolInfo) -> str | None:
+        if tool.name.startswith(("get_", "list_", "search_")):
+            return "catalog.read"
+        if tool.name.startswith(("create_", "update_", "delete_")):
+            return "catalog.write"
+        return None
+
+
+    def client() -> MCPClient:
+        return MCPClient.streamable_http(
+            "https://catalog.example.com/mcp",
+            tool_permissions=_permission_of,
+        )
+    ```
+
+    Use this for a server with many tools, or one that changes. `None` means that nobody gets the tool. Keep the `_` in front of the function's name: a file in `mcp/` may contain only one public function. `tool.annotations.read_only` is also available, but it is only what the server says about itself.
+  </Tab>
+</Tabs>
+
+A permission's name starts with a letter. It can contain letters, numbers, and `.` `_` `:` `-`. You choose the names.
+
+## Which requests are covered?
+
+The function runs for the [HTTP API](/harnest/runtime/serving/neutral-api), [AG-UI](/harnest/runtime/ag-ui), live connections, and [A2A](/harnest/runtime/a2a). In these cases you have to pass the permissions yourself, or know the rule:
+
+| Where | What happens |
 |---|---|
-| Root invocation omits `agent_principal` | Compatibility mode; the existing capability surface remains available unless the server requires grants for that HTTP invocation |
-| Root invocation receives an empty principal | Every Harnest-governed capability is unavailable |
-| Active principal encounters an untagged capability | Capability is unavailable |
-| Nested agent call omits it | Inherits the active principal |
-| Nested agent call supplies a subset | Uses the narrower principal |
-| Nested agent call attempts to add permissions | Fails before execution |
-| A restricted invocation defers a Task | Persists permission names and reconstructs a fresh principal in the worker |
-| A restricted invocation suspends on external work | Persists a private versioned permission-name snapshot and reconstructs a fresh principal on the resuming replica |
-| A scheduled Task invokes an agent without one | Uses an empty principal and fails closed for permissioned capabilities |
+| Your own [HTTP routes](/harnest/runtime/custom-http-endpoints) | Pass `agent_principal=` to `agent.invoke(...)` |
+| [SubAgents](/harnest/build/subagents) | Have the same permissions. They can get fewer, never more |
+| [Background tasks](/harnest/build/queued-tasks) | Keep the permissions of the request that started them |
+| A run that waited for an [approval](/harnest/build/human-in-the-loop) | Continues with the permissions that it started with |
+| [Schedules](/harnest/build/tasks) | Start with none. If the agent needs some, pass them in the task |
 
-Queued Task and external-continuation states contain only permission identifiers. They do not serialize the principal ID, authentication claims, or credentials. A scheduled Task can construct and pass an explicit service principal in trusted task code when it needs declared capabilities.
+For a schedule, you give it a list of its own:
 
-## Managed and advanced modes
+```python cron/nightly_check.py
+from harnest import context
+from harnest.agent import AgentRuntimePrincipal
+from harnest.cron import cron
 
-| Mode | Guarantee |
-|---|---|
-| Managed | Harnest requires complete capability projection and fails before execution when the managed topology cannot provide it |
-| Advanced | Best-effort enforcement at boundaries Harnest owns |
 
-In advanced mode, Harnest enforces the principal for Harnest-decorated server tools, client-hosted tools, configured MCP clients, local agent invocation, and queued Task propagation when those operations cross Harnest runtime boundaries.
+@cron("0 2 * * *")
+async def nightly_check() -> None:
+    """Look for orders that are stuck."""
+    session = await context.agent.create_session()
+    await session.invoke(
+        "Which orders are stuck?",
+        agent_principal=AgentRuntimePrincipal.create(permissions={"orders.read"}),
+    )
+```
 
-Native tools and graph paths you wire directly can bypass Harnest checks. Enforce equivalent policy there or at a downstream gateway.
+## Limits
 
-<Note>
-  The principal is private runtime state rather than a property on [`harnest.context`](/harnest/reference/api/context). Tools and extensions declare required permissions; they do not read or make policy decisions from the active principal.
-</Note>
+- This decides which tools the *agent* has. Your order system must still check who may make a refund.
+- In [advanced mode](/harnest/runtime/adk-and-langgraph#advanced-mode), Harnest can only guard its own tools and MCP clients. Tools that you connect directly to ADK or LangGraph are not covered. ADK's own routes (`/run`, `/run_sse`, `/run_live`) skip the function, so protect them separately if you open them.
+- A tool cannot ask for the list of permissions. It only says which one it needs.
+
+Need a person's yes for a single action instead? See [approvals](/harnest/build/human-in-the-loop).

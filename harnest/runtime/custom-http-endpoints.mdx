@@ -1,142 +1,125 @@
 ---
 icon: "route"
-title: "Custom HTTP endpoints"
-sidebarTitle: "Custom endpoints"
-description: "Add application-specific FastAPI endpoints that invoke your Harnest agent."
+title: "Add your own HTTP routes"
+sidebarTitle: "Add your own routes"
+description: "Give your product its own endpoints that use the agent."
 ---
 
-Add custom endpoints when your application needs a business-specific HTTP contract in addition to Harnest's neutral API. The same extension works with managed or advanced ADK and LangGraph agents.
+The built-in API is for chat. Your product may want something else: a button that summarizes a ticket, or an address that another service calls when an order is late. You can add FastAPI routes to the same server. They use the agent with the same users, sessions, and hooks as the chat.
 
-## Add an endpoint
+## Example
 
-Create a synchronous route factory in the root agent's `lifecycle/` directory. Harnest injects an [`AgentInvoker`](/harnest/reference/api/http#agentinvoker) and mounts the returned FastAPI router.
+<CodeGroup>
 
-```python lifecycle/http.py
-from fastapi import APIRouter, Request
-from harnest.http import AgentInvoker
+```python lifecycle/routes.py
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel
+
 from harnest import lifecycle
+from harnest.http import AgentInvoker
+from harnest.lib.tickets import load_ticket
+
+
+class Summary(BaseModel):
+    ticket_id: str
+    summary: str
+
 
 @lifecycle.http_routes
-def http_routes(agent: AgentInvoker):
-    router = APIRouter(prefix="/threadify")
+def ticket_routes(agent: AgentInvoker) -> APIRouter:
+    router = APIRouter(prefix="/tickets")
 
-    @router.post("/execute")
-    async def execute(payload: dict, request: Request):
+    @router.post("/{ticket_id}/summary")
+    async def summarize(ticket_id: str, request: Request) -> Summary:
+        """Summarize a ticket."""
+        ticket = await load_ticket(ticket_id)
+        if ticket is None:
+            raise HTTPException(404, "There is no such ticket.")
         response = await agent.invoke(
             connection=request,
-            input=payload["message"],
-            session_id=payload.get("sessionId"),
-            metadata={"source": "threadify"},
+            input=f"Summarize this ticket in two sentences:\n\n{ticket}",
         )
-        return {
-            "sessionId": response.session_id,
-            "status": response.status,
-            "answer": response.output_text,
-            "result": response.result,
-            "requiredAction": response.required_action,
-        }
+        return Summary(ticket_id=ticket_id, summary=response.output_text)
 
     return router
 ```
 
-The factory can return multiple routes or use FastAPI dependencies. Define route factories only at the root. SubAgents do not own server paths.
-
-## Invoke the agent safely
-
-`AgentInvoker` uses the same response coordinator as `POST /responses`. It does not call the raw ADK or LangGraph object.
-
-| Behavior | Custom endpoint result |
-|---|---|
-| Authentication | Harnest derives identity from `connection`; callers cannot supply `user_id` |
-| Session omitted | Harnest creates a user-scoped session |
-| Session supplied | Harnest verifies that the authenticated caller owns it |
-| Input schema | Harnest validates the configured Pydantic input model |
-| Runtime capability grants | Trusted route code can pass `agent_principal=` |
-| Lifecycle and credentials | The normal invocation bindings run |
-| Approval or client tool | `status` is `requires_action` and `required_action` describes the continuation |
-| Telemetry and limits | Standard tracing, logging, timeout, concurrency, and request-size policy applies |
-
-<Warning>
-  Pass the current FastAPI `Request` as `connection`. Do not accept or construct a `user_id` from the request body.
-</Warning>
-
-Derive [runtime permissions](/harnest/runtime/agent-runtime-principals#invoke-with-a-principal) from the authenticated identity. An empty principal denies all governed capabilities. Omitting it leaves them unrestricted by default.
-
-Require a principal on every custom invocation with this setting.
-
-```yaml config.yaml
-server:
-  agentPrincipal: required
+```python lib/tickets.py
+async def load_ticket(ticket_id: str) -> str | None:
+    """Load the text of a ticket."""
+    return {"T-1": "My parcel has not arrived. I have waited for ten days."}.get(ticket_id)
 ```
 
-With this setting, a custom route that omits `agent_principal=` fails before
-session creation. Built-in routes also need a [grant hook](/harnest/runtime/agent-runtime-principals#grant-permissions-on-built-in-routes); they cannot use a principal constructed inside your custom route.
+```bash Call it
+curl -X POST http://127.0.0.1:8080/tickets/T-1/summary
+```
 
-## Handle required actions
+</CodeGroup>
 
-An invocation can pause instead of returning a final answer:
+Harnest calls `ticket_routes` once, when the server starts, and adds the routes. `agent` is how you talk to your agent. The routes also appear in `/openapi.json` and `/docs`.
+
+If you have set up [sign-in](/harnest/runtime/authentication-and-credentials), your routes need it too. You do not add anything.
+
+## Always pass the request
+
+`connection=request` tells Harnest who is asking. There is no way to pass a user ID, and that is on purpose: if a caller could name the user, they could read someone else's conversations.
+
+To know the user in your own code:
 
 ```python
-response = await agent.invoke(connection=request, input=payload["message"])
-
-if response.status == "requires_action":
-    return {
-        "status": response.status,
-        "requiredAction": response.required_action,
-    }
-```
-
-Resume human approvals through `POST /approvals/{approvalId}`. Submit browser-hosted tool results through `POST /client-tools/{requestId}`. These endpoints share the same suspended execution created by the custom route.
-
-Use `response.as_dict()` when your endpoint should return Harnest's complete neutral response shape unchanged.
-
-## Add an application-specific session view
-
-Keep business dimensions such as site origin, workspace, inbox, or project out
-of the neutral `/sessions` contract. Add an authenticated custom endpoint and
-query an application-owned index instead:
-
-```python lifecycle/http.py
-from fastapi import APIRouter, Request
-from harnest.http import AgentInvoker
-from harnest import lifecycle
 from harnest.auth import principal_for
-from harnest.lib.site_sessions import site_sessions
 
-@lifecycle.http_routes
-def site_session_routes(_agent: AgentInvoker):
-    router = APIRouter(prefix="/sites")
-
-    @router.get("/{origin}/sessions")
-    async def sessions(
-        origin: str,
-        request: Request,
-        cursor: str | None = None,
-        limit: int = 50,
-    ):
-        principal = principal_for(request)
-        return await site_sessions.list(
-            user_id=principal.user_id,
-            origin=origin,
-            cursor=cursor,
-            limit=min(max(limit, 1), 100),
-        )
-
-    return router
+user_id = principal_for(request).user_id
 ```
 
-`site_sessions` is your indexed repository. Scope it by authenticated `user_id` and update it when sessions acquire an origin.
+## Continue a conversation
 
-<Warning>
-  Do not fetch one bounded `/sessions` page and filter it locally. Matching
-  sessions may exist on later pages, and sorting a page is not the same as
-  sorting the complete filtered result.
-</Warning>
+Each `invoke` without a session starts a new conversation. To continue one, pass its ID. Harnest checks that it belongs to the user.
 
-## Route ownership
+```python
+response = await agent.invoke(
+    connection=request,
+    input=body.message,
+    session_id=body.session_id,
+)
+return {"sessionId": response.session_id, "answer": response.output_text}
+```
 
-Compilation rejects duplicate routes and Harnest-owned namespaces. Reserved paths include `/responses`, `/sessions`, `/live`, `/approvals`, `/client-tools`, `/agent`, `/healthz`, playground assets, OpenAPI pages, and ADK-native run or application routes.
+With an [input contract](/harnest/build/data-models-and-shared-libraries), `input` can be a dictionary, and `response.result` is the typed answer.
 
-When you configure authentication, custom routes are protected by default. They also appear in `/openapi.json`. Harnest does not currently provide streaming through `AgentInvoker`; use the neutral SSE or WebSocket APIs when you need streaming.
+## The agent may not be finished
 
-See [Neutral API](/harnest/runtime/serving/neutral-api), [Approvals and client tools](/harnest/runtime/serving/approvals-and-client-tools), and [Authentication and credentials](/harnest/runtime/authentication-and-credentials).
+If a tool needs an approval or runs in the browser, you do not get an answer yet. Check this if your agent has such tools:
+
+```python
+if response.status == "requires_action":
+    return {"status": response.status, "requiredAction": response.required_action}
+```
+
+Your app shows the question and sends the answer to the [built-in endpoints](/harnest/runtime/serving/approvals-and-client-tools). To return everything as the built-in API would, use `response.as_dict()`.
+
+## Limit what the agent may do
+
+If you use [permissions](/harnest/runtime/agent-runtime-principals), pass them here. The function that you wrote for the built-in routes is not called for your own:
+
+```python
+response = await agent.invoke(
+    connection=request,
+    input="Summarize ticket T-1.",
+    agent_principal=AgentRuntimePrincipal.create(permissions={"tickets.read"}),
+)
+```
+
+This route can only ever read. If you leave it out, the agent has all its tools, or the request is refused if the server has `agentPrincipal: required`.
+
+## Show a list of conversations your way
+
+`GET /sessions` lists a user's conversations. It does not know about your projects, inboxes, or websites. If you want "all conversations of this project", keep a small table of your own with the user, the project, and the session ID, and add a route that reads it.
+
+Do not load one page of `/sessions` and filter it. The matching conversations may be on a later page.
+
+## Limits
+
+- Only in the root of the project. SubAgents have no routes.
+- You cannot use an address that Harnest has already, such as `/responses`, `/sessions`, `/approvals`, `/agent`, or `/healthz`. Compiling fails if you try.
+- `agent.invoke` returns the complete answer. To show an answer while it is being written, use the [streaming API](/harnest/runtime/serving/neutral-api).

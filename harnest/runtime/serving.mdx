@@ -1,64 +1,119 @@
 ---
 icon: "server"
-title: "Serving agents"
+title: "Serve an agent"
 sidebarTitle: "Overview"
-description: "Run the neutral API, event streams, approvals, client tools, and playground."
+description: "Run your agent as an HTTP server with a playground, streaming, and sessions."
 ---
 
-Harnest gives managed and advanced agents the same development server, neutral API, events, and playground.
+`harnest serve` turns an agent folder into a web server. You get an HTTP API for your app, a playground for yourself, and an API document for everyone else, without writing any server code.
+
+The API is the same for every agent. It does not matter whether the agent uses ADK or LangGraph, so you can change the framework without changing your app.
+
+## Start the server
 
 <CodeGroup>
 
-```bash From source
-harnest serve AGENT_DIR
+```bash While you build
+harnest serve . --reload
 ```
 
-```bash From an artifact
-harnest compile AGENT_DIR --output .harnest/my-agent
+```bash In production
+harnest compile . --output .harnest/my-agent
 .harnest/my-agent/harnest-agent serve
 ```
 
 </CodeGroup>
 
-Source serving uses the development environment and local playground. Deploy the compiled launcher with its production runtime; it excludes development tools and playground routes.
+`--reload` restarts the agent when you save a file. The production command runs a [compiled artifact](/harnest/build/compile), which does not include the playground or development tools.
 
-Agent replies in the local playground support Markdown headings, lists, tables, links, and code blocks across responses, streams, and restored sessions. Raw HTML and automatic image loading are disabled; tool payloads remain plain text.
-
-| URL | Purpose |
+| Open | To |
 |---|---|
-| `http://127.0.0.1:1907/` | Playground, local `harnest serve` only |
-| `http://127.0.0.1:1907/docs` | OpenAPI explorer |
-| `http://127.0.0.1:1907/healthz` | Process health |
+| `http://127.0.0.1:1907/` | Chat with the agent in the playground |
+| `http://127.0.0.1:1907/docs` | Browse the API of this agent |
+| `http://127.0.0.1:1907/healthz` | Check that the server is running |
+
+## Send a message
+
+<CodeGroup>
+
+```bash curl
+curl -sS http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "Where is order A-100?"}'
+```
+
+```python Python
+import httpx
+
+reply = httpx.post(
+    "http://127.0.0.1:1907/responses",
+    json={"input": "Where is order A-100?"},
+    timeout=60,
+).json()
+
+print(reply["outputText"])
+session_id = reply["sessionId"]  # send this with the next message
+```
+
+```js JavaScript
+const reply = await fetch("http://127.0.0.1:1907/responses", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ input: "Where is order A-100?" }),
+}).then((r) => r.json());
+
+console.log(reply.outputText);
+const sessionId = reply.sessionId; // send this with the next message
+```
+
+```json Response
+{
+  "id": "resp_3836bfb2",
+  "sessionId": "f3b43705",
+  "status": "completed",
+  "outputText": "Order A-100 was delivered.",
+  "output": [
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [{"type": "output_text", "text": "Order A-100 was delivered."}],
+      "agent": "support"
+    }
+  ],
+  "metadata": {}
+}
+```
+
+</CodeGroup>
+
+The first reply contains a `sessionId`. Send it back with the next message to continue the same conversation. Leave it out to start a new one.
+
+Always check `status`. `completed` means you have the answer. `requires_action` means the agent is [waiting for a person or your app](/harnest/runtime/serving/approvals-and-client-tools).
+
+## Choose how you receive the answer
+
+| You want | Use | Good for |
+|---|---|---|
+| The whole answer at once | `POST /responses` | Scripts and background jobs |
+| Text as it is written | `POST /responses` with `"stream": true` | Chat interfaces |
+| A connection that stays open in both directions | WebSocket `/live` | Voice, and cancelling mid-answer |
+| A ready-made chat interface | [AG-UI](/harnest/runtime/ag-ui) | CopilotKit and similar libraries |
+
+See [Call the API](/harnest/runtime/serving/neutral-api) for streaming, cancelling, and reconnecting.
+
+## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Server configuration" icon="sliders" href="/harnest/runtime/serving/server-configuration">
-    Configure the bind, timeout, concurrency, limits, and playground.
+  <Card title="Call the API" icon="code" href="/harnest/runtime/serving/neutral-api">
+    Sessions, streaming, and WebSockets.
   </Card>
-  <Card title="Development reload" icon="rotate" href="/harnest/runtime/serving/development-reload">
-    Recompile changes and replace the local agent process safely.
+  <Card title="Configure the server" icon="sliders" href="/harnest/runtime/serving/server-configuration">
+    Port, timeouts, limits, and which endpoints are on.
   </Card>
-  <Card title="Neutral API" icon="code" href="/harnest/runtime/serving/neutral-api">
-    Use sessions, JSON responses, SSE streams, and live WebSockets.
+  <Card title="Add your own routes" icon="route" href="/harnest/runtime/custom-http-endpoints">
+    Put business endpoints beside the agent.
   </Card>
-  <Card title="Custom HTTP endpoints" icon="route" href="/harnest/runtime/custom-http-endpoints">
-    Expose business-specific FastAPI routes through the managed agent runtime.
-  </Card>
-  <Card title="Approvals and client tools" icon="user-check" href="/harnest/runtime/serving/approvals-and-client-tools">
-    Handle required actions and resume suspended work.
-  </Card>
-  <Card title="Production deployment" icon="shield" href="/harnest/runtime/serving/production">
-    Add authentication, durable storage, TLS, supervision, and network policy.
+  <Card title="Go to production" icon="shield" href="/harnest/runtime/serving/production">
+    Authentication, storage, and TLS.
   </Card>
 </CardGroup>
-
-## Response modes
-
-Start with the [copyable curl requests](/harnest/runtime/serving/neutral-api#send-your-first-request). For machine-readable discovery, fetch `/agent` and `/openapi.json`; `/docs` provides the interactive API explorer.
-
-| Mode | Start with | Receive |
-|---|---|---|
-| JSON | `POST /responses` | One completed response |
-| SSE | `POST /responses` with `"stream": true` | Named `response.*` events |
-| WebSocket | Connect to `/live`, then send `response.create` | The same events over a live channel |
-
-Input and output Pydantic schemas apply to every mode and OpenAPI.

@@ -1,0 +1,90 @@
+---
+icon: "display"
+title: "Add feedback to your own app"
+sidebarTitle: "Add it to your app"
+description: "Show the buttons under an answer, and send the vote."
+---
+
+The playground has thumbs already. In your own app, you draw them. The server tells you what to show: the question, the labels, and the reasons. So you can change these on the server, without a new version of the app.
+
+## Example
+
+`response` is a finished answer from [`POST /responses`](/harnest/runtime/serving/neutral-api):
+
+<CodeGroup>
+
+```js feedback.js
+const address = (response) =>
+  `/responses/${response.id}/feedback?sessionId=${response.sessionId}`;
+
+export async function loadFeedback(response) {
+  const reply = await fetch(address(response));
+  if (!reply.ok) return null; // feedback is off, or the answer is too old
+  return reply.json(); // { form, vote, revision, expiresAt }
+}
+
+export async function sendVote(response, vote) {
+  const reply = await fetch(address(response), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(vote),
+  });
+  if (!reply.ok) throw new Error((await reply.json()).detail);
+  return reply.json();
+}
+
+export async function withdrawVote(response) {
+  await fetch(address(response), { method: "DELETE" });
+}
+```
+
+```js Show it
+const feedback = await loadFeedback(response);
+if (feedback) {
+  const { form } = feedback;
+  question.textContent = form.prompt; // "Did this resolve your issue?"
+  yes.textContent = form.positive.label;
+  no.textContent = form.negative.label;
+
+  yes.onclick = () => sendVote(response, { rating: "positive" });
+  no.onclick = async () => {
+    const reason = await chooseOne(form.negative.reasons); // your own dialog
+    await sendVote(response, { rating: "negative", reason: reason.code });
+  };
+}
+```
+
+```json A vote
+{
+  "rating": "negative",
+  "reason": "inaccurate",
+  "comment": "The total included a cancelled item."
+}
+```
+
+</CodeGroup>
+
+Send the same login as for the message. Users can rate only their own answers. For others, they get `404`.
+
+## Details
+
+- **Only finished answers.** Wait for the status `completed`. In a stream, use `responseId` from the events in place of `id`.
+- **A vote is replaced, not changed.** Send all of it each time. If you leave out the comment, the old one is deleted.
+- **Is a reason required?** If `form.negative.requireReason` is true, a vote without one gets `422`.
+- **May users write text?** If `form.maxCommentLength` is 0, do not show a field. The same goes for `form.maxCorrectionLength`.
+- **Translate in the app.** Show your own text for each `code`, and send the code.
+- **Is it on at all?** `GET /agent` has `endpoints.feedback` if it is.
+
+If the same user may vote in two windows, send the `ETag` of the last answer back as `If-Match`. If the vote has changed, you get `412` and can load it again.
+
+## Show votes in an old conversation
+
+Ask for up to 50 answers at once:
+
+```http
+GET /sessions/{sessionId}/feedback?responseId=resp_1&responseId=resp_2
+```
+
+## Without login
+
+On your own machine, Harnest recognizes the browser by a cookie. Let `fetch` keep cookies, which it does on the same website. If you use WebSockets, call `GET /agent` once before you open one.

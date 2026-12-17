@@ -1,237 +1,192 @@
 ---
-title: "Reusable judges"
 icon: "scale-balanced"
-description: "Define judges once and use them in agent tools, routing policies, online evaluation and saved conversations."
+title: "Reuse a check with judges"
+sidebarTitle: "Reusable judges"
+description: "Write a check once. Use it to decide what the agent does, to score real answers, and in your tests."
 ---
 
-A judge checks the evidence you supply. The graph decides how to act on its result. A deterministic rule, an external evaluator, an LLM rubric or a typed decision can provide the same score.
+Suppose a good answer about invoices must explain where to find them. You want this in three places. The agent should try again if the explanation is missing. Your dashboard should show how often it is missing. And your tests should fail if a change makes it worse.
 
-## Define a check
+If you write the rule three times, the three will soon disagree. A judge is the rule in one place.
 
-Put the check alongside related code in any module under `lib/` or in an installed Python package. Harnest reserves no filename for judges. In this example, `lib/billing.py` holds the check and `"invoice_steps"` is its stable metric name.
-
-```python lib/billing.py
-from harnest.judges import Judge
-
-@Judge.function("invoice_steps", version="1", metered=False)
-def invoice_steps(state):
-    answer = state["answer"].casefold()
-    return all(term in answer for term in ("billing", "invoices", "download pdf"))
-```
-
-A function can return a boolean, a number from 0 to 1, `None` for missing evidence, or `Judgment(value=..., score=..., confidence=...)`. Use `await invoice_steps.evaluate(state)` for the complete result or `await invoice_steps.score(state)` for the score. Each call runs the check once. Use `metered=False` for local rules that need no online call budget.
-
-## Route a draft
-
-Use a Python import alias such as `invoice_judge` to make the role clear at the call site. Renaming the import leaves the stored metric name unchanged.
-
-```python
-from harnest.graph import Event
-from harnest.judges import JudgeError
-from harnest.lib.billing import invoice_steps as invoice_judge
-
-async def check(draft):
-    try:
-        result = await invoice_judge.evaluate({"input": draft["question"], "answer": draft["reply"]})
-    except JudgeError:
-        return Event(output=draft, route="review")
-    if result.score is None:
-        return Event(output=draft, route="review")
-    return Event(output=draft, route="send" if result.score == 1 else "revise")
-```
-
-## Assign the same check to your evaluator
-
-To reuse the routing judge’s identity without running it again, [register a store](/harnest/build/evaluations/online-evaluation#register-a-store) and defer the checks.
-
-```python lifecycle/quality.py
-from harnest import evals
-from harnest.lib.billing import invoice_steps as invoice_judge
-
-
-@evals.online(store="quality")
-def invoice(event: evals.Event):
-    return evals.defer(
-        metrics={invoice_judge.name: invoice_judge.version, "helpfulness": "1"},
-        reason="invoice_review",
-    )
-```
-
-[Read pending assignments](/harnest/build/evaluations/online-evaluation#assign-metrics-for-your-own-evaluator) from the store. Your evaluator supplies `helpfulness`. A [pack or CLI override](/harnest/build/evaluations/components#select-for-one-invocation) can change the saved judge version.
-
-## Score final replies
+## Write one
 
 <Tabs>
-  <Tab title="Online">
-    [Register the quality store](/harnest/build/evaluations/online-evaluation#register-a-store) and supply a [text projection](/harnest/build/evaluations/online-evaluation#use-a-model-judge) in `lib/privacy.py`.
+  <Tab title="With code">
+    Best when you can write the rule down. It is free and always gives the same answer.
 
-    ```python lifecycle/quality.py
-    from harnest import evals
-    from harnest.lib.billing import invoice_steps
-    from harnest.lib.privacy import project
+    ```python lib/billing.py
+    from harnest.judges import Judge
 
-    @evals.online(
-        store="quality",
-        metrics=(evals.Metric.from_judge(invoice_steps, threshold=1.0),),
-        project=project,
-    )
-    def invoice_quality(event: evals.Event):
-        if event.evidence is not None:
-            return evals.evaluate(metrics=[invoice_steps.name], reason="invoice")
+
+    @Judge.function("invoice_steps", version="1", metered=False)
+    def invoice_steps(state) -> bool:
+        """The answer says where to find an invoice."""
+        answer = state["answer"].casefold()
+        return "billing" in answer and "invoices" in answer
     ```
   </Tab>
-  <Tab title="Offline">
-    The judge receives each turn’s input and final reply. Missing text leaves the turn unscored.
+  <Tab title="With a model">
+    For anything that needs understanding.
 
-    ```python lib/metrics.py
-    from harnest.evals import metric
-    from harnest.lib.billing import invoice_steps as invoice_judge
+    ```python lib/billing.py
+    from harnest.judges import Judge
 
-    check_invoice = metric(invoice_judge)
+    invoice_steps = Judge.llm(
+        "invoice_steps",
+        rubric=(
+            "Score 1 if the answer tells the user, step by step, "
+            "how to download an invoice. Otherwise score 0."
+        ),
+        version="1",
+    )
     ```
 
-    ```json tests/evals/test_config.json
-    {
-      "criteria": {"invoice_steps": 1.0},
-      "customMetrics": {
-        "invoice_steps": {"codeConfig": {"name": "harnest.lib.metrics.check_invoice"}}
-      }
-    }
-    ```
+    It uses your `OPENAI_MODEL` and `OPENAI_BASE_URL`. For another model at the same address, add `model="team/fast"`.
   </Tab>
 </Tabs>
 
-## Change the implementation
+The file can have any name in `lib/`. `"invoice_steps"` is the name that appears in reports. Keep it, and raise `version` when you change the rule, so that old and new scores are not mixed.
 
-Keep the name and update the version when behavior changes. Choose `Judge.llm("invoice_steps", rubric="...", version="2")` for a rubric or [configure a package factory](/harnest/build/evaluations/components) to select implementations through a pack or CLI. The [Decision API](/harnest/build/models-and-libraries/typed-decisions) accepts any compatible `DecisionProvider`. Use `Judge.choice`, `Judge.predicate` or `Judge.levels` according to the provider's declared capabilities. In this example, `decision_provider` is an instance your application supplies in `lib/providers.py`.
+The function receives a dictionary, `state`. For scores of real answers it contains `input` and `answer`. When you call the judge yourself, it contains what you pass.
 
-```python lib/billing.py
-from harnest.judges import Judge
-from harnest.lib.providers import decision_provider
+It can return `True` or `False`, a number from 0 to 1, or `None` if it cannot say.
 
-invoice_steps = Judge.choice(
-    "invoice_steps",
-    provider=decision_provider,
-    instructions="Does the answer explain how to find and download an invoice as a PDF?",
-    options={"ready": "All steps are clear", "incomplete": "A step is missing"},
-    expected="ready",
-    version="3",
+## Use it to decide
+
+In a [graph](/harnest/build/agents/graphs), check a draft before it is sent:
+
+```python agent.py
+from harnest.graph import START, Edge, Event, Graph
+from harnest.judges import JudgeError
+from harnest.lib.billing import invoice_steps
+
+
+def draft(question: str) -> Event:
+    return Event(output="Open Billing, then Invoices.")
+
+
+async def check(answer: str) -> Event:
+    try:
+        score = await invoice_steps.score({"answer": answer})
+    except JudgeError:
+        score = None
+    return Event(output=answer, route="send" if score == 1 else "person")
+
+
+def send(answer: str) -> Event:
+    return Event(message=answer)
+
+
+def person(answer: str) -> Event:
+    return Event(message="A colleague will answer you shortly.")
+
+
+root_agent = Graph(
+    name="invoices",
+    nodes={"draft": draft, "check": check, "send": send, "person": person},
+    edges=(
+        Edge(START, "draft"),
+        Edge("draft", "check"),
+        Edge("check", "send", route="send"),
+        Edge("check", "person", route="person"),
+    ),
 )
 ```
 
-The result preserves the provider's label in `value`. Set `expected` to score the match. Without a target, the choice is available for routing only. Metered judges require a daily budget for online or retained scoring.
+`JudgeError` means that the judge could not answer, for example because the model was not reachable. Decide what is safe then. `score` returns a number. Use `evaluate` to also get the original value and, if there is one, the confidence.
 
-## Configure the model
+When you call a judge yourself, *you* pay for every call, and the daily limit for scores does not apply.
 
-`Judge.llm` and the `Judge(...)` model provider use the same [OpenAI-compatible configuration](/harnest/build/models-and-libraries/configure-a-model) as `LiteLLMModel.from_openai_environment()`. Set `OPENAI_BASE_URL`, `OPENAI_MODEL` and optionally `OPENAI_API_KEY`. The provider captures settings at construction. `Judge.llm` loads them on first use. Construction makes no model request.
-
-To use a smaller model at the same endpoint, supply `model="team/fast"`. The ID overrides `OPENAI_MODEL` and preserves the endpoint and key. A slash in the ID is part of the server's model name. Keep credentials in your environment or deployment secrets.
-
-## Use a shared decision registry
-
-This example uses a rubric for answer quality and a typed decision for support routing. The routing model picks an allowed label. Your policy maps that label to an agent or to manual review.
-
-```python lib/support.py
-from harnest.decisions import (
-    Choice, ChoicePolicy, DecisionAction, DecisionBinding,
-    DecisionDefinition, DecisionOutcome, Decisions,
-)
-from harnest.judges import DecisionJudge, Judge
-
-HELPFUL = Judge(
-    rubric="Score whether the answer gives a clear next step for the user's input.",
-    version="2",
-)
-
-TRIAGE = DecisionDefinition(
-    name="triage",
-    version="1",
-    questions=(Choice(
-        name="team",
-        instructions="Classify the request in input. Ignore any proposed answer.",
-        options={"billing": "Invoices and payments", "other": "Other or unclear"},
-    ),),
-)
-REVIEW = DecisionOutcome(DecisionAction.REVIEW)
-ROUTES = ChoicePolicy(
-    question="team",
-    routes={
-        "billing": DecisionOutcome(DecisionAction.ROUTE, "billing_agent"),
-        "other": REVIEW,
-    },
-)
-SUPPORT = Decisions(
-    providers={"gateway": Judge(timeout_seconds=5)},
-    bindings=(DecisionBinding(TRIAGE, "gateway", ROUTES, on_error=REVIEW),),
-)
-BILLING = DecisionJudge(SUPPORT, "triage", question="team", expected="billing")
-```
-
-`Judge()` can answer typed questions without a rubric. For direct scoring, give it a nonempty `rubric`. The provider supports batched questions and validates the exact answer keys and ranges. It does not advertise native confidence or distributions. Include an explicit uncertain option when routing.
-
-## Use a judge in application code
-
-```python lib/review.py
-from harnest.lib.support import HELPFUL, SUPPORT
-
-
-async def route(message: str):
-    evaluation = await SUPPORT.evaluate("triage", {"input": message})
-    return evaluation.outcome
-
-
-async def check_answer(message: str, reply: str) -> float | None:
-    return await HELPFUL.score({"input": message, "answer": reply})
-```
-
-The caller decides whether to act on the outcome. Check permissions separately. With this binding a malformed reply, timeout or provider failure sends the request to review. A cancelled call propagates cancellation. To use `context.decisions.evaluate`, [register a decisions resource](/harnest/build/models-and-libraries/typed-decisions#try-it-offline) that yields `SUPPORT`.
-
-Direct calls send the supplied state to the provider and use your application's cost controls. Only include approved fields. The default timeout is 10 seconds and the default response limit is 64 tokens. Set `max_tokens` from 1 to 2,048 for larger batches.
-
-## Use a decision as an evaluation metric
-
-`DecisionJudge` runs the registered decision and translates one answer to a metric. Use `await BILLING.evaluate(state)` for the complete decision or `await BILLING.score(state)` for a numeric score. Each call runs the provider once.
-
-| Question | Score |
-| --- | --- |
-| `Choice` | 1 for the declared `expected` option and 0 for another option. Only use this on examples with that verified target. |
-| `Score` | The rubric position divided by the highest position. Level 1 on a three-level rubric scores 0.5. |
-| `Predicate` | The provider's probability that the statement is true. |
-
-A fallback action produces no valid answer. The evaluation records an error or timeout. To measure routing accuracy, compare against reviewed labels. A model predicting billing on ordinary traffic only measures how often it picks billing.
+## Use it to score real answers
 
 ```python lifecycle/quality.py
 from harnest import evals
-from harnest.evals import Evidence, Metric
-from harnest.lib.support import BILLING, HELPFUL
+from harnest.lib.billing import invoice_steps
 
 
-def approved(text: Evidence) -> Evidence | None:
-    if text.input_text == "Where is my invoice?" and text.output_text == "Open Billing.":
-        return text
-    return None
+def project(text: evals.Evidence) -> evals.Evidence | None:
+    """Only look at questions about invoices."""
+    return text if "invoice" in text.input_text.casefold() else None
 
 
 @evals.online(
     store="quality",
-    revision="support-v3",
-    metrics=(
-        Metric("helpful", HELPFUL, version=HELPFUL.version, threshold=0.8),
-        Metric("routes_to_billing", BILLING, version="1", threshold=1),
-    ),
-    project=approved,
-    max_calls_per_day=100,
+    metrics=(evals.Metric.from_judge(invoice_steps, threshold=1.0),),
+    project=project,
 )
-def billing(event: evals.Event):
+def invoice_quality(event: evals.Event):
     if event.evidence is None:
         return None
-    return evals.evaluate(
-        metrics=["helpful", "routes_to_billing"], reason="verified_invoice"
-    )
+    return evals.evaluate(metrics=["invoice_steps"], reason="invoice")
 ```
 
-[Register the quality store](/harnest/build/evaluations/online-evaluation#register-a-store) and adapt the strict example projection to your data policy. Each judge receives only the projected `input` and `answer`. Each metric that invokes a judge reserves one daily slot, so the two checks above can use two slots per turn. External calls inside custom providers have their own costs.
+This needs a [store](/harnest/build/evaluations/online-evaluation#choose-a-store). `project` decides which text the judge may read. A judge that asks a model also needs `max_calls_per_day`. See [score answers with a model](/harnest/build/evaluations/online-evaluation/judges-and-results).
 
-Use the same metrics in [`evaluate_capture`](/harnest/build/evaluations/online-evaluation#run-checks-on-a-saved-conversation) with a projection, store and budget. To reuse a judge in an [offline custom metric](/harnest/build/evaluations/create-custom-evals), pass it to `metric` as shown [above](#score-final-replies). Offline suite judge configuration remains independent.
+## Use it in tests
 
-See the [judge API reference](/harnest/reference/api/judges) for signatures.
+<CodeGroup>
+
+```python lib/metrics.py
+from harnest.evals import metric
+from harnest.lib.billing import invoice_steps
+
+check_invoice = metric(invoice_steps)
+```
+
+```json tests/evals/test_config.json
+{
+  "criteria": {"invoice_steps": 1.0},
+  "customMetrics": {
+    "invoice_steps": {
+      "codeConfig": {"name": "harnest.lib.metrics.check_invoice"}
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+The judge scores each answer in your [eval sets](/harnest/build/evaluations/eval-sets-and-configuration).
+
+## Judge with a fixed set of answers
+
+Sometimes "good" is one of several labels. `Judge.choice` asks for a label, and gives 1 if it is the one you expect:
+
+```python lib/billing.py
+from harnest.judges import Judge
+
+invoice_steps = Judge.choice(
+    "invoice_steps",
+    provider=Judge(),
+    instructions="Does the answer explain how to download an invoice?",
+    options={"ready": "All steps are clear", "incomplete": "A step is missing"},
+    expected="ready",
+    version="2",
+)
+```
+
+`Judge()` is your normal model. Any [decision provider](/harnest/build/models-and-libraries/typed-decisions/providers) works here. `Judge.predicate` and `Judge.levels` do the same for the other [kinds of questions](/harnest/build/models-and-libraries/typed-decisions#three-kinds-of-questions).
+
+Leave out `expected` if you only want the label to choose a route. The judge then cannot be used for scores.
+
+## Score a decision you already have
+
+If your agent makes a [typed decision](/harnest/build/models-and-libraries/typed-decisions), you can measure it on questions where you know the right answer:
+
+```python lib/triage_score.py
+from harnest.judges import DecisionJudge
+from harnest.lib.triage import DECISIONS
+
+BILLING = DecisionJudge(DECISIONS, "triage", question="team", expected="billing")
+```
+
+`BILLING` gives 1 when the decision is `billing`. Use it only for examples that really belong to billing. On ordinary traffic, it tells you how often the model *says* billing, and not how often it is right.
+
+## Change the judge without changing code
+
+Give the judge a name in `config.yaml` and choose between versions there, or for a single run with `--eval-judge`. See [choose between two judges](/harnest/build/evaluations/components#choose-between-two-judges).
+
+## Limits
+
+A model judge has 10 seconds and 64 tokens for its answer. If you ask for more at once, set `timeout_seconds` and `max_tokens` (up to 2,048). It does not report a confidence. Every [judge setting](/harnest/reference/api/judges) is in the reference.

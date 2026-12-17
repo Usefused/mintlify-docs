@@ -1,0 +1,160 @@
+---
+icon: "code"
+title: "Add behavior to Studio"
+sidebarTitle: "Add behavior with modules"
+description: "Write JavaScript that runs inside Studio, to add a panel, a command, or a whole new interface."
+---
+
+A [theme or a page](/harnest/studio/mods) changes what people see. A module changes what Studio can do. It can show live information about the open agent, start a job, open a file, or call your own services.
+
+A module runs with the same power as Studio itself: it can read and change every agent in the workspace. So a module does nothing until the person who starts Studio says that they trust your pack.
+
+## Add a panel
+
+This module shows the name and the framework of the open agent, next to the assistant.
+
+<CodeGroup>
+
+```js assets/summary.js
+export function activate(studio, host) {
+  const heading = document.createElement('h2');
+  host.append(heading);
+
+  const stop = studio.state.subscribe('project', project => {
+    heading.textContent = project ? `${project.name} · ${project.framework}` : 'No agent selected';
+  });
+
+  return () => {
+    stop();
+    heading.remove();
+  };
+}
+```
+
+```yaml pack.yaml
+apiVersion: harnest.dev/pack/v1
+name: acme
+version: 1.0.0
+title: Acme agents
+command: acme
+studio:
+  ui:
+    apiVersion: harnest.dev/studio-ui/v1
+    assets:
+      - assets/summary.js
+    contributions:
+      - id: summary
+        title: Project summary
+        slot: inspector.sections
+        mode: module
+        entry: assets/summary.js
+```
+
+</CodeGroup>
+
+```bash
+harnest studio --workspace ./agents --pack ./acme-pack --trust-ui-pack acme
+```
+
+Studio calls `activate` with two things: `studio`, which lets you talk to Studio, and `host`, an empty element for your content. Return a function that undoes everything. Studio calls it when the panel goes away.
+
+<Warning>
+  `--trust-ui-pack` gives the pack full control of Studio in that browser. Use it only for packs that you or your company wrote. Without it, Studio leaves out the pack's modules and stylesheets and still loads its themes, layouts, and frames.
+</Warning>
+
+## What a module can use
+
+| You want to | Use |
+|---|---|
+| Know which agent is open | `studio.state.subscribe('project', listener)` |
+| Follow jobs such as compiling | `studio.state.subscribe('jobs', listener)` |
+| Open a file | `studio.commands.execute('studio.file.open', 'agent.py')` |
+| Run a job, and show it in the terminal | `studio.commands.execute('studio.jobs.run', { action: 'compile', project: id })` |
+| Show a short message | `studio.commands.execute('studio.notice', 'Done')` |
+| Call Studio's server | `await studio.request('workspace')` |
+| Offer a command to other modules | `studio.commands.register('acme.open-runbook', handler)` |
+| Warn before someone loses unsaved work | `studio.navigation.guard(() => boolean)` |
+| Read or change the theme | `studio.appearance` |
+
+`subscribe`, `register`, and `guard` each return a function that stops them. Call it when your module is removed.
+
+`project` is `null` when nothing is open, so check for that.
+
+## Get completion and type checks
+
+The types come from the Studio you have installed, not from npm:
+
+```bash
+harnest pack types --output ./types
+npm install --save-dev ./types/harnest-studio-ui-0.1.0.tgz typescript
+```
+
+<CodeGroup>
+
+```ts src/summary.ts
+import type { ViewActivate } from '@harnest/studio-ui';
+
+export const activate: ViewActivate = (studio, host) => {
+  return studio.state.subscribe('project', project => {
+    host.textContent = project ? `${project.name} · ${project.framework}` : 'No agent selected';
+  });
+};
+```
+
+```ts src/runbook.ts
+import type { ServiceActivate } from '@harnest/studio-ui';
+
+declare module '@harnest/studio-ui' {
+  interface StudioCommandMap {
+    'acme.open-runbook': (agent: string) => void;
+  }
+}
+
+export const activate: ServiceActivate = studio => {
+  return studio.commands.register('acme.open-runbook', agent => {
+    window.open(`https://runbooks.acme.example/${agent}`);
+  });
+};
+```
+
+```bash Build
+npx tsc src/*.ts --outDir assets --target es2022 --module esnext \
+  --moduleResolution bundler --lib es2022,dom --strict
+```
+
+</CodeGroup>
+
+The second file adds a command. The `declare module` part tells TypeScript about it, so that other files get its arguments checked. It has no panel, so it uses `slot: service`, and its `host` is `null`.
+
+Commit the `.tgz` file. When you update Harnest, export the types again and fix what no longer fits.
+
+Studio loads only finished JavaScript. If you use React or npm packages, bundle them into your file. List every file that the browser needs in `assets`.
+
+## Style a panel
+
+List the stylesheet in both places:
+
+```yaml pack.yaml
+studio:
+  ui:
+    apiVersion: harnest.dev/studio-ui/v1
+    assets: [assets/summary.js, assets/summary.css]
+    styles: [assets/summary.css]
+```
+
+The styles apply to all of Studio, so start every rule with a class of your own. Do not include a CSS reset. It would change Studio's own buttons and lists.
+
+## Replace the whole interface
+
+For a completely different Studio, write a module for `slot: shell` with `replaces: fused-studio/shell`. You then supply everything: the project list, the editor, and the commands in the table above that other modules expect. Mark your three areas with `data-studio-region="sidebar"`, `"workspace"`, and `"inspector"`, and the places where other modules may appear with `data-studio-slot`.
+
+This is a large job. Look first at whether a layout and a few panels are enough.
+
+<CardGroup cols={2}>
+  <Card title="Change the deploy button" icon="rocket" href="/harnest/studio/deployment-ui">
+    A complete module that replaces one part of Studio.
+  </Card>
+  <Card title="Change how it looks" icon="brush" href="/harnest/studio/mods">
+    Themes, layouts, and pages, without trust.
+  </Card>
+</CardGroup>

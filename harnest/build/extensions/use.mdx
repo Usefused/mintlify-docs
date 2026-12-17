@@ -1,77 +1,102 @@
 ---
 icon: "plug"
-title: "Use a Harnest Extension"
+title: "Use an extension"
 sidebarTitle: "Use an extension"
-description: "Search, install, and call Harnest Extensions from tools or application code."
+description: "Find an extension, install it in your agent, and call it."
 ---
 
-Harnest discovers extensions in `extensions/<name>/extension.yaml` (plus any pack-owned extensions embedded in a branded CLI binary).
+Installing an extension copies its folder into your agent, under `extensions/`. You can read every file, commit it, and see in a pull request what an update changes.
 
-## Install an extension
+## Install it
 
-From your agent folder, install from PyPI or from a local directory, then sync dependencies:
+Run these commands from your agent's folder.
 
-```bash
-# From PyPI (short slug or full harnest-extension-* name)
-harnest extensions install warehouse
-harnest env sync .
+<Tabs>
+  <Tab title="From a folder">
+    Use this for an extension from a colleague, or from a checkout of the Harnest repository.
 
-# From a local source directory
-harnest extensions install ../harnest-extension-warehouse
-harnest env sync .
-```
+    ```bash
+    harnest extensions install ../harnest-extension-stock
+    harnest env sync .
+    ```
+  </Tab>
+  <Tab title="From PyPI">
+    ```bash
+    harnest extensions search stock
+    harnest extensions install stock
+    harnest env sync .
+    ```
 
-- Pass `--force` to replace an existing extension cleanly.
-- To find compatible public `harnest-extension-*` packages on PyPI:
+    `stock` is short for the package `harnest-extension-stock`. Search results carry a label. `official` means that Fused publishes the package. `community` means only that the package has the right structure. Nobody has reviewed its code, so read it before you run it.
+  </Tab>
+</Tabs>
 
-```bash
-harnest extensions search warehouse
-```
-
-`official` identifies [Threadify](/harnest/build/extensions/official/threadify) after the CLI verifies the wheel’s publisher. `community` means the wheel passed structural manifest and entry-point checks. Review its source before installing.
+The first command copies the files and checks `extension.yaml`. It does not run the extension's code. The second command installs the Python packages that the extension needs and updates `harnest-runtime.lock`. Commit that file with the extension.
 
 <Warning>
-`pip install` alone does not register an extension with an agent. Always install via `harnest extensions install` (which validates and copies into `extensions/<name>/`) and run `harnest env sync .`.
+  `pip install harnest-extension-stock` is not enough. The agent only loads extensions that are in its `extensions/` folder.
 </Warning>
 
-## Use the extension in your agent
+## Set what it needs
 
-### Contributed tools, skills, MCP, and lifecycle hooks
+Most extensions read an address and a key from environment variables. Check the extension's README for the names, then set them where you run the agent:
 
-If the extension declares `tools`, `mcp`, `skills`, `subagents`, or `lifecycle` under `contributes:` in `extension.yaml`, Harnest wires them automatically at compile time—no imports required.
+```bash
+export STOCK_API_URL=https://stock.example.com
+export STOCK_API_KEY=your-key
+harnest serve .
+```
 
-### Calling the extension's Python API
+If a variable is missing, the server does not start:
 
-After compilation, Harnest exposes the extension under `harnest.extensions.<name>`. Call methods on its `extension` singleton inside any Agent Tool:
+```text
+runtime extension 'stock' start failed with KeyError
+```
 
-```python tools/query_warehouse.py
+The message names the extension and the type of error, but never the value, so secrets stay out of your logs.
+
+## What you get without writing code
+
+Tools, skills, MCP servers, SubAgents, and hooks from the extension join the agent automatically. Ask the agent something that needs the new tool to see it working. To check which tools the agent has, open the Playground while `harnest serve` is running.
+
+## Call it from your own code
+
+An extension can also offer functions for your own tools. Import them from `harnest.extensions.<name>`:
+
+```python tools/can_ship.py
 from harnest.agent import tool
-from harnest.extensions.warehouse import extension as warehouse
+from harnest.extensions.stock import extension as stock
+
 
 @tool
-async def query_warehouse(statement: str) -> list[dict]:
-    """Query the warehouse through its Harnest Extension."""
-    return await warehouse.query(statement)
+async def can_ship(sku: str, quantity: int) -> bool:
+    """Check whether an order can ship today."""
+    return await stock.count(sku) >= quantity
 ```
 
-Inside helper modules, you can also resolve the current request's typed [`ExtensionContext`](/harnest/reference/api/extensions#extensioncontext) explicitly:
+`harnest.extensions.stock` exists only inside a compiled agent. A plain `python tools/can_ship.py` cannot import it. Run `harnest env sync .` to make your editor recognize the package.
 
-```python lib/warehouse_service.py
-from harnest import context
-from harnest.extensions.warehouse import WarehouseContext
+Some extensions work only while the agent is answering a request, because they need to know who is asking. Calling one of those at import time, or from a background task that outlives the request, raises [`ExtensionContextUnavailableError`](/harnest/reference/api/extensions#extensioncontextunavailableerror).
 
-async def run_query(statement: str) -> list[dict]:
-    warehouse = context.extensions("warehouse", WarehouseContext)
-    return await warehouse.query(statement)
+## Update or remove it
+
+To update, install the new version over the old one, then read the diff:
+
+```bash
+harnest extensions install ../harnest-extension-stock --force
+harnest env sync .
+git diff extensions/stock
 ```
 
-[`Extension.context`](/harnest/reference/api/extensions#extension-context) is scoped to the active request—holding onto it after the request finishes raises [`ExtensionContextUnavailableError`](/harnest/reference/api/extensions#extensioncontextunavailableerror).
+`--force` replaces the whole folder, including any edits you made in it.
+
+To remove an extension, delete `extensions/stock` and the code that imports it, then run `harnest env sync .`.
 
 <CardGroup cols={2}>
   <Card title="Create an extension" icon="plus" href="/harnest/build/extensions/create">
-    Build your own local or publishable Harnest Extension.
+    Package your own integration.
   </Card>
-  <Card title="Auto-attach via a Pack" icon="box" href="/harnest/build/project-packs/capabilities#enforce-policies-with-pack-owned-extensions">
-    Embed extensions in a branded CLI so every compiled agent loads them automatically.
+  <Card title="Add it to every agent" icon="box" href="/harnest/build/project-packs/capabilities#enforce-policies-with-pack-owned-extensions">
+    Put an extension in your company pack.
   </Card>
 </CardGroup>

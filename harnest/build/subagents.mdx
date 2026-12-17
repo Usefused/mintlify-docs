@@ -2,37 +2,104 @@
 icon: "sitemap"
 title: "SubAgents"
 sidebarTitle: "Overview"
-description: "Choose flat, folder-owned, runtime, portable, or native SubAgent composition."
+description: "Split a big job between specialist agents."
 ---
 
-SubAgents use the same managed [`Agent`](/harnest/reference/api/agent#agent) definition as the root. For discovered SubAgents, their location defines ownership and capability access; for runtime SubAgents, your code passes capabilities explicitly.
+One agent with twenty tools and a long prompt often does several things badly. A SubAgent is a second agent with its own instructions, tools, and model. The main agent hands over part of the job and uses the answer.
 
-| Shape | Use it when | Private capabilities |
-|---|---|---:|
-| Flat SubAgent | The agent needs only a definition | No |
-| Folder-owned SubAgent | The agent owns instructions, tools, MCP, skills, or sandboxing | Yes |
-| Runtime SubAgent | Code builds the instruction, model, or tools during a run | Explicit in code |
-| Portable graph node | The multi-agent flow must move between frameworks | Defined by the graph |
-| Advanced SubAgent | The child requires a native framework target | Framework-owned |
+Use SubAgents when parts of the work need different instructions, when a part should use a cheaper or stronger model, or when only one part should have access to sensitive tools.
+
+## Add a specialist
+
+Create a file in `subagents/`. The file, the variable, and the agent all have the same name.
+
+<CodeGroup>
+
+```python subagents/billing.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+
+billing = Agent(
+    name="billing",
+    model=LiteLLMModel.from_openai_environment(),
+    description="Answers questions about invoices, charges, and refunds.",
+    instruction="You handle billing questions. Always state the currency.",
+)
+```
+
+```python agent.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+
+root_agent = Agent(
+    name="support",
+    model=LiteLLMModel.from_openai_environment(),
+)
+```
+
+```markdown instructions.md
+You are the first point of contact for customers.
+
+Send questions about money to the billing agent.
+Answer everything else yourself.
+```
+
+```python LangGraph: agent.py
+from harnest.graph import START, Edge, Event, Graph
+
+def choose(request: str) -> Event:
+    money = any(word in request.lower() for word in ("invoice", "refund", "charge"))
+    return Event(output=request, route="billing" if money else "general")
+
+def general(request: str) -> Event:
+    return Event(message="Thanks! A colleague will help you with that.")
+
+root_agent = Graph(
+    name="support",
+    nodes={"choose": choose, "billing": "billing", "general": general},
+    edges=(
+        Edge(START, "choose"),
+        Edge("choose", "billing", route="billing"),
+        Edge("choose", "general", route="general"),
+    ),
+)
+```
+
+</CodeGroup>
+
+On ADK, the main agent chooses a SubAgent by reading its `description`, so say clearly what it is for.
+
+On LangGraph, a model-led agent cannot pick up the `subagents/` folder, and compiling fails with an error that says so. Use a [graph](/harnest/build/agents/graphs) to connect them, as in the last tab. The graph works on both frameworks. See [framework behavior](/harnest/build/subagents/framework-behavior).
+
+## Choose a kind
+
+| Kind | Use it when |
+|---|---|
+| [Flat file](/harnest/build/subagents/flat-subagents) | The specialist only needs instructions and a model |
+| [Folder](/harnest/build/subagents/folder-subagents) | The specialist needs its own tools, skills, or MCP servers |
+| [Runtime](/harnest/build/subagents/runtime-subagents) | Your code decides the instructions or tools during a request |
+| [Graph node](/harnest/build/agents/graphs) | You want to fix the order in which agents run |
+| [Remote agent](/harnest/runtime/a2a/client) | The specialist runs on another server |
+
+## Nothing is shared by accident
+
+A SubAgent does not get the tools of its parent, and the parent does not get the tools of its SubAgent. Each agent has exactly what you give it. This lets you keep a payment tool inside the billing agent, where the main agent cannot reach it.
+
+The user, the session, and your [lifecycle hooks](/harnest/runtime/lifecycle) are shared. A rule you add with `@lifecycle.tool.before` also covers SubAgents.
+
+## Next steps
 
 <CardGroup cols={2}>
   <Card title="Flat SubAgents" icon="file" href="/harnest/build/subagents/flat-subagents">
-    Add a small SubAgent definition with no private bundle.
+    One file per specialist.
   </Card>
-  <Card title="Folder-owned SubAgents" icon="folder" href="/harnest/build/subagents/folder-subagents">
-    Give a SubAgent its own instructions and capabilities.
+  <Card title="Folder SubAgents" icon="folder" href="/harnest/build/subagents/folder-subagents">
+    Give a specialist its own tools and skills.
   </Card>
   <Card title="Runtime SubAgents" icon="bolt" href="/harnest/build/subagents/runtime-subagents">
-    Create a short-lived SubAgent dynamically inside a tool, task, or cron job.
+    Start one from inside a tool.
   </Card>
   <Card title="Framework behavior" icon="code-branch" href="/harnest/build/subagents/framework-behavior">
-    Choose portable graph composition or a framework-specific child.
-  </Card>
-  <Card title="Agents and graphs" icon="diagram-project" href="/harnest/build/agents-and-graphs">
-    Compose SubAgents into deterministic portable flows.
+    What differs between ADK and LangGraph.
   </Card>
 </CardGroup>
-
-## Ownership rule
-
-Parent capabilities do not flow into a child automatically. Child capabilities do not leak back to the parent. For discovered SubAgents, the filesystem location is the access boundary; for runtime SubAgents, only the model, tools, and MCP clients passed to [`Agent`](/harnest/reference/api/agent#agent) are available.

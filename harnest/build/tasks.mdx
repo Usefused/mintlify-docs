@@ -1,18 +1,129 @@
 ---
 icon: "list-check"
-title: "Tasks"
+title: "Tasks and schedules"
 sidebarTitle: "Overview"
-description: "Create retryable application work, defer it from tools, and run it on a schedule."
+description: "Run work in the background, or at a set time."
 ---
 
-Choose how work starts and whether it must resume after an interruption.
+Some work should not happen while a user waits. Building a report can take minutes. Sending a weekly summary has no user at all. Harnest gives you two tools for this:
 
-| Trigger | Local | Replayable |
-| --- | --- | --- |
-| [Queue a task](/harnest/build/queued-tasks) with `.defer()` | `@task` | `@durable.task` |
-| [Run on a fixed UTC schedule](/harnest/build/scheduled-tasks) | `@cron("0 9 * * *")` | `@durable.cron("0 9 * * *")` |
-| [Let users set the schedule](/harnest/build/dynamic-schedules) | `@cron()` | `@durable.cron()` |
+- A **task** is a function you put in a queue. It runs in the background and is retried if it fails.
+- A **schedule** runs a function at set times, such as every weekday at nine.
 
-Import `durable` from `harnest`. Each job opts in independently of the caller. For restart recovery, [configure persistent storage](/harnest/runtime/task-storage).
+Both run inside the agent server. You do not need a separate worker service to start.
 
-To [wait for a result](/harnest/build/queued-tasks#decide-whether-to-wait), use an async `@durable.tool`. A direct function call runs inline.
+## See them together
+
+This agent builds a report when someone asks, and also every Monday morning.
+
+<CodeGroup>
+
+```python tasks/build_report.py
+from harnest.lib.reports import build_report
+```
+
+```python lib/reports.py
+from harnest.task import task
+
+@task(max_retries=3)
+async def build_report(account_id: str) -> dict:
+    """Build the activity report for one account."""
+    return {"account_id": account_id, "status": "ready"}
+```
+
+```python tools/request_report.py
+from harnest.agent import tool
+from harnest.lib.reports import build_report
+
+@tool
+async def request_report(account_id: str) -> dict:
+    """Start a report when the user asks for one. It is ready in a few minutes."""
+    job = await build_report.defer(account_id=account_id)
+    return {"job_id": job.id, "status": "queued"}
+```
+
+```python cron/weekly_reports.py
+from harnest.cron import cron
+from harnest.lib.reports import build_report
+
+@cron("0 9 * * 1")
+async def weekly_reports() -> None:
+    """Queue a report for every account on Monday at 09:00 UTC."""
+    for account_id in ("acct_1", "acct_2"):
+        await build_report.defer(account_id=account_id)
+```
+
+</CodeGroup>
+
+`build_report.defer(...)` puts the work in the queue and returns at once. `build_report(...)` without `defer` runs it right away, which is useful in tests.
+
+The task is defined in `lib/` because the tool and the schedule both import it. The file in `tasks/` tells Harnest to register it. If nothing else uses a task, define it in `tasks/` directly.
+
+## Choose how work starts
+
+| The work starts | Use |
+|---|---|
+| When a tool or another task asks for it | [A task](/harnest/build/queued-tasks) |
+| At times you decide | [A fixed schedule](/harnest/build/scheduled-tasks) |
+| At times a user chooses, such as "remind me every Friday" | [A dynamic schedule](/harnest/build/dynamic-schedules) |
+
+## Decide what happens after a restart
+
+`@task` and `@cron` keep their work in memory. If the server stops, queued jobs are lost. That is fine for work you can easily start again.
+
+For work that must finish, use `@durable.task` and `@durable.cron` with a database. They also remember which steps are done, so a retry does not start over.
+
+<CodeGroup>
+
+```python In memory
+from harnest.task import task
+
+@task(max_retries=3)
+async def build_report(account_id: str) -> dict:
+    """Build the activity report for one account."""
+    return {"account_id": account_id}
+```
+
+```python Survives a restart
+from harnest import durable
+
+@durable.task(max_retries=3)
+async def build_report(account_id: str) -> dict:
+    """Build the activity report for one account."""
+    return {"account_id": account_id}
+```
+
+```python lifecycle/storage.py
+import os
+
+from harnest import lifecycle
+from harnest.store import PostgresStore
+
+@lifecycle.storage.sessions
+@lifecycle.storage.durability
+def storage():
+    return PostgresStore(os.environ["DATABASE_URL"])
+```
+
+</CodeGroup>
+
+<Warning>
+  A task can run more than once, for example when a worker stops after doing the work but before saving the result. Make outside effects safe to repeat. Pass a stable key to a payment service, or check whether the email was already sent.
+</Warning>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Create a task" icon="list-check" href="/harnest/build/queued-tasks">
+    Queue work, check on it, and wait for the result.
+  </Card>
+  <Card title="Run on a schedule" icon="clock" href="/harnest/build/scheduled-tasks">
+    Use cron expressions in UTC.
+  </Card>
+  <Card title="Let users create schedules" icon="calendar-plus" href="/harnest/build/dynamic-schedules">
+    Create, pause, and delete schedules from tools.
+  </Card>
+  <Card title="Limit and prioritize" icon="gauge" href="/harnest/runtime/task-storage#control-task-execution">
+    Control how many jobs run at once.
+  </Card>
+</CardGroup>

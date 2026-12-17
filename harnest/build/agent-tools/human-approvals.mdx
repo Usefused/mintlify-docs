@@ -1,103 +1,94 @@
 ---
 icon: "user-check"
-title: "Human approvals"
-description: "Require permission for every tool call or for one operation found risky at runtime."
+title: "Require human approval"
+sidebarTitle: "Approvals"
+description: "Ask a person before a tool runs, every time or only when it is risky."
 ---
 
-Choose the approval boundary that matches the risk.
+An approval stops the agent before your code does something you cannot easily undo. You choose the question. The person sees it, and the code runs only if they agree.
 
-| Approval API | Use it when |
-|---|---|
-| [`@require_human_approval`](/harnest/reference/api/agent-approval#require_human_approval) | Every invocation is sensitive |
-| [`request_human_approval(...)`](/harnest/reference/api/agent-approval#request_human_approval) | Evaluation finds one sensitive operation |
+There are two ways to ask. Use the decorator when every call needs approval. Use the block when your code has to look first.
 
 <Tabs>
-  <Tab title="Approve every invocation">
-    ```python
-    from harnest.agent.approval import require_human_approval
+  <Tab title="Ask every time">
+    Put [`@require_human_approval`](/harnest/reference/api/agent-approval#require_human_approval) directly under `@tool`. You can use the tool's arguments in the message.
+
+    ```python tools/delete_customer.py
     from harnest.agent import tool
+    from harnest.agent.approval import require_human_approval
+    from harnest.lib.customers import delete
 
     @tool
-    @require_human_approval(message="Approve deleting {customer_id}?")
-    def delete_customer(customer_id: str):
-        return database.delete_customer(customer_id)
+    @require_human_approval(message="Delete customer {customer_id}?", timeout_seconds=600)
+    async def delete_customer(customer_id: str) -> dict:
+        """Delete a customer account when the customer asks to close it."""
+        await delete(customer_id)
+        return {"deleted": customer_id}
     ```
   </Tab>
-  <Tab title="Approve after evaluation">
-    ```python
-    from harnest.agent.approval import request_human_approval
+  <Tab title="Ask only when needed">
+    Wrap the risky part in [`request_human_approval(...)`](/harnest/reference/api/agent-approval#request_human_approval). Code before the block runs without asking. Code inside it runs only after approval.
+
+    ```python tools/refund_order.py
     from harnest.agent import tool
+    from harnest.agent.approval import request_human_approval
+    from harnest.lib.payments import refund
 
     @tool
-    async def execute_typescript(source: str) -> str:
-        """Evaluate policy before executing TypeScript."""
-
-        risk = evaluate_typescript(source)
-        if not risk.requires_approval:
-            return await execute(source)
+    async def refund_order(order_id: str, amount: float) -> dict:
+        """Refund part or all of an order."""
+        if amount <= 50:
+            return await refund(order_id, amount)
 
         async with request_human_approval(
-            action="typescript.execute",
-            message="Execute TypeScript with network access?",
-            arguments={
-                "sourceHash": risk.source_hash,
-                "capabilities": sorted(risk.capabilities),
-            },
+            action="payments.refund",
+            message=f"Refund {amount:.2f} for order {order_id}?",
+            arguments={"order_id": order_id, "amount": amount},
         ):
-            return await execute(source)
+            return await refund(order_id, amount)
     ```
   </Tab>
 </Tabs>
 
-## Dynamic approval flow
+Write the message for someone who has not read the conversation. "Refund 120.00 for order A-100?" is easy to judge. "Approve tool call?" is not.
 
-| Stage | Behavior |
+## What an approval covers
+
+An approval is tied to one user, one conversation, one run, and one exact set of arguments. Harnest keeps a hash of the arguments. If the model tries the same tool again with another amount, the old approval does not count and Harnest asks again.
+
+For `request_human_approval`, you decide what goes into `arguments`. Include everything that changes what the person is agreeing to. Leave out secrets. The values are hashed, not stored in the audit log, but the message is shown to the approver. See [approval request inputs](/harnest/reference/api/agent-approval#approval-request-inputs).
+
+## What happens next
+
+| The person | Result |
 |---|---|
-| Evaluate | Inspect code, network access, database intent, or another risk signal |
-| Request | Enter the block; Harnest suspends the task and returns `requires_action` |
-| Decide | Approve or deny through `POST /approvals/{approvalId}` |
-| Resume | Live calls continue at the block. [Durable recovery](/harnest/runtime/serving/approvals-and-client-tools#recover-a-response) can re-enter the tool. |
+| Approves | The protected code runs, and the agent continues |
+| Denies | The code does not run. The run ends, and the reply to your app is `{"id": "approval_...", "status": "denied"}` |
+| Does not answer in time | The code does not run, and the run ends. The default limit is 15 minutes |
 
-Each later protected block creates a separate request.
+A denial stops the whole run, so your app should tell the user what happened. They can send a new message to continue the conversation.
 
-## Binding properties
-
-| Bound value | Purpose |
-|---|---|
-| Authenticated user | Prevent another user from consuming it |
-| Session | Keep the decision inside the conversation |
-| Invocation | Resume only the suspended run |
-| `action` | Identify the protected operation |
-| Canonical argument hash | Detect changed operation inputs |
-
-Choose a stable, non-sensitive action name and serializable arguments that identify exactly what the approver is authorizing. See [approval request inputs](/harnest/reference/api/agent-approval#approval-request-inputs) for the public message and argument contract.
-
-Harnest retains the argument hash, not the arguments, in approval audit logs.
-
-## Execution reporting
-
-Only code inside the context block is approved.
-
-| Outcome | Recorded status |
-|---|---|
-| Block exits normally | Executed |
-| Operation raises | Failed |
-| Task is cancelled | Failed |
-| Later block is reached | New approval request |
-
-## Shared approval engine
-
-| Behavior | Result |
-|---|---|
-| One-time consumption | A decision cannot authorize a second execution |
-| Identity and argument validation | Changed context cannot reuse approval |
-| Expiration and denial | Protected code does not run |
-| Transport support | JSON, SSE, and WebSocket |
-| Audit telemetry | Privacy-safe outcomes |
-| Framework support | Managed ADK and LangGraph |
+If a tool has several blocks, each one asks separately.
 
 <Warning>
-  Dynamic approval requires an asynchronous callable and an active managed Harnest invocation. Calls outside the neutral execution boundary fail closed.
+  A run that resumes after a restart can start the tool again from the top, so code before the block may run twice. Make earlier writes safe to repeat, or record them with [`durable.step`](/harnest/runtime/durable-execution/steps-and-signals).
 </Warning>
 
-See [Approvals and client tools](/harnest/runtime/serving/approvals-and-client-tools) for transport events and decision requests.
+## Approve remote tools
+
+You can protect tools on an MCP server in the same way. Put the decorator on the `client()` function. Add `tools` to cover only some of them.
+
+```python mcp/catalog.py
+import os
+
+from harnest.agent.approval import require_human_approval
+from harnest.mcp import MCPClient
+
+@require_human_approval(message="Change the catalog?", tools=["update_product"])
+def client():
+    return MCPClient.streamable_http(os.environ["CATALOG_MCP_URL"])
+```
+
+## Show the question in your app
+
+The playground shows approve and deny buttons for you. In your own app, read `requiredAction` from the response and [send the decision back](/harnest/runtime/serving/approvals-and-client-tools#decide-an-approval).

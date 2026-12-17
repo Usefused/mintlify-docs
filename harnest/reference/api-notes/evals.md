@@ -8,7 +8,7 @@
 | [`evals.defer`](#defer) | Assign versioned metrics to an external evaluator |
 | [`evals.capture`](#capture) | Retain selected fields without scoring |
 
-Return `None` to skip. See [store setup](/harnest/build/evaluations/online-evaluation#register-a-store) and [capture limits](/harnest/build/evaluations/production-capture#choose-what-content-to-keep).
+Return `None` to skip. See [store setup](/harnest/build/evaluations/online-evaluation#choose-a-store) and [capture limits](/harnest/build/evaluations/production-capture#what-you-can-save).
 
 
 

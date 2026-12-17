@@ -1,16 +1,20 @@
 ---
-title: "Create skills from successful runs"
-sidebarTitle: "Dynamic skill creation"
+title: "Learn skills from successful runs"
+sidebarTitle: "Learn from runs (Beta)"
 tag: "Beta"
-description: "Turn repeated tool workflows into private drafts, test them on historical scenarios and publish approved versions."
+description: "Let Harnest notice what works, write it down as a skill, and ask you before the agent uses it."
 icon: "graduation-cap"
 ---
 
-**Beta** · Skill learning turns repeated tool calls into instructions that your managed root Agent can discover and load. Harnest creates a private draft after five successful runs of the same sequence. By default, you evaluate the draft against held-out scenarios and approve a specific version before the agent can use it.
+Your agent handles refunds well. It looks up the order, checks whether a refund is allowed, and then makes it. It finds this way again each time, and once in a while it does not.
 
-## Enable learning
+With skill learning, Harnest notices that the same steps led to success several times. It writes them down as a draft of an [Agent Skill](/harnest/build/agent-skills). You test the draft and approve it. From then on, the agent can open it and follow the steps.
 
-Add `learning` under `spec` in the agent’s `config.yaml`. With a `durable.Agent` entrypoint, Harnest reuses your durability store.
+The agent never learns anything without you, unless you allow it.
+
+## Turn it on
+
+<CodeGroup>
 
 ```yaml config.yaml
 spec:
@@ -18,128 +22,169 @@ spec:
     skills: true
 ```
 
-Learning is off by default. To share a policy across agents, set `learning.skills` in [`pack.yaml`](/harnest/build/project-packs/manifest#skill-learning-learning) or pass `learning={"skills": True}` to [`ProjectPack` in `pack.py`](/harnest/build/project-packs/hooks#set-skill-learning-defaults).
+```python agent.py
+from harnest import durable
+from harnest.model import LiteLLMModel
 
-<Note>
-  Choose a [persistent durability store](/harnest/runtime/task-storage#choose-a-provider) to keep evidence, drafts and published versions across restarts or review them from a separate process. The default memory store lasts for one process.
-</Note>
+root_agent = durable.Agent(
+    name="support",
+    model=LiteLLMModel.from_openai_environment(),
+)
+```
 
-## How a draft is created
+```python lifecycle/durability.py
+from harnest import lifecycle
+from harnest.durability import SQLiteDurabilityStore
 
-For example, suppose a support agent calls `lookup_order`, `check_eligibility` and `issue_refund` in that order on five successful runs. Harnest drafts a procedure using those tool names, with checks for authorization and each result. The draft contains no order IDs, customer messages or tool values.
 
-Harnest observes actual root tool calls during direct and served runs. It groups ordered sequences of up to 16 registered tools. An interrupted stream, a failed tool or overlapping tool calls cannot establish a successful sequence. You can also [import historical captures](#import-historical-captures).
+@lifecycle.storage.durability
+def durability():
+    return SQLiteDurabilityStore("/var/lib/support/durability.db")
+```
 
-## Choose what counts as success
+</CodeGroup>
 
-A returned answer and completed tools establish technical success. For a business outcome such as a settled refund, require confirmation from trusted code.
+After five successful runs with the same tools in the same order, there is a draft.
+
+<Warning>
+  Use `durable.Agent`. With a plain `Agent`, learning works, but keeps everything in memory, even if you have a durability store. All drafts are then lost when the server stops, and nobody can review them.
+</Warning>
+
+## What a draft looks like
+
+```text
+Use this sequence only when the current task needs these actions.
+Confirm authorization and required approvals for each action. Use current
+inputs and check for already completed work before making changes.
+1. Use `lookup_order` and verify its result before continuing.
+2. Use `check_eligibility` and verify its result before continuing.
+3. Use `issue_refund` and verify its result before continuing.
+Stop on failure or missing information. Report only confirmed outcomes.
+```
+
+It contains only the names of the tools. Order numbers, names, and messages from customers are never in it.
+
+## Review and publish
+
+Reviewing is a job for a person, so it is not a tool. Run a script from the agent's folder, with the same environment variables as the server:
+
+```python review_skills.py
+import asyncio
+
+from harnest.bundle import compile_application
+
+
+async def run(case_id: str, skill) -> bool:
+    """Try one case, with the draft or without it, and say whether it went well."""
+    raise NotImplementedError("Call your agent with test data here.")
+
+
+async def main() -> None:
+    application = compile_application(".", entrypoint="agent:root_agent")
+    store = application.durability_store
+    await store.start()
+    try:
+        review = application.skill_learning.review()
+        for skill in await review.list():
+            if skill.status != "draft":
+                continue
+            print(skill.name, skill.tools)
+            print(skill.instructions)
+
+            result = await review.evaluate(
+                skill.version,
+                cases=["paid-order", "already-refunded", "not-allowed"],
+                run=run,
+            )
+            print(f"Without: {result.baseline}. With: {result.assisted}.")
+            if result.passed and input("Publish? [y/N] ") == "y":
+                await review.approve(skill.version)
+    finally:
+        await store.close()
+
+
+asyncio.run(main())
+```
+
+Harnest calls `run` twice for each case: once with `None`, and once with the draft. Give the draft's `instructions` to your agent in the second call, and use test systems, not real ones. The draft passes if at least one case got better and none got worse. So choose cases that can go wrong, such as a refund that must be refused.
+
+| To | Call |
+|---|---|
+| Publish a draft | `await review.approve(version)` |
+| Throw a draft away | `await review.reject(version)` |
+| Go back to an earlier version | `await review.rollback(version)` |
+| Stop using a skill | `await review.retire(version)` |
+
+A published skill gives the agent no new permissions. If it names a tool that the user may not use, the tool is still refused.
+
+## Say what success means
+
+By default, a run is a success if the agent answered and no tool failed. But a refund can be "sent" and then rejected by the bank. If only a real result should count, require it:
+
+<CodeGroup>
 
 ```yaml config.yaml
 spec:
   learning:
     skills:
       enabled: true
-      minSuccessfulRuns: 5
       requireOutcome: true
-      scope: team
-      approval: required
-      evaluation: required
 ```
 
-Inside a managed tool, check the result from your system of record. A negative outcome excludes the whole run. You can optionally nominate a workflow name, even without requiring an explicit outcome.
-
-```python
+```python tools/issue_refund.py
 from harnest import context
+from harnest.agent import tool
+from harnest.lib.payments import refund
 
-context.skills.record_outcome(successful=receipt.settled)
-if receipt.settled:
-    await context.skills.propose(
-        name="process-customer-refund",
-        reason="The payment provider confirmed settlement",
-    )
+
+@tool
+async def issue_refund(order_id: str) -> str:
+    """Refund an order."""
+    receipt = await refund(order_id)
+    context.skills.record_outcome(successful=receipt.settled)
+    if receipt.settled:
+        await context.skills.propose(
+            name="process-customer-refund", reason="The refund was settled."
+        )
+    return "Refunded" if receipt.settled else "The bank refused the refund."
 ```
 
-Use a stable lowercase name with hyphens and no customer data. A nomination labels the workflow and cannot bypass any gate. Harnest generates instructions from registered tool names. The learning record keeps the label, tool order, trace IDs or invocation hashes, verification status and review results. It omits free-form reasons, prompts, arguments, results and credentials. Other features such as tracing and durability have their own retention policies.
+</CodeGroup>
 
-| Setting | Behavior |
-| --- | --- |
-| `minSuccessfulRuns` | 2–100 distinct successes. Defaults to 5. |
-| `requireOutcome` | Defaults to `false`. When enabled, only confirmed outcomes count. |
-| `scope` | Defaults to `agent`. Use `user`, `team` or `organization` for separate catalogs. |
-| `approval` | Defaults to `required`. With `automatic`, a passing evaluation publishes the draft. |
-| `evaluation` | Defaults to `required`. With `optional`, an operator can approve an unevaluated draft. A failed evaluation still blocks publication. |
+`record_outcome(successful=False)` excludes the run. `propose` is optional and gives the skill a good name. It does not skip any check.
 
-Automatic approval always requires a passing evaluation. You supply the offline test runner.
+## Settings
 
-For scoped learning, configure [authentication](/harnest/runtime/authentication-and-credentials). Harnest uses the authenticated user ID or the verified `team_id` or `organization_id` claim. Missing identity disables observation and access for that request. Use globally unique subject IDs within each agent.
+| Setting | Default | What it does |
+|---|---|---|
+| `enabled` | `false` | Turns learning on |
+| `minSuccessfulRuns` | `5` | How many successes make a draft, from 2 to 100 |
+| `requireOutcome` | `false` | Counts only runs that your code confirmed |
+| `evaluation` | `required` | With `optional`, you can approve without testing. A failed test still blocks |
+| `approval` | `required` | With `automatic`, a draft is published as soon as it passes its test |
+| `scope` | `agent` | Who shares the skills. See below |
 
-## Review and publish
+Set the same policy for all your agents in a [pack](/harnest/build/project-packs/defaults#skill-learning).
 
-Use [the learning API](/harnest/reference/api/learning) from a trusted operator process with the same storage and agent configuration. Keep these operations out of model tools. In an async function with a started application, inspect the drafts and select the exact version to evaluate. This example uses the default agent scope.
+### Separate skills for each team
 
-```python
-review = application.skill_learning.review()
-drafts = [item for item in await review.list() if item.status == "draft"]
-for item in drafts:
-    print(item.version, item.name, item.tools, item.evidence, item.verified)
-    print(item.instructions)
-```
+With `scope: team`, each team has its own skills, learned from its own runs. You can also use `user` or `organization`. Harnest takes the team from the signed-in user, so [sign-in](/harnest/runtime/authentication-and-credentials) must provide a `team_id` (or an `organization_id`). Nothing is learned from requests without one.
 
-For scoped review, supply the trusted subject ID, for example `review(subject="support")` for the team with that ID. Authorize the operator before granting access.
+To review them, say which team: `application.skill_learning.review(subject="support")`.
 
-### Import historical captures
+## Learn from the past
 
-For an agent-scoped catalog, pass an existing [production capture](/harnest/build/evaluations/production-capture) to `observe` after checking the outcome against your own records. For example, verify that the payment provider settled the refund.
+If you already [save details](/harnest/build/evaluations/production-capture) about real replies, you do not have to wait for five new ones. Give them to the review, after you have checked in your own system that they really were successful:
 
 ```python
 await review.observe(record, successful=receipt.settled)
 ```
 
-Use a `CaptureRecord` from the same agent. Harnest checks the invocation identity, completion status, tool errors and registered tool names. It skips unverified outcomes. Captures omit principal identity, so Harnest rejects imports for user, team and organization scopes.
+This works only with `scope: agent`, because saved replies do not say whose they are.
 
-### Compare on held-out cases
+## Good to know
 
-Supply an async runner that returns a boolean for each scenario. Harnest calls it twice per case, first with `None`, then with the candidate document. Use an isolated fixture for each run and replace external operations with fakes. Your runner owns isolation. Harnest does not execute captured tools or replay their arguments.
-
-```python
-async def run(case_id, document):
-    fixture = load_offline_fixture(case_id)
-    guidance = document.instructions if document else ""
-    return await fixture.check(instructions=guidance)
-
-score = await review.evaluate(
-    selected_version,
-    cases=["settled-refund", "already-refunded", "missing-approval"],
-    run=run,
-)
-print(score.baseline, score.assisted, score.regressions, score.passed)
-```
-
-Set `selected_version` to the draft’s version string and implement `load_offline_fixture` with your test harness. Include cases that must refuse an action or ask for clarification. A passing comparison improves at least one case and loses none. Harnest stores aggregate counts.
-
-### Manage versions
-
-| Operator decision | Call |
-| --- | --- |
-| Publish the reviewed draft | `await review.approve(selected_version)` |
-| Reject a draft | `await review.reject(selected_version)` |
-| Restore a superseded version | `await review.rollback(previous_version)` |
-| Withdraw the active workflow and its published history | `await review.retire(active_version)` |
-
-With automatic approval, a passing comparison activates the draft immediately. A new approved sequence with the same nominated name supersedes its predecessor.
-
-### Verify access
-
-In a new invocation, list the published skills and load the version you selected. The catalog checks the current scope and tool permissions on every read. Publishing a skill grants no additional permissions.
-
-```python
-from harnest import context
-
-page = await context.skills.list(source="learned", query="refund")
-for entry in page.items:
-    skill = await context.skills.load(
-        entry.descriptor.id, source="learned", version=entry.descriptor.version
-    )
-```
-
-Each catalog tracks up to 64 incomplete patterns, the latest 512 invocation hashes for deduplication and 256 versions including rejected and retired versions. Harnest preserves review history at the limit and stops creating new versions.
+- Only tools of the main agent are noticed, not those of SubAgents. Up to 16 steps count.
+- Runs with tools that overlap in time are skipped, because they have no clear order.
+- There can be 256 versions in total, including rejected ones. After that, no new drafts are made.
+- The agent finds published skills by itself. In code, they are under `source="learned"` in [`context.skills`](/harnest/build/agent-skills/selection).

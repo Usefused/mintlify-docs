@@ -1,67 +1,80 @@
 ---
 icon: "database"
-title: "Durability providers and task storage"
-sidebarTitle: "Durability providers"
-description: "Choose a store for recovery, waits, recorded results, queued tasks and schedules."
+title: "Storage and limits for durable work"
+sidebarTitle: "Storage and limits"
+description: "Choose where unfinished work is kept, and how much of it runs at once."
 ---
 
-Choose [which declarations can resume](/harnest/runtime/durable-execution#choose-what-to-recover) independently of storage. Without a factory, durable work shares one in-memory store and disappears when the process exits.
+Durable agents, tools, tasks, and schedules write down how far they have come, so that they can continue after a restart. This page is about where they write it.
+
+Without any setup, they write it into the memory of the server. That is fine while you develop. But a restart erases it, so for real use you need a database.
+
+You need two things, and one does not replace the other: a database, from this page, and code that is [marked as durable](/harnest/runtime/durable-execution#choose-what-to-recover).
 
 ## Choose a provider
 
-Register one synchronous factory for the application.
-
 <Tabs>
   <Tab title="SQLite">
-    Use a writable path on persistent disk for one host. SQLite uses WAL with `synchronous="FULL"` by default and also accepts `"NORMAL"`.
+    A file on disk. Good for one server.
 
-    ```python lifecycle/storage.py
+    ```python lifecycle/durability.py
     from harnest import lifecycle
     from harnest.durability import SQLiteDurabilityStore
 
+
     @lifecycle.storage.durability
-    def storage():
-        return SQLiteDurabilityStore("/var/lib/my-agent/records.db")
+    def durability():
+        return SQLiteDurabilityStore("/var/lib/my-agent/work.db")
     ```
+
+    In a container, put the file on a volume. Otherwise it disappears with the container.
   </Tab>
   <Tab title="PostgreSQL">
-    Point every replica at the same database.
+    For more than one server. All of them use the same database.
 
-    ```python lifecycle/storage.py
+    ```python lifecycle/durability.py
     import os
+
     from harnest import lifecycle
     from harnest.durability import PostgresDurabilityStore
 
+
     @lifecycle.storage.durability
-    def storage():
+    def durability():
         return PostgresDurabilityStore(os.environ["DATABASE_URL"])
     ```
   </Tab>
   <Tab title="Redis">
-    Use a shared prefix and configure persistence and eviction to protect active records.
+    For more than one server, if you run Redis already.
 
-    ```python lifecycle/storage.py
+    ```python lifecycle/durability.py
     import os
+
     from harnest import lifecycle
     from harnest.durability import RedisDurabilityStore
 
+
     @lifecycle.storage.durability
-    def storage():
+    def durability():
         return RedisDurabilityStore(os.environ["REDIS_URL"], prefix="support")
     ```
+
+    Turn on persistence, and do not let Redis delete keys when memory is full. Give each agent its own `prefix`.
   </Tab>
 </Tabs>
 
 ## Share a Python provider
 
-To keep [committed sessions](/harnest/runtime/session-storage) and in-progress work in one backend, stack both decorators on the same factory. Harnest starts and closes the provider once.
+With PostgreSQL or Redis, one store can hold conversations too. Put both decorators on one function, and Harnest opens one connection pool:
 
 <Tabs>
   <Tab title="PostgreSQL">
     ```python lifecycle/storage.py
     import os
+
     from harnest import lifecycle
     from harnest.store import PostgresStore
+
 
     @lifecycle.storage.sessions
     @lifecycle.storage.durability
@@ -72,8 +85,10 @@ To keep [committed sessions](/harnest/runtime/session-storage) and in-progress w
   <Tab title="Redis">
     ```python lifecycle/storage.py
     import os
+
     from harnest import lifecycle
     from harnest.store import RedisStore
+
 
     @lifecycle.storage.sessions
     @lifecycle.storage.durability
@@ -85,9 +100,14 @@ To keep [committed sessions](/harnest/runtime/session-storage) and in-progress w
 
 ## Control task execution
 
+Your mail service allows 20 messages a minute, and a customer imports 5,000 orders. Without limits, the workers send as fast as they can, and the service blocks you. Set the limits on the [task](/harnest/build/queued-tasks):
+
+<CodeGroup>
+
 ```python tasks/send_receipt.py
 from harnest import durable
 from harnest.lib.mail import send
+
 
 @durable.task(
     timeout=30,
@@ -97,31 +117,87 @@ from harnest.lib.mail import send
     rate_limit=(20, 60),
     priority=5,
 )
-async def send_receipt(order_id: str) -> dict:
-    """Send one receipt through the shared mail queue."""
-    return await send(order_id, idempotency_key=order_id)
+async def send_receipt(order_id: str) -> str:
+    """Send the receipt of an order."""
+    await send(order_id, idempotency_key=order_id)
+    return "sent"
 ```
 
-The timeout bounds each attempt. Set the same concurrency and rate limits on tasks sharing a key. For synchronous tasks, a timeout stops waiting for the result. Code already running in a worker thread can still finish, so protect external effects with an idempotency key. The example admits four concurrent attempts and up to 20 starts in a rolling minute. A single integer rate limit counts starts per second. Higher priority tasks get first choice of available slots. Limits apply within the process for local work. A shared tier 3 provider coordinates limits across replicas.
+```python lib/mail.py
+async def send(order_id: str, *, idempotency_key: str) -> None:
+    """Send an email with your mail service."""
+```
 
-With persistent storage, `@durable.cron` schedules advance their cursor and record the exact occurrence together. If a worker stops before enqueueing it, the next worker can complete the handoff. Make external effects idempotent across retries. Use [recorded steps and durable waits](/harnest/runtime/durable-execution) inside tasks.
+</CodeGroup>
 
-## Implement a provider
-
-See the [durability API](/harnest/reference/api/durability) for signatures and record fields.
-
-| Contract in `harnest.durability` | Capabilities |
+| Setting | In this example |
 |---|---|
-| `DurabilityStore` (tier 1) | Read, conditionally write JSON records |
-| `LeasedDurabilityStore` (tier 2) | Also list and delete records, claim due work, renew leases and purge expired records. Required for workers, waits and recovery. |
-| `ControlledDurabilityStore` (tier 3) | Also coordinate concurrency, rate limits and priority. All four built-in providers support these controls. |
+| `timeout` | Each try may take 30 seconds |
+| `max_retries` | After a failure, it tries two more times |
+| `concurrency_limit` | At most 4 run at the same time |
+| `rate_limit` | At most 20 start in 60 seconds. A single number means per second |
+| `concurrency_key` | All tasks with the key `mail` share these limits. Give them the same numbers |
+| `priority` | When several wait, the higher number goes first |
 
-### Test a custom adapter
+With one of the databases above, the limits apply to all your servers together. In memory, they apply to each server by itself.
 
-Use [`DurabilityStoreConformanceMixin`](/harnest/reference/api/testing#durabilitystoreconformancemixin) with `unittest.IsolatedAsyncioTestCase`. Return a fresh, unstarted store from `async def make_store(self)`. Checks run for every supported tier.
+For a normal `def` function, a timeout only stops waiting. The function itself keeps running until it is done. Use `async def` where you can.
 
 ## Protect stored values
 
-Record values can contain private tool results, model responses and arguments. Register a `@lifecycle.storage.durability_codec` factory to protect them with your own key service. Implement async `encode(kind, key, value)` and `decode(kind, key, value)`. Return JSON-compatible values and include a key version for rotation. Keys, kinds, timestamps and lease metadata remain queryable. Restrict database access accordingly.
+The saved work can contain private things: what a tool returned, or what the model wrote. If your rules require it, encrypt it before it is stored:
 
-Use the Playground **Work** view to inspect task and schedule metadata for your user.
+```python lifecycle/encryption.py
+import json
+import os
+
+from cryptography.fernet import Fernet
+
+from harnest import lifecycle
+
+
+class Encryption:
+    def __init__(self, key: str) -> None:
+        self._fernet = Fernet(key)
+
+    async def encode(self, kind, key, value):
+        return {"v": 1, "data": self._fernet.encrypt(json.dumps(value).encode()).decode()}
+
+    async def decode(self, kind, key, value):
+        return json.loads(self._fernet.decrypt(value["data"].encode()))
+
+
+@lifecycle.storage.durability_codec
+def encryption() -> Encryption:
+    return Encryption(os.environ["STORAGE_KEY"])
+```
+
+Add `cryptography` to your `pyproject.toml`. `"v": 1` says which key was used, so that you can change keys later. The values are encrypted. Names, times, and the status are not, because Harnest searches by them.
+
+## Implement a provider
+
+If you must use another database, write a class for it. How much it has to do depends on what you use:
+
+| Base class in `harnest.durability` | Enough for |
+|---|---|
+| `DurabilityStore` | Remembering the results of steps |
+| `LeasedDurabilityStore` | Also tasks, waits, and continuing after a restart |
+| `ControlledDurabilityStore` | Also the limits above, across servers |
+
+### Test a custom adapter
+
+Harnest has a set of tests that your class must pass. They check the difficult cases, such as two servers that take the same job:
+
+```python tests/unit/test_store.py
+import unittest
+
+from harnest.lib.my_store import MyStore
+from harnest.testing import DurabilityStoreConformanceMixin
+
+
+class MyStoreTests(DurabilityStoreConformanceMixin, unittest.IsolatedAsyncioTestCase):
+    async def make_store(self):
+        return MyStore("a-new-empty-test-database")
+```
+
+See the [durability reference](/harnest/reference/api/durability) for the methods.

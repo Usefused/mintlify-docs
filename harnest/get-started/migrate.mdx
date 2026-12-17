@@ -1,98 +1,89 @@
 ---
-title: "Migrate to Harnest"
+title: "Bring an existing agent"
+sidebarTitle: "Bring an existing agent"
 icon: "arrow-right-arrow-left"
-description: "Bring an existing ADK or LangGraph agent into a new Harnest project."
+description: "Put an agent written with ADK or LangGraph into a Harnest project."
 ---
 
-Already using Harnest? [Upgrade Harnest](/harnest/get-started/upgrade) or [switch frameworks](/harnest/runtime/adk-and-langgraph#switch-frameworks).
+You already have an agent in ADK or LangGraph. You do not need to write it again. There are two ways to bring it, and you can start with the first and move to the second over time.
 
-## Choose a mode
-
-| Your agent today | Start with | Why |
+| | Wrap it | Rebuild it |
 |---|---|---|
-| Standard prompts, tools, or workflows | Managed mode | Harnest automatically loads your tools, skills, and folders, and lets you switch frameworks later |
-| Existing ADK or LangGraph app with custom plugins, middleware, state, or routing | Advanced mode | Keep your existing framework code as-is and wrap it so Harnest handles serving, sessions, auth, and the playground |
+| What you do | Hand your agent object to Harnest | Put the instructions and tools into Harnest's folders |
+| Work | Minutes | Depends on the size. Simple agents take an hour |
+| You get | Server, sessions, sign-in, approvals, traces, playground | Also skills, MCP, SubAgents, hooks for models and tools, and the choice of framework |
+| Good for | Agents with their own graph, plugins, or middleware | Agents with a prompt and some tools |
+
+## Wrap it
 
 <Steps>
-  <Step title="Create a Harnest project next to your existing agent">
-    <Tabs>
-      <Tab title="ADK">
-        <CodeGroup>
+  <Step title="Create a project in advanced mode">
+    <CodeGroup>
 
-        ```bash Advanced (keep existing ADK code)
-        harnest init migrated-agent --framework adk --mode advanced
-        ```
+    ```bash ADK
+    harnest init support-agent --framework adk --mode advanced
+    cd support-agent
+    ```
 
-        ```bash Managed
-        harnest init migrated-agent --framework adk
-        ```
+    ```bash LangGraph
+    harnest init support-agent --framework langgraph --mode advanced
+    cd support-agent
+    ```
 
-        </CodeGroup>
-      </Tab>
-      <Tab title="LangGraph">
-        <CodeGroup>
-
-        ```bash Advanced (keep existing LangGraph code)
-        harnest init migrated-agent --framework langgraph --mode advanced
-        ```
-
-        ```bash Managed
-        harnest init migrated-agent --framework langgraph
-        ```
-
-        </CodeGroup>
-      </Tab>
-    </Tabs>
+    </CodeGroup>
   </Step>
-  <Step title="Copy your code and wrap your agent">
-    Copy your source files into `migrated-agent` and add your agent's own Python packages to `pyproject.toml`. Do not add `google-adk` or `langgraph`—Harnest manages those versions for you.
-
-    In **managed mode**, export a Harnest [`Agent`](/harnest/reference/api/agent#agent) or [`Graph`](/harnest/reference/api/graph#graph) from `agent.py`.
-
-    In **advanced mode**, wrap your existing agent in [`Agent.advanced(...)`](/harnest/reference/api/agent#agent-advanced):
-
-    <Tabs>
-      <Tab title="ADK">
-        Pass an ADK `BaseAgent`, `BaseNode` or `App`.
-
-        ```python agent.py
-        from harnest.agent import Agent
-        from my_existing_code import my_adk_agent
-
-        root_agent = Agent.advanced(
-            name="migrated_agent",
-            target=my_adk_agent,
-        )
-        ```
-      </Tab>
-      <Tab title="LangGraph">
-        Pass a compiled LangGraph graph (`Pregel`).
-
-        ```python agent.py
-        from harnest.agent import Agent
-        from my_existing_code import graph_builder
-
-        root_agent = Agent.advanced(
-            name="migrated_agent",
-            target=graph_builder.compile(),
-        )
-        ```
-
-        By default, Harnest sends `{"messages": [..., HumanMessage(...)]}` into your graph. If your graph uses custom state keys instead of `messages`, pass `input_adapter` and `output_adapter` to `Agent.advanced(...)`.
-      </Tab>
-    </Tabs>
-
-    For recovery, use [`durable.Agent.advanced`](/harnest/build/agents-and-graphs#advanced-target) and [choose a checkpoint provider](/harnest/runtime/checkpoints#configure-advanced-framework-ownership).
+  <Step title="Copy your code to lib/">
+    Put your files in `lib/`, and change their imports from `my_agent.tools` to `harnest.lib.tools`. Add the packages that you use to `pyproject.toml`, but **not** ADK or LangGraph. Harnest brings them.
   </Step>
-  <Step title="Test and run your agent">
+  <Step title="Hand over the agent">
+    <CodeGroup>
+
+    ```python ADK
+    # agent.py
+    from harnest.agent import Agent
+    from harnest.lib.my_agent import my_agent
+
+    root_agent = Agent.advanced(my_agent)
+    ```
+
+    ```python LangGraph
+    # agent.py
+    from harnest.agent import Agent
+    from harnest.lib.my_graph import builder
+
+    root_agent = Agent.advanced(builder.compile())
+    ```
+
+    </CodeGroup>
+
+    For ADK, this can be an agent or an `App`. For LangGraph, it is a compiled graph. Compile it *without* a checkpointer. Harnest takes care of [saving](/harnest/runtime/checkpoints#configure-advanced-framework-ownership).
+  </Step>
+  <Step title="Try it">
     ```bash
-    cd migrated-agent
     harnest test .
     harnest serve .
     ```
   </Step>
 </Steps>
 
-<Note>
-  In advanced mode, your Python code wires its own tools, skills, MCP connections, subagents, sandboxes, and plugins—leave those folders (`tools/`, `skills/`, `mcp/`, `subagents/`, `sandbox/`, `agent-plugins/`) unused. You can still use `lifecycle/`, `tasks/`, `cron/`, `tests/evals/`, and `lib/`.
-</Note>
+Harnest sends the user's message to a LangGraph graph as `{"messages": [...]}`. If your graph has other fields, [translate them](/harnest/runtime/adk-and-langgraph#advanced-mode) with `input_adapter` and `output_adapter`.
+
+In this mode, your own code connects the tools. Files in `tools/`, `skills/`, `mcp/`, `subagents/`, `sandbox/`, and `agent-plugins/` are not used. `lifecycle/`, `tasks/`, `cron/`, and `tests/` work as usual.
+
+## Rebuild it
+
+Create a normal project with `harnest init support-agent`, and move one thing at a time:
+
+| In your agent | In Harnest |
+|---|---|
+| The system prompt | `instructions.md` |
+| Each tool function | Its own file in [`tools/`](/harnest/build/agent-tools/server-tools), with `@tool` |
+| MCP servers | [`mcp/`](/harnest/build/mcp-client) |
+| Other agents | [`subagents/`](/harnest/build/subagents) |
+| A LangGraph `StateGraph`, or an ADK workflow | A [`Graph`](/harnest/build/agents/graphs) |
+| ADK callbacks, LangGraph middleware | [Hooks](/harnest/runtime/lifecycle/invocation-hooks), or [keep them](/harnest/runtime/lifecycle/framework-extensions) |
+| A checkpointer or session service | [Storage](/harnest/runtime/checkpoints-and-storage) |
+
+Run `harnest test .` after each step.
+
+If one part is hard to move, keep it as it is and [wrap only that part](/harnest/build/subagents/framework-behavior#use-an-agent-you-already-have).

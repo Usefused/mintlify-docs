@@ -1,115 +1,244 @@
 ---
-icon: "photo-film"
-title: "Store and retrieve media"
-sidebarTitle: "Store media"
-description: "Select a named asset store, persist media, and retrieve it through the invocation context."
+icon: "database"
+title: "Store media and files"
+sidebarTitle: "Media and files"
+description: "Keep an image or a file, use it again later in the conversation, and show it in your app."
 ---
 
-Use [`Stored(...)`](/harnest/reference/api/assets#stored) when media must remain available after its current model turn.
+A [photo that a user sends](/harnest/build/models-and-libraries/typed-multimodal-contracts) is seen once and then forgotten. That is right for a quick question. It is not enough if the user wants to ask about it again tomorrow, or if your app should show a picture that the agent made.
 
-## Choose a lifetime
+Add `Stored(...)` to the field. Harnest then saves the file and passes a small reference around in its place. The model still sees the real file when it needs it.
 
-| Outcome | Use | Result |
-|---|---|---|
-| Analyze media now | Inline media without `Stored(...)` | Private transient lease |
-| Return or replay media later | `Stored(store="...")` | Scoped asset reference |
-| Upload before invoking an agent | Session asset endpoint | Scoped asset reference |
+## Store a file that a tool makes
 
-## Declare stored media
+<CodeGroup>
 
-```python models/capture.py
+```python tools/make_chart.py
+import base64
 from datetime import timedelta
 from typing import Annotated
 
 from pydantic import BaseModel
 
+from harnest.agent import tool
 from harnest.assets import Stored
 from harnest.content import Image, ImageConstraints
+from harnest.lib.charts import draw_chart
 
-class CaptureResult(BaseModel):
-    screenshot: Annotated[
+
+class Chart(BaseModel):
+    image: Annotated[
         Image,
-        ImageConstraints(max_bytes=5 * 1024 * 1024),
-        Stored(
-            store="media",
-            path="screenshots",
-            expires_in=60,
-            retention=timedelta(days=7),
-        ),
+        ImageConstraints(media_types=frozenset({"image/png"}), max_bytes=2 * 1024 * 1024),
+        Stored(store="default", retention=timedelta(days=7)),
     ]
+
+
+@tool(output_schema=Chart)
+async def make_chart(region: str) -> Chart:
+    """Draw this month's sales as a chart."""
+    png = draw_chart(region)
+    return Chart(
+        image=Image(media_type="image/png", data=base64.b64encode(png).decode())
+    )
 ```
-
-| Property | Controls |
-|---|---|
-| `store` | Named [`AssetStorage`](/harnest/reference/api/assets#assetstorage) selected for this field |
-| `path` | Storage-specific path hint |
-| `expires_in` | Lifetime of each model-facing signed URL |
-| `retention` | Requested lifetime of the stored bytes |
-
-## Register the named store
 
 ```python lifecycle/assets.py
-from harnest.assets import AssetStorage
 from harnest import lifecycle
-from harnest.lib.assets import S3AssetStorage
+from harnest.lib.bucket_store import BucketStore
 
-@lifecycle.storage.assets("media")
-def media_assets() -> AssetStorage:
-    return S3AssetStorage(bucket="agent-media")
+
+@lifecycle.storage.assets("default")
+def files() -> BucketStore:
+    return BucketStore("agent-media")
 ```
 
-Store names are explicit. Harnest does not choose another backend or storage policy when the selected store is missing.
+```python lib/bucket_store.py
+import asyncio
+import hashlib
+import uuid
+from datetime import datetime, timezone
 
-## Use the stored result
+import boto3
+from botocore.exceptions import ClientError
 
-<Tabs>
-  <Tab title="Inside an invocation">
-    [`context.assets`](/harnest/reference/api/context#scopedassets) supplies the current authenticated user and session and routes the reference to its named store.
+from harnest.assets import AssetRecord
 
-    ```python
-    from harnest import context
 
-    record = await context.assets.stat(result.screenshot)
-    payload = await context.assets.get(
-        result.screenshot,
-        max_bytes=5 * 1024 * 1024,
-    )
-    async for chunk in context.assets.open(result.screenshot):
-        ...
-    temporary_url = await context.assets.url(
-        result.screenshot,
-        expires_in=60,
-    )
-    await context.assets.delete(result.screenshot)
-    ```
+class BucketStore:
+    """Keep files in an S3 bucket, in one folder for each user and session."""
 
-    Calls outside an active Harnest invocation fail.
-  </Tab>
-  <Tab title="From an application">
-    Apply equivalent user-and-session ownership checks in the application's storage API.
+    def __init__(self, bucket: str) -> None:
+        self._bucket = bucket
+        self._s3 = None
 
-    | Endpoint | Outcome |
-    |---|---|
-    | `POST /sessions/{sessionId}/assets` | Upload into an existing session |
-    | `HEAD /sessions/{sessionId}/assets/{assetId}` | Inspect trusted metadata |
-    | `GET /sessions/{sessionId}/assets/{assetId}` | Download an owned asset |
-    | `DELETE /sessions/{sessionId}/assets/{assetId}` | Delete an owned asset |
-  </Tab>
-</Tabs>
+    async def start(self) -> None:
+        self._s3 = boto3.client("s3")
 
-## Understand the model path
+    async def close(self) -> None:
+        self._s3.close()
 
-| Stage | Harnest behavior |
-|---|---|
-| Tool or agent produces valid inline media | Saves it before framework persistence |
-| Framework stores the value | Persists only `assetId` and store name |
-| Model needs the media | Requests a fresh URL from [`AssetURLStorage`](/harnest/reference/api/assets#asseturlstorage) |
-| Provider call completes | Discards the signed URL instead of adding it to history |
+    def _folder(self, scope) -> str:
+        """Use a hash, so that user IDs do not appear in the bucket."""
+        owner = f"{scope.user_id}\n{scope.session_id}".encode()
+        return hashlib.sha256(owner).hexdigest()
 
-The field's `expires_in` applies when the model URL is generated, not when media is captured.
+    def _key(self, scope, asset_id: str) -> str:
+        return f"{self._folder(scope)}/{asset_id}"
+
+    async def save(
+        self, *, scope, media_type, chunks, metadata=None, retention_seconds=None, path=None
+    ) -> AssetRecord:
+        data = b"".join([chunk async for chunk in chunks])
+        asset_id = uuid.uuid4().hex
+        await asyncio.to_thread(
+            self._s3.put_object,
+            Bucket=self._bucket,
+            Key=self._key(scope, asset_id),
+            Body=data,
+            ContentType=media_type,
+        )
+        return AssetRecord(
+            asset_id=asset_id,
+            scope=scope,
+            media_type=media_type,
+            size_bytes=len(data),
+            created_at=datetime.now(timezone.utc),
+            metadata=metadata,
+        )
+
+    async def stat(self, *, scope, asset_id) -> AssetRecord | None:
+        try:
+            head = await asyncio.to_thread(
+                self._s3.head_object, Bucket=self._bucket, Key=self._key(scope, asset_id)
+            )
+        except ClientError as error:
+            if error.response["Error"]["Code"] == "404":
+                return None
+            raise
+        return AssetRecord(
+            asset_id=asset_id,
+            scope=scope,
+            media_type=head["ContentType"],
+            size_bytes=head["ContentLength"],
+            created_at=head["LastModified"],
+        )
+
+    async def open(self, *, scope, asset_id):
+        found = await asyncio.to_thread(
+            self._s3.get_object, Bucket=self._bucket, Key=self._key(scope, asset_id)
+        )
+        for chunk in found["Body"].iter_chunks(64 * 1024):
+            yield chunk
+
+    async def delete(self, *, scope, asset_id) -> bool:
+        if await self.stat(scope=scope, asset_id=asset_id) is None:
+            return False
+        await asyncio.to_thread(
+            self._s3.delete_object, Bucket=self._bucket, Key=self._key(scope, asset_id)
+        )
+        return True
+
+    async def delete_scope(self, *, scope) -> int:
+        pages = self._s3.get_paginator("list_objects_v2").paginate(
+            Bucket=self._bucket, Prefix=self._folder(scope) + "/"
+        )
+        keys = [item["Key"] for page in pages for item in page.get("Contents", [])]
+        for key in keys:
+            await asyncio.to_thread(self._s3.delete_object, Bucket=self._bucket, Key=key)
+        return len(keys)
+
+    async def signed_url(self, *, scope, asset_id, expires_in) -> str:
+        return self._s3.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": self._bucket, "Key": self._key(scope, asset_id)},
+            ExpiresIn=int(expires_in),
+        )
+```
+
+</CodeGroup>
+
+`draw_chart` is your own function. The tool must be `async`, because saving a file takes time.
+
+`lib/bucket_store.py` keeps the files in Amazon S3, or in any storage that works like it. Copy it, add `boto3` to your `pyproject.toml`, and give the server access to the bucket in the usual AWS way. Harnest does not include a store for production.
 
 <Warning>
-  A server `@tool` whose output contains `Stored(...)` must use `async def`. Harnest rejects a synchronous declaration because storage requires an awaited operation.
+  `MemoryAssetStore` is not enough for this example. The model loads a stored file from a link, and a store in memory cannot make one. The request fails with "declared asset storage cannot generate model URLs". The link must start with `https://`.
 </Warning>
 
-See [Accept multimodal data](/harnest/build/models-and-libraries/typed-multimodal-contracts), [Runtime storage](/harnest/runtime/checkpoints-and-storage), and [Neutral API](/harnest/runtime/serving/neutral-api).
+| In `Stored` | What it does |
+|---|---|
+| `store` | Which store to use. This is the name in `lifecycle/assets.py` |
+| `path` | A hint for the store, such as a folder name |
+| `retention` | How long to keep the file. Your store receives it as `retention_seconds` and must act on it, for example with a lifecycle rule on the bucket |
+| `expires_in` | For how many seconds a link for the model works |
+
+## Read it in a tool
+
+Inside a request, `context.assets` finds the file from its reference. It opens only files of this user and this conversation, so you do not need to check who owns it.
+
+```python tools/chart_size.py
+from harnest import context
+from harnest.agent import tool
+from harnest.content import Image
+
+
+@tool
+async def chart_size(chart: Image) -> str:
+    """Say how large a stored chart is."""
+    data = await context.assets.get(chart, max_bytes=2 * 1024 * 1024)
+    return f"{len(data) // 1024} KB"
+```
+
+| Method | What it does |
+|---|---|
+| `get(ref, max_bytes=...)` | Reads the whole file |
+| `open(ref)` | Reads it piece by piece, with `async for` |
+| `stat(ref)` | Returns its type and size |
+| `url(ref, expires_in=60)` | Makes a link that works for a short time, if the store can |
+| `delete(ref)` | Deletes it |
+
+## Show it in your app
+
+The answer contains the reference, with an `assetId`. Your app downloads the file with it:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -o chart.png \
+  http://127.0.0.1:1907/sessions/SESSION_ID/assets/ASSET_ID
+```
+
+| Request | What it does |
+|---|---|
+| `POST /sessions/{id}/assets` | Uploads a file, before you send a message about it |
+| `GET /sessions/{id}/assets/{assetId}` | Downloads it |
+| `HEAD` on the same address | Returns its type and size |
+| `DELETE` on the same address | Deletes it |
+
+Uploading first is better for large files, because you then do not send them as text inside the message.
+
+## Use more than one store
+
+Give a store a name to keep some files elsewhere, such as recordings in a bucket with stricter rules:
+
+```python lifecycle/recordings.py
+from harnest import lifecycle
+from harnest.lib.bucket_store import BucketStore
+
+
+@lifecycle.storage.assets("recordings")
+def recordings() -> BucketStore:
+    return BucketStore("agent-recordings")
+```
+
+Use it with `Stored(store="recordings")`. If there is no store with this name, the request fails. Harnest does not quietly use another one.
+
+The HTTP addresses above work only for the default store. For a file in a named store, make a link in a tool with `context.assets.url(...)`, or add [your own endpoint](/harnest/runtime/custom-http-endpoints).
+
+## Write your own store
+
+Any class with the methods of `BucketStore` works, whatever is behind it. Two things matter:
+
+- **Keep users apart.** Every method gets a `scope` with the user and the session. Make it part of the path, as `_folder` does, so one user can never reach another's files.
+- **`signed_url` is for the model.** Harnest asks for a new link each time the model needs the file, and never saves it. Leave the method out if the model never has to see stored files.
+
+See [`AssetStorage`](/harnest/reference/api/assets#assetstorage) and [`AssetURLStorage`](/harnest/reference/api/assets#asseturlstorage) for every parameter.

@@ -1,95 +1,123 @@
 ---
-icon: "server"
-title: "Serve an agent through A2A"
-sidebarTitle: "Serve an agent"
-description: "Declare an A2A interface and use Harnest-owned execution, identity, and durable Task storage."
+icon: "tower-broadcast"
+title: "Let other agents call yours"
+sidebarTitle: "Let others call your agent"
+description: "Describe your agent in an Agent Card, test it, protect it, and keep track of long jobs."
 ---
 
-Add an A2A interface to the root `agent-card.yaml`. Harnest mounts only the bindings declared by the compiled card; you do not implement A2A route handlers.
+Every Harnest project has an `agent-card.yaml`. At first it only describes the agent. Add an address to it, and the agent starts to answer A2A requests there.
 
-```yaml agent-card.yaml
-name: Support agent
-description: Answers product questions and triages support requests.
-version: 1.0.0
-supportedInterfaces:
-  - url: https://agents.example.com/support/a2a
-    protocolBinding: HTTP+JSON
-    protocolVersion: "1.0"
-capabilities:
-  streaming: true
-  pushNotifications: false
-defaultInputModes:
-  - text/plain
-defaultOutputModes:
-  - text/plain
-  - application/json
-skills:
-  - id: answer-product-question
-    name: Answer product questions
-    description: Finds and explains product information.
-    tags: [support, product]
-```
+## Open the agent
 
-The URL path, `/support/a2a` in this example, becomes the mounted route. Use the public deployment URL in the Agent Card, then serve from the agent folder:
+<Steps>
+  <Step title="Add an address to the card">
+    ```yaml agent-card.yaml
+    name: Inventory agent
+    description: Answers questions about stock.
+    version: 1.0.0
+    supportedInterfaces:
+      - url: https://inventory.example.com/a2a
+        protocolBinding: HTTP+JSON
+        protocolVersion: "1.0"
+    capabilities:
+      streaming: true
+      pushNotifications: false
+    defaultInputModes:
+      - text/plain
+    defaultOutputModes:
+      - text/plain
+    skills:
+      - id: check-stock
+        name: Check stock
+        description: Says how many of a product are available.
+        tags: [stock]
+    ```
 
-```bash
-harnest serve .
-```
+    `url` is the public address. Harnest takes the path from it, here `/a2a`, and answers there, also on your own machine.
 
-Discover the card at `GET /.well-known/agent-card.json`. Use A2A 1.0 with `HTTP+JSON` or `JSONRPC`; version 0.3 remains supported on both.
+    `skills` tells other agents what to ask for. These are descriptions for the caller and have nothing to do with the `skills/` folder.
+  </Step>
+  <Step title="Start it and read the card">
+    ```bash
+    harnest serve .
+    curl http://127.0.0.1:1907/.well-known/agent-card.json
+    ```
+  </Step>
+  <Step title="Ask it something">
+    <CodeGroup>
 
-Test the HTTP+JSON binding at the exact path declared by the card:
+    ```bash Request
+    curl -sS -X POST http://127.0.0.1:1907/a2a/message:send \
+      -H 'A2A-Version: 1.0' \
+      -H 'Content-Type: application/a2a+json' \
+      --data '{
+        "message": {
+          "messageId": "demo-1",
+          "role": "ROLE_USER",
+          "parts": [{"text": "How many A1 are left?"}]
+        }
+      }'
+    ```
 
-```bash
-curl -sS -X POST http://127.0.0.1:1907/support/a2a/message:send \
-  -H 'A2A-Version: 1.0' \
-  -H 'Content-Type: application/a2a+json' \
-  --data '{"message":{"messageId":"demo-1","role":"ROLE_USER","parts":[{"text":"Hello"}]},"configuration":{"historyLength":0}}'
-```
+    ```json Response
+    {
+      "message": {
+        "messageId": "e7a8ba73-c6d4-454f-90fa-df758586945d",
+        "contextId": "0a0712e9-07be-468e-9438-ff61e7a05b89",
+        "role": "ROLE_AGENT",
+        "parts": [{"text": "There are 7 left.", "mediaType": "text/plain"}]
+      }
+    }
+    ```
 
-## Understand when a Task exists
+    </CodeGroup>
 
-| Interaction | A2A result |
+    To continue the conversation, send the `contextId` back inside `message`. It is the Harnest session ID.
+  </Step>
+</Steps>
+
+You can also use `protocolBinding: JSONRPC`, or list both. Harnest supports versions 1.0 and 0.3 of the protocol.
+
+## Decide who may call
+
+The card is public, because other agents must be able to find it. The agent itself uses your normal [sign-in](/harnest/runtime/authentication-and-credentials): an `@lifecycle.authenticate` function checks each request and says who is calling.
+
+You can also describe the sign-in in the card, so that callers know what to send. The description alone protects nothing. Only the function does.
+
+A caller sees only its own work. If it asks about someone else's, the answer is `404`.
+
+## When the work takes longer
+
+A short question gets a message back, as above. In other cases the caller gets a *task*: an ID with a state, which it can ask about later.
+
+| The caller | Gets |
 |---|---|
-| Blocking request that finishes directly | `Message` |
-| Streaming request | Tracked `Task` and updates |
-| `returnImmediately` request | Tracked `Task` |
-| Human approval or client-tool wait | `Task` with input required |
-| Durable external or queued wait | Persisted `Task` when the checkpointer supports it |
+| Asks and waits, and the agent finishes | A message |
+| Asks for streaming, with `/message:stream` | A task, followed by updates |
+| Asks not to wait, with `returnImmediately` | A task |
+| Asks for something that needs approval or input | A task in the state "input required" |
 
-Harnest supplies `GetTask`, filtered `ListTasks`, `CancelTask`, and explicit Task subscriptions. These operations are part of the mounted adapter, but callers use them only when their workflow needs Task state.
+Harnest handles the rest of the protocol for tasks: looking one up, listing, cancelling, and following. Cancelling stops the agent but does not undo what its tools have done.
 
-## Persist A2A Tasks
+Where tasks are kept depends on your [storage](/harnest/runtime/checkpoints-and-storage):
 
-| Checkpoint authority | A2A Task behavior |
+| Storage | After a restart |
 |---|---|
-| [`MemoryStore`](/harnest/reference/api/store#memorystore) | Task snapshots survive within one process only |
-| [`PostgresStore`](/harnest/reference/api/store#postgresstore) or [`RedisStore`](/harnest/reference/api/store#redisstore) | Lookup, artifacts, subscriptions, and terminal state survive restarts and replicas |
-| Native [`LangGraphStore`](/harnest/reference/api/frameworks-langgraph#langgraphstore) or [`ADKStore`](/harnest/reference/api/frameworks-adk#adkstore) | A2A snapshots remain process-local because the native wrapper does not implement Harnest A2A persistence |
+| `MemoryStore`, or a store that belongs to ADK or LangGraph | Tasks are gone |
+| `PostgresStore` or `RedisStore` | Tasks are still there, and every server can answer for them |
 
-To resume an interrupted agent, use `durable.Agent` or `durable.Graph` and [share a persistent provider](/harnest/runtime/task-storage#share-a-python-provider) for sessions and checkpoints. Queue jobs and schedules opt in separately with `@durable.task` and `@durable.cron`.
-
-An unfinished `@durable.task` awaited inside `@durable.tool` shares the Harnest run and continuation represented by its A2A Task. On `GetTask` or subscription, Harnest reconciles a durable result without replaying the original tool call.
-
-A2A `contextId` maps to the Harnest session. Text agents accept text parts; typed-input agents require one structured data part. Tool arguments and results stay private. Configure optional reasoning, decision, and metadata events through [Output policy](/harnest/runtime/lifecycle/output-policy); see [A2A event fields](/harnest/reference/api/a2a#a2a-event-fields).
-
-When `OutputPolicy(agent_metadata=AgentMetadataMode.RAW)` is enabled, streaming metadata updates
-also carry the native ADK or LangGraph `raw` mapping. A remote A2A task store or
-consumer may retain those values. Keep the normalized default unless every A2A
-caller is authorized to receive provider metadata.
-
-`CancelTask` succeeds after the owned run becomes terminal and any queued-task lease is invalidated. It cannot undo external side effects.
+Keeping the task is not the same as finishing the work. To continue an interrupted run after a restart, also make the agent [durable](/harnest/runtime/durable-execution).
 
 <Warning>
-  Human approvals and client-tool requests are process-local. If a durable run resumes into one of those interactions on a replica that does not own it, Harnest fails the A2A Task rather than advertising input that replica cannot accept.
+  Approvals and browser tools wait in the memory of one server. If the run moves to another server, the task fails. With several servers, send all requests for a task to the same one.
 </Warning>
 
-## Apply security and protocol limits
+## What the caller can see
 
-A2A routes use the root [authentication pipeline](/harnest/runtime/authentication-and-credentials). Security requirements in `agent-card.yaml` advertise the contract; an [`@lifecycle.authenticate`](/harnest/reference/api/lifecycle#authenticate) extension enforces it. Agent Card discovery remains public. Task IDs are scoped to the compiled application and authenticated user; another user receives `404` rather than task-existence information.
+The caller gets the answer and the state. Tool arguments and results stay private. An [output policy](/harnest/runtime/lifecycle/output-policy) can add more, such as the model's reasoning. Do not turn on raw metadata for agents outside your team, because it contains internal details and they may store it.
 
-Harnest does not currently serve gRPC bindings, push notifications, extended Agent Cards, or A2A extensions. Server startup rejects a card that asks the runtime to claim unsupported behavior.
+If your agent takes [typed input](/harnest/build/agents/structured-output), the caller must send exactly one structured data part. Otherwise it sends text.
 
-<Card title="Call this agent from Harnest" icon="arrow-right-arrow-left" href="/harnest/runtime/a2a/client">
-  Use the lazy client directly or compose the endpoint as a portable remote agent.
-</Card>
+## Not supported
+
+Harnest does not offer gRPC, push notifications, extended cards, or A2A extensions. If the card says that it does, the server does not start and tells you which line to change. Leave `pushNotifications` at `false`.

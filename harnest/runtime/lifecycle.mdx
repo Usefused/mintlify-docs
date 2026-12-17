@@ -1,24 +1,109 @@
 ---
 icon: "arrows-rotate"
-title: "Lifecycle"
+title: "Lifecycle hooks"
 sidebarTitle: "Overview"
-description: "Add application resources, invocation hooks, output policy, and framework extensions."
+description: "Run your own code at fixed points: when the server starts, and around every request, model call, and tool call."
 ---
 
-Define hooks and factories under the root agent’s `lifecycle/` directory. Package shared behavior in a [Harnest Extension](/harnest/build/extensions). SubAgents inherit the root lifecycle.
+Some things should happen every time, no matter what the model decides. Block a dangerous tool. Log every request. Remove card numbers from a reply. You could ask for this in the prompt, but a prompt is a request, and a model may ignore it. A hook is code, so it always runs.
 
-| Goal | Guide |
-|---|---|
-| Start a dependency or publish it to agent code | [Application resources](/harnest/runtime/lifecycle/application-resources) |
-| Observe or transform agent, model and tool calls | [Invocation hooks](/harnest/runtime/lifecycle/invocation-hooks) |
-| Score or capture completed responses and calls | [Online evaluation](/harnest/build/evaluations/online-evaluation) |
-| Control public events and metadata | [Output policy](/harnest/runtime/lifecycle/output-policy) |
-| Add native plugins or middleware | [Framework extensions](/harnest/runtime/lifecycle/framework-extensions) |
-| Keep conversation history and application data | [Session storage](/harnest/runtime/session-storage) |
-| Persist replayable work | [Durability providers](/harnest/runtime/task-storage) |
-| Store session-owned media | [Asset stores](/harnest/runtime/session-storage#register-asset-stores) |
-| Verify callers or resolve downstream tokens | [Authentication and credentials](/harnest/runtime/authentication-and-credentials) |
-| Export logs and traces | [Telemetry](/harnest/runtime/telemetry) |
-| Add application routes | [Custom HTTP endpoints](/harnest/runtime/custom-http-endpoints) |
+Hooks go in Python files in the `lifecycle/` folder. Harnest finds them by their decorator, so you can name the files as you like. They also cover your SubAgents.
 
-See the [Lifecycle reference](/harnest/reference/lifecycle) for decorator signatures and registration limits.
+## Where you can add code
+
+```text
+request ─► http ─► authenticate ─► agent ─► model ─► tool ─► model ─► reply
+            │                       │        │        │
+            before/after            before/after around each of these
+```
+
+| Point | Use it to | Decorator |
+|---|---|---|
+| Server start and stop | Open a database pool | [`@lifecycle.resource`](/harnest/runtime/lifecycle/application-resources) |
+| Each request | Find out who is calling | [`@lifecycle.authenticate`](/harnest/runtime/authentication-and-credentials) |
+| Each agent run | Refuse a request, or change the answer | [`@lifecycle.agent.before`](/harnest/runtime/lifecycle/invocation-hooks) |
+| Each model call | Check or change the messages | [`@lifecycle.model.before`](/harnest/runtime/lifecycle/invocation-hooks) |
+| Each tool call | Block a call, or clean its result | [`@lifecycle.tool.before`](/harnest/runtime/lifecycle/invocation-hooks) |
+| Output to the client | Hide or show tool activity and thinking | [`@lifecycle.output_policy`](/harnest/runtime/lifecycle/output-policy) |
+
+## An example
+
+This project opens a catalog client at startup, blocks one tool outside working hours, and hides tool activity from clients.
+
+<CodeGroup>
+
+```python lifecycle/resources.py
+from harnest import context, lifecycle
+from harnest.lib.catalog import Catalog
+
+@lifecycle.resource
+@context.provider("catalog")
+async def catalog():
+    """Share one client between all requests."""
+    client = Catalog()
+    try:
+        yield client
+    finally:
+        await client.close()
+```
+
+```python lifecycle/policy.py
+from datetime import datetime, timezone
+
+from harnest import lifecycle
+
+@lifecycle.tool.before
+def office_hours_only(context, request):
+    """Refuse refunds outside office hours, whatever the model wants."""
+    hour = datetime.now(timezone.utc).hour
+    if context.tool_name == "refund_order" and not 9 <= hour < 17:
+        return context.finish({"error": "Refunds are available from 09:00 to 17:00 UTC."})
+    return context.next()
+```
+
+```python lifecycle/output.py
+from harnest import lifecycle
+from harnest.output import OutputPolicy
+
+@lifecycle.output_policy
+def output_policy():
+    """Do not show clients which tools ran."""
+    return OutputPolicy(tool_activity=False)
+```
+
+```python lib/catalog.py
+class Catalog:
+    """Replace this with your own client."""
+
+    async def close(self) -> None:
+        pass
+```
+
+</CodeGroup>
+
+`context.next()` continues. `context.finish(result)` stops and uses your result instead. Here the model receives the error text and can explain it to the user. The tool hook uses `def`, so it works around both [normal and async tools](/harnest/runtime/lifecycle/invocation-hooks#write-a-hook).
+
+## Where else lifecycle files are used
+
+You also use the `lifecycle/` folder to choose [storage](/harnest/runtime/checkpoints-and-storage), add [HTTP routes](/harnest/runtime/custom-http-endpoints), send [telemetry](/harnest/runtime/telemetry), set up [feedback](/harnest/runtime/user-feedback), and [score replies](/harnest/build/evaluations/online-evaluation). Those pages show the files you need.
+
+To reuse hooks in several projects, put them in a [Harnest Extension](/harnest/build/extensions).
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Hooks around runs" icon="bolt" href="/harnest/runtime/lifecycle/invocation-hooks">
+    Block, change, and observe calls.
+  </Card>
+  <Card title="Shared resources" icon="plug" href="/harnest/runtime/lifecycle/application-resources">
+    Open clients once and use them everywhere.
+  </Card>
+  <Card title="Output policy" icon="eye" href="/harnest/runtime/lifecycle/output-policy">
+    Choose what clients can see.
+  </Card>
+  <Card title="Framework extensions" icon="code" href="/harnest/runtime/lifecycle/framework-extensions">
+    Use an ADK plugin or LangGraph middleware.
+  </Card>
+</CardGroup>
+
+See the [lifecycle reference](/harnest/reference/lifecycle) for every decorator.

@@ -1,64 +1,153 @@
 ---
 icon: "plug"
-title: "Create a decision provider"
-sidebarTitle: "Create a provider"
-description: "Implement a custom provider and configure decision validation, policies, failures, and telemetry."
+title: "Use another decision provider"
+sidebarTitle: "Use another provider"
+description: "Let a classifier, a rules engine, or your own service answer typed decisions."
 ---
 
-Implement [`DecisionProvider`](/harnest/reference/api/decisions#decisionprovider) in your application or a Harnest Extension. Register the instance in [`Decisions(providers={...}, bindings=(...))`](/harnest/reference/api/decisions#decisions); each [`DecisionBinding`](/harnest/reference/api/decisions#decisionbinding) selects a provider by name. For a complete adapter, see [Use Jev](/harnest/build/models-and-libraries/typed-decisions/jev).
+`Judge()` answers [typed decisions](/harnest/build/models-and-libraries/typed-decisions) with your normal model. You may have something better: a small classifier that your data team trained, a company service, or a model that gives a reliable confidence. Put it behind a provider, and the question, the policy, and the rest of your code stay as they are.
 
-## Provider contract
+## Write a provider
 
-Implement [DecisionProvider](/harnest/reference/api/decisions#decisionprovider) and declare its [capabilities](/harnest/reference/api/decisions#decisioncapabilities).
+A provider has two parts: what it can do, and a method that answers. This one calls a classifier over HTTP:
 
-Only advertise guarantees your provider consistently supplies, including supported question kinds, batching, probabilities, and confidence.
+<CodeGroup>
 
-Capabilities apply to the whole provider. Use separate registrations for models with different guarantees. Unsupported question types, duplicate decision names, unknown providers, and incompatible policies fail when the registry is constructed.
+```python lib/classifier.py
+import httpx
 
-## Requests and results
+from harnest.decisions import (
+    Choice,
+    ChoiceResult,
+    DecisionCapabilities,
+    DecisionRequest,
+    DecisionResponse,
+    QuestionKind,
+)
 
-The [request and result reference](/harnest/reference/api/decisions#request-and-result-validation) defines accepted answer shapes and validation for each question kind.
 
-Convert immutable request state into your SDK's payload format. Return probabilities and confidence exactly when declared; Harnest rejects non-finite values, invalid distributions, missing or extra answers, and out-of-domain results. A provider's score is preserved without assuming a scoring formula.
+class ClassifierProvider:
+    """Ask the company classifier."""
 
-Batch independent questions together when supported. If a question needs an earlier answer, make a separate evaluation with new state. Harnest does not split batches automatically.
+    version = "tickets-2026-05"
+    capabilities = DecisionCapabilities(
+        kinds=frozenset({QuestionKind.CHOICE}),
+        batching=True,
+        confidence=True,
+    )
 
-## Policies
+    def __init__(self, client: httpx.AsyncClient) -> None:
+        self._client = client
 
-Use [ChoicePolicy](/harnest/reference/api/decisions#choicepolicy) to map every choice to an outcome, or [ThresholdPolicy](/harnest/reference/api/decisions#thresholdpolicy) for lower, upper, and uncertain bands.
+    async def evaluate(self, request: DecisionRequest) -> DecisionResponse:
+        answers = {}
+        for question in request.definition.questions:
+            response = await self._client.post(
+                "/classify",
+                json={
+                    "text": request.state["ticket"],
+                    "labels": list(question.options),
+                },
+            )
+            result = response.raise_for_status().json()
+            answers[question.name] = ChoiceResult(
+                value=result["label"], confidence=result["confidence"]
+            )
+        return DecisionResponse(answers)
+```
 
-Threshold defaults are block, proceed, and abstain. Predicate thresholds use the `0–1` probability scale; score thresholds use rubric positions. A score's middle band is an authored rule, not model uncertainty. Confidence meanings and suitable thresholds can differ between providers.
+```python lifecycle/decisions.py
+import os
+from contextlib import asynccontextmanager
 
-[`DecisionOutcome`](/harnest/reference/api/decisions#decisionoutcome) accepts `ROUTE`, `PROCEED`, `BLOCK`, `REVIEW`, `REASON`, or `ABSTAIN`. Only `ROUTE` takes a destination. Your application performs the selected action through its usual authorization and approval boundaries.
+import httpx
 
-## Failures and deadlines
+from harnest import context, lifecycle
+from harnest.decisions import DecisionBinding, Decisions
+from harnest.lib.classifier import ClassifierProvider
+from harnest.lib.triage import ASK_A_PERSON, ROUTING, TRIAGE
 
-| Failure | Default exception | Evaluation error with `on_error` |
-|---|---|---|
-| Provider fails | [`DecisionProviderError`](/harnest/reference/api/decisions#decisionprovidererror) | `provider_error` |
-| Evaluation times out | [`DecisionTimeoutError`](/harnest/reference/api/decisions#decisiontimeouterror) | `timeout` |
-| Response violates the contract | [`DecisionValidationError`](/harnest/reference/api/decisions#decisionvalidationerror) | `invalid_response` |
 
-All three derive from [`DecisionError`](/harnest/reference/api/decisions#decisionerror). Set `DecisionBinding.on_error` to an explicit block, review, reasoning, or abstention outcome to receive `response=None` instead. Failure policies cannot proceed or route. Caller cancellation always propagates.
+@lifecycle.resource
+@context.provider("decisions")
+@asynccontextmanager
+async def decisions():
+    async with httpx.AsyncClient(base_url=os.environ["CLASSIFIER_URL"], timeout=5) as client:
+        yield Decisions(
+            providers={"classifier": ClassifierProvider(client)},
+            bindings=(
+                DecisionBinding(TRIAGE, "classifier", ROUTING, on_error=ASK_A_PERSON),
+            ),
+            timeout_seconds=6,
+        )
+```
 
-`Decisions(timeout_seconds=...)` uses a cooperative asynchronous deadline. Providers must propagate cancellation and set network timeouts. Harnest adds no retries or caching; configure any SDK retries explicitly.
+</CodeGroup>
 
-## Resource ownership
+`TRIAGE`, `ROUTING`, and `ASK_A_PERSON` come from [the first example](/harnest/build/models-and-libraries/typed-decisions#example-send-a-ticket-to-the-right-team).
 
-Publish the registry with [`@context.provider("decisions")`](/harnest/reference/api/context#provider). Use [`@lifecycle.resource`](/harnest/reference/api/lifecycle#resource) and a context manager to own provider-client startup and cleanup; `Decisions` does not close them.
+The second file opens the connection when the server starts and closes it at the end. Because it is registered as `decisions`, your tools and graph steps use `context.decisions.evaluate("triage", {...})`.
 
-An extension can contribute this lifecycle resource with `context.resources`, or expose a provider factory for the application to register. Keep one owner for the registry when combining providers. See [Harnest Extensions](/harnest/build/extensions).
+## Say what it can do
 
-Definitions are shared application resources, including for subagents; they are not per-agent permission grants. [`context.decisions`](/harnest/reference/api/decisions#decisioncontext) rejects retained facades used by another agent or invocation, or after the owning invocation ends.
+Harnest reads `capabilities` when the server starts. If a question or a policy needs more than the provider offers, the server does not start, and you find out before a user does.
 
-## Public decision results
+| Setting | Set it when |
+|---|---|
+| `kinds` | Always. Which [kinds of questions](/harnest/build/models-and-libraries/typed-decisions#three-kinds-of-questions) it answers |
+| `batching` | It can answer a definition with more than one question |
+| `confidence` | It returns a confidence with *every* answer |
+| `probabilities` | It returns a probability for *every* option |
 
-[`context.decisions.evaluate(...)`](/harnest/reference/api/decisions#decisioncontext-evaluate) always returns [`DecisionEvaluation`](/harnest/reference/api/decisions#decisionevaluation). [`OutputPolicy(decision_results=True)`](/harnest/reference/api/output#outputpolicy) additionally publishes an event. Direct [`Decisions.evaluate(...)`](/harnest/reference/api/decisions#decisions-evaluate) calls do not emit public events.
+Promise only what is always true. If `confidence` is set and an answer has none, Harnest rejects the answer.
 
-Use the [output-policy reference](/harnest/runtime/lifecycle/output-policy#choose-decision-results) to configure disclosure. Decision events are separate from the privacy-safe telemetry described below.
+## Use the confidence
 
-## Offline tests and telemetry
+With a confidence, the policy can hand doubtful cases to a person:
 
-Use [`FixtureDecisionProvider`](/harnest/reference/api/decisions#fixturedecisionprovider) as shown in the [quickstart](/harnest/build/models-and-libraries/typed-decisions). Missing fixtures or changed definition versions fail without contacting a live provider. Fixtures exercise validation and orchestration; use labeled datasets separately to measure model quality.
+```python lib/triage.py
+from harnest.decisions import ChoicePolicy, DecisionAction, DecisionOutcome
 
-`harnest.decision.evaluate` spans record definition/provider identities, revisions, duration, outcome, and policy action. They exclude payloads and provider errors. Keep sensitive data out of authored identities.
+ASK_A_PERSON = DecisionOutcome(DecisionAction.REVIEW)
+
+ROUTING = ChoicePolicy(
+    question="team",
+    routes={
+        "billing": DecisionOutcome(DecisionAction.ROUTE, "billing"),
+        "support": DecisionOutcome(DecisionAction.ROUTE, "support"),
+        "other": ASK_A_PERSON,
+    },
+    minimum_confidence=0.8,
+    uncertain=ASK_A_PERSON,
+)
+```
+
+Find the number with real examples. Ask for 100 tickets that people have already sorted, and see below which confidence the mistakes begin.
+
+`Judge()` gives no confidence, so this policy does not work with it.
+
+## When a provider fails
+
+| What happened | Error |
+|---|---|
+| The provider raised an error | [`DecisionProviderError`](/harnest/reference/api/decisions#decisionprovidererror) |
+| It took longer than `timeout_seconds` | [`DecisionTimeoutError`](/harnest/reference/api/decisions#decisiontimeouterror) |
+| The answer is not in the list, or something is missing | [`DecisionValidationError`](/harnest/reference/api/decisions#decisionvalidationerror) |
+
+With `on_error`, your code gets that outcome instead of an error, `result.response` is `None`, and `result.error` says which of the three it was. `on_error` cannot be "go ahead" or a route. A failure must never approve something.
+
+Harnest does not try again and does not save answers. If you want retries, set them in your HTTP client, and keep them shorter than `timeout_seconds`.
+
+## The actions an outcome can have
+
+`ROUTE` (with a destination), `PROCEED`, `BLOCK`, `REVIEW`, `REASON`, and `ABSTAIN`. They are names for your code to act on. Harnest attaches no behavior to them. `ABSTAIN` is the default when a policy is not sure.
+
+## Test without the provider
+
+`FixtureDecisionProvider` gives the answer that you choose, so you can test your policy in milliseconds. The [first example](/harnest/build/models-and-libraries/typed-decisions#example-send-a-ticket-to-the-right-team) has such a test. This checks your code, not the model. To know how good the provider is, score it on examples with known answers, with a [`DecisionJudge`](/harnest/build/models-and-libraries/typed-decisions/judges#score-a-decision-you-already-have).
+
+## Share it
+
+To use a provider in several agents, put it in an [extension](/harnest/build/extensions) with the `context.resources` capability. Keep one `Decisions` object for each agent, and add several providers to it.
+
+Every decision leaves a `harnest.decision.evaluate` entry in your [traces](/harnest/runtime/telemetry), with the names, the versions, the time, and the outcome. The question's data is not included.

@@ -1,15 +1,21 @@
 ---
 icon: "chart-line"
-title: "Threadify business telemetry"
+title: "Send business activity to Threadify"
 sidebarTitle: "Threadify"
-description: "Link session activity to Threadify and filter business spans before export."
+description: "Record what the agent did for each customer, without sending the conversation itself."
 ---
 
-[Install the Threadify extension](/harnest/build/extensions/official/threadify#install) first. It owns the SDK connection. Opt into telemetry by adding the hooks below to `lifecycle/telemetry.py` and selecting the tools and attributes that matter to your workflow.
+Ordinary telemetry is for engineers. It has every model call, every token count, and often pieces of the conversation. A support manager wants something else: for this customer, did the agent look up the order, and did the refund go through?
 
-```python
-"""Copy into an agent's lifecycle/ directory to opt into Threadify."""
+This setup sends only that to [Threadify](https://threadify.dev). Each session becomes a thread, and the outcome of the tools you choose becomes a step on it. Prompts, answers, and tool arguments stay out.
 
+Your other [telemetry destinations](/harnest/runtime/telemetry) are not affected. They still receive everything.
+
+## Set it up
+
+First [install the Threadify extension](/harnest/build/extensions/official/threadify#install-it) and set its two environment variables. Then add this file:
+
+```python lifecycle/telemetry.py
 from harnest import lifecycle
 from harnest.extensions.threadify import BusinessFilter, ThreadifyTelemetry, threadify
 
@@ -18,86 +24,88 @@ business = ThreadifyTelemetry(
     business_tools=("lookup_order", "issue_refund"),
     filter=BusinessFilter(attributes=("order.id", "ticket.category")),
 )
-
-
 threadify.telemetry = business
 
 
 @lifecycle.telemetry_exporter
 def telemetry():
-    """Export only session-linked business spans to Threadify."""
     return business.telemetry_exporter()
 
 
 @lifecycle.session.created
 async def session_created(info, session):
-    """Create or recover the thread after session persistence succeeds."""
     await business.session_created(info, session)
 
 
 @lifecycle.agent.before
 async def invocation(active, request):
-    """Link existing sessions and all supported invocation transports."""
     return await business.before_invocation(active, request)
 
 
 @lifecycle.http.scope
 def request_scope(active, request):
-    """Keep request correlation active until streaming finishes."""
     return business.request_scope(active, request)
 
 
 @lifecycle.http.after
 def response(active, head):
-    """Record handled HTTP failures without response data."""
     return business.after_http(active, head)
 
 
 @lifecycle.tool.after
 def tool_completed(active, result):
-    """Export selected business-tool outcomes without result payloads."""
     return business.tool_completed(active, result)
 
 
 @lifecycle.tool.on_error
 def tool_failed(active, error):
-    """Export selected business-tool failures without exception text."""
     business.tool_failed(active, error)
 ```
 
-## Business data only
+Change the two lists and keep the rest:
 
-| Exported | Excluded by default |
+- `business_tools` names the tools whose outcome you want to record. Other tools are not sent.
+- `attributes` names the details that may be sent, such as an order number. Write full names. Patterns such as `order.*` are refused.
+
+The hooks connect each request to the right thread and report how it ended.
+
+## What is sent
+
+| Sent | Not sent |
 |---|---|
-| Session-linked request outcome and timing | Health checks and requests without an agent session |
-| Decision name, version, action, outcome, and duration | Decision input, questions, scores, and raw results |
-| Outcomes of tools listed in `business_tools` | Skill discovery, model calls, and unselected tools |
-| Explicit `business.*` spans and allowed scalar attributes | Prompts, replies, tool arguments/results, nested payloads |
-| Thread ID, `sessionId`, and a scoped session reference | Raw user IDs, URLs, headers, exception messages, events, links, and framework resource metadata |
+| Whether each request succeeded, and how long it took | Prompts and answers |
+| The outcome of the tools you listed | Tool arguments, tool results, and all other tools |
+| [Decisions](/harnest/build/models-and-libraries/typed-decisions): name, version, result, and time | What the decision was based on |
+| The attributes you listed, up to 256 characters each | User IDs, web addresses, headers, and error messages |
 
-ADK and LangGraph use the same filter. Exact attribute names are required; attribute wildcards are rejected. Strings are limited to 256 characters by default. Framework payload namespaces such as `gen_ai.*`, `llm.*`, and `exception.*` stay excluded even if named in the attribute allowlist. Other telemetry destinations receive their original spans.
+Details from the model framework, with names that start with `gen_ai.`, `llm.`, or `exception.`, are never sent, even if you list them.
 
-Use static business-step names and carefully select attribute values. For example, inside a managed tool you can trace an operation using the configured exporter.
+## Record your own step
 
-```python
+To record something that is not a whole tool, wrap it in a step:
+
+```python tools/issue_refund.py
+from harnest.agent import tool
 from harnest.extensions.threadify import threadify
+from harnest.lib.orders import record_approval
 
-with threadify.telemetry.step("refund_approved", attributes={"order.id": "order-42"}):
-    await record_approval()
+
+@tool
+async def issue_refund(order_id: str) -> str:
+    """Refund an order."""
+    with threadify.telemetry.step("refund_approved", attributes={"order.id": order_id}):
+        await record_approval(order_id)
+    return "Refund approved"
 ```
 
-## Session ownership
+Use a fixed name for the step and put what varies in the attributes.
 
-Session links use a hash of application, user, and session identity. `sessionId` is a Threadify reference; equal IDs from different users remain separate.
+## What to know before production
 
-HTTP scopes cover streaming and cancellation; agent hooks cover other supported invocations. Native sessions are linked on first invocation. Later turns reuse the same Threadify thread.
+- **The connection must work at startup.** If the key is missing or Threadify cannot be reached, the server does not start. Later problems do not stop the agent, but steps may be lost. Do not use this as your only audit record.
+- **One worker should handle a new session.** Send the first requests of a session to the same server. Two servers that create a thread at the same moment can create two.
+- **There is a limit of 10,000 sessions** for each running server. After that, new sessions are not recorded.
 
-Route a session to one worker during thread creation. Creation is serialized within one integration instance, and ambiguous results require lookup before retry. Shared contract workflows instead use Threadify’s atomic application-owned key.
+To send through an OpenTelemetry collector, pass `otlp_endpoint` and `otlp_headers` to `ThreadifyTelemetry`. The collector must keep the `threadify.thread_id` attribute.
 
-Each instance tracks up to 10,000 linked or unresolved sessions. New links are skipped at capacity. Missing credentials or an unavailable Engine during extension startup prevent the application from starting. Subsequent telemetry delivery is best effort. Use a persistent system of record for audit evidence. Native SDK calls bypass this filter.
-
-## OTLP/HTTP Protobuf
-
-To export through an OTLP receiver, supply `otlp_endpoint` and `otlp_headers` to `ThreadifyTelemetry`. Read secrets from the runtime environment in the exporter factory. The SDK still owns the session links. The receiver must honor `threadify.thread_id` and session references.
-
-See the [Threadify API](/harnest/reference/api/extensions-threadify) for the export and filter settings.
+See [`ThreadifyTelemetry`](/harnest/reference/api/extensions-threadify) for all settings.

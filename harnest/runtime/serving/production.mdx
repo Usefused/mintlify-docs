@@ -1,53 +1,98 @@
 ---
 icon: "rocket"
-title: "Production deployment"
-sidebarTitle: "Production"
-description: "Add the security, durability, and operations missing from the standalone launcher."
+title: "Go to production"
+sidebarTitle: "Go to production"
+description: "What to set up before real users talk to your agent."
 ---
 
-Deploy the compiled `harnest-agent` launcher with its production runtime. Playground, trace viewing and offline suite controls are local development features. [Online evaluation](/harnest/build/evaluations/online-evaluation) runs from registered functions under `lifecycle/`.
+On your laptop, there is one user, a restart does not matter, and nobody is listening on the network. None of that is true in production. This page goes through what you need, in the order in which to do it.
 
-## Production checklist
+## 1. Know who is asking
 
-| Before a remote deployment | Why |
-|---|---|
-| Add an authenticator or trusted authenticated proxy | Identify callers |
-| Share [session storage](/harnest/runtime/session-storage) | Keep committed conversations across replicas |
-| Declare [recoverable work](/harnest/runtime/durable-execution) and share a [persistent provider](/harnest/runtime/task-storage) | Resume runs, jobs and schedules after a restart |
-| Inject model, MCP, and provider credentials | Keep secrets out of source |
-| Terminate TLS outside the launcher | Protect traffic |
-| Add process supervision and scaling | Run reliably |
-| Enforce network policy outside the launcher | Control reachability |
+Without sign-in, everyone who can reach the server can use the agent, and all of them share one anonymous user, with the same conversations and memories.
 
-## Ownership boundary
+```python lifecycle/auth.py
+import os
 
-| Harnest standalone server | Deployment platform |
-|---|---|
-| Agent API and event model | TLS termination |
-| Request limits and concurrency | Secret injection |
-| Application authentication hook | External identity proxy, if used |
-| Session and checkpoint interfaces | Durable database operations |
-| Health endpoint | Process supervision and autoscaling |
-| Structured telemetry | Collector, storage, alerts, and retention |
+import jwt
 
-<Warning>
-  A non-loopback bind is not a security boundary. `allowRemote: true` adds no authentication, TLS, or network policy.
-</Warning>
+from harnest import lifecycle
+from harnest.auth import AuthenticationError, AuthPrincipal
+
+
+@lifecycle.authenticate
+async def authenticate(connection, _principal):
+    token = connection.headers.get("authorization", "").removeprefix("Bearer ")
+    try:
+        claims = jwt.decode(
+            token,
+            os.environ["JWT_PUBLIC_KEY"],
+            algorithms=["RS256"],
+            audience="support-agent",
+        )
+    except jwt.PyJWTError as error:
+        raise AuthenticationError() from error
+    return AuthPrincipal(user_id=claims["sub"], claims={"role": claims.get("role")})
+```
+
+This one checks a JWT from your login service. Add `pyjwt[crypto]` to your `pyproject.toml`. See [authentication](/harnest/runtime/authentication-and-credentials). If some users may do more than others, also [limit permissions](/harnest/runtime/agent-runtime-principals).
+
+## 2. Keep conversations
+
+Put sessions, unfinished work, and memories [into a database](/harnest/runtime/checkpoints-and-storage#use-one-database-for-everything). Then a restart loses nothing, and you can run more than one server.
+
+Saving alone does not make a run continue after a restart. For that, make the agent [durable](/harnest/runtime/durable-execution).
+
+## 3. Ask before anything that cannot be undone
+
+Go through your tools. For each one that spends money, deletes something, or writes to a customer, ask yourself what happens if the model calls it by mistake. Add an [approval](/harnest/build/human-in-the-loop) where the answer is bad.
+
+## 4. Set the limits
+
+[Configure the server](/harnest/runtime/serving/server-configuration): the address, how long an answer may take, and how many requests run at once. Set a [spending limit](/harnest/build/models-and-libraries/token-utilisation) for each conversation, too.
+
+## 5. See what it does
+
+Send [traces and logs](/harnest/runtime/telemetry) to a place where you can search them. Run your [evaluations](/harnest/build/evaluations) before each release, and [score real answers](/harnest/build/evaluations/online-evaluation) after it.
+
+## 6. Build and start
+
+<CodeGroup>
+
+```bash Build
+harnest env sync . --frozen
+harnest test .
+harnest compile . --output dist/support-agent
+```
+
+```bash Start
+export DATABASE_URL=postgresql://...
+export OPENAI_API_KEY=...
+dist/support-agent/harnest-agent serve
+```
+
+</CodeGroup>
+
+`--frozen` fails if the lock file does not match the project, so that you test and ship the same packages. The [compiled agent](/harnest/build/compile) has no playground and no trace viewer.
+
+Pass keys as environment variables or from your secret store. They are not part of the compiled agent.
+
+## What Harnest does not do
+
+Your platform has to provide these:
+
+- **HTTPS.** Put a proxy or load balancer in front.
+- **Restarting** the agent when it stops. `GET /healthz` tells you if it is running.
+- **More servers** when there is more to do. They can share the work if they use the same database.
+- **Backups** of the database.
+
+## Where to run it
 
 <CardGroup cols={2}>
-  <Card title="Authentication" icon="key" href="/harnest/runtime/authentication-and-credentials">
-    Establish caller identity and resolve downstream credentials.
+  <Card title="Containers and Kubernetes" icon="cubes" href="/harnest/runtime/serving/provisioning">
+    Describe the agent and its database in one file.
   </Card>
-  <Card title="Storage" icon="database" href="/harnest/runtime/checkpoints-and-storage">
-    Replace process-local state with a durable backend.
-  </Card>
-  <Card title="Durable execution" icon="rotate" href="/harnest/runtime/durable-execution">
-    Resume queued and external waits across replicas.
-  </Card>
-  <Card title="Telemetry" icon="chart-line" href="/harnest/runtime/telemetry">
-    Export privacy-safe logs, traces, and audit signals.
-  </Card>
-  <Card title="Server properties" icon="sliders" href="/harnest/runtime/serving/server-configuration">
-    Keep local runtime settings separate from platform operations.
+  <Card title="Hostlier" icon="cloud-arrow-up" href="/harnest/runtime/serving/hostlier">
+    Deploy to a server of your own.
   </Card>
 </CardGroup>

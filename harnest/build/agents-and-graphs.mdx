@@ -1,19 +1,19 @@
 ---
-icon: "diagram-project"
-title: "Agents and graphs"
-sidebarTitle: "Agents & graphs"
-description: "Author managed agents, portable graphs, structured results, and native targets."
+icon: "robot"
+title: "Agents"
+sidebarTitle: "Overview"
+description: "Define an agent, tell it what to do, and give it tools."
 ---
 
-Export `root_agent` from `agent.py`. Choose an entrypoint for each run that needs a checkpoint.
+An agent is a model with instructions and a set of tools. You describe the job in plain language, and the model decides which tools to call and when it has an answer.
 
-| Behavior | Default | [Recoverable](/harnest/runtime/durable-execution#choose-what-to-recover) |
-|---|---|---|
-| Model-led agent | [`Agent`](/harnest/reference/api/agent#agent) | `durable.Agent` |
-| Routing, branches or joins | [`Graph`](/harnest/reference/api/graph#graph) | `durable.Graph` |
-| Native framework target | [`Agent.advanced`](/harnest/reference/api/agent#agent-advanced) | `durable.Agent.advanced` |
+In Harnest, an agent is a folder. `agent.py` names the agent and its model. `instructions.md` holds the prompt. Everything else, such as tools, skills, and SubAgents, goes in its own folder, and Harnest finds it there. You never register a tool by hand.
 
-## Managed agent
+## Create an agent
+
+This agent answers questions about orders. Open each tab to see a file.
+
+<CodeGroup>
 
 ```python agent.py
 from harnest.agent import Agent
@@ -22,72 +22,136 @@ from harnest.model import LiteLLMModel
 root_agent = Agent(
     name="support",
     model=LiteLLMModel.from_openai_environment(),
-    description="Answers product questions and triages support requests.",
+    description="Answers questions about orders.",
 )
 ```
 
-`instructions.md` beside `agent.py` is required. It is the default managed prompt and remains bundle metadata for graphs and advanced targets.
+```markdown instructions.md
+You are a support agent for an online shop.
 
-Set `OPENAI_MODEL`, `OPENAI_BASE_URL`, and, if required, `OPENAI_API_KEY`. No model or endpoint is selected by default. See [Configure a model](/harnest/build/models-and-libraries/configure-a-model).
+When a customer asks about an order, look it up before you answer.
+Ask for the order ID if they did not give one. Never guess an ID.
+If the tool returns an error, tell the customer what went wrong.
+```
 
-`history="session"` is the default and includes earlier user and assistant turns from the same Harnest session. Use `history="turn"` for an isolated model call. Do not duplicate the conversation transcript in graph state.
+```python tools/lookup_order.py
+from harnest.agent import tool
+from harnest.lib.orders import find_order
 
-Use `token_policy` to observe usage, enforce budgets, or reduce context per agent. See [Token utilisation](/harnest/build/models-and-libraries/token-utilisation).
+@tool
+async def lookup_order(order_id: str) -> dict:
+    """Look up an order by its ID when the customer asks about its status.
 
-## Portable graph
+    Args:
+        order_id: The exact ID the customer gave, such as A-100.
+    """
+    order = await find_order(order_id)
+    if order is None:
+        return {"error": "No order has that ID."}
+    return order.model_dump()
+```
 
-Add an `order_specialist` [SubAgent](/harnest/build/subagents) for the specialist node.
+```python lib/orders.py
+from harnest.models.orders import Order
+
+ORDERS = {"A-100": Order(id="A-100", status="delivered", total=42.0)}
+
+async def find_order(order_id: str) -> Order | None:
+    """Replace this with a call to your order system."""
+    return ORDERS.get(order_id)
+```
+
+```python models/orders.py
+from pydantic import BaseModel
+
+class Order(BaseModel):
+    id: str
+    status: str
+    total: float
+```
+
+</CodeGroup>
+
+A few things to notice:
+
+- The variable must be called `root_agent`. Harnest looks for that name.
+- The agent does not list `lookup_order`. Harnest found it because the file and the function have the same name.
+- `from_openai_environment()` reads the model and endpoint from `OPENAI_MODEL` and `OPENAI_BASE_URL`, so the same code runs against a different model in each environment. See [Configure a model](/harnest/build/models-and-libraries/configure-a-model).
+- `lib/` and `models/` hold ordinary Python. Harnest does not turn those files into tools.
+
+Run it and ask about order `A-100`:
+
+```bash
+harnest serve . --reload
+```
+
+## Choose how the agent works
+
+| You want | Use |
+|---|---|
+| The model to decide what to do next | `Agent`, as above |
+| Your code to decide the order of steps | [A graph](/harnest/build/agents/graphs) |
+| A specialist for part of the job | [A SubAgent](/harnest/build/subagents) |
+| Validated data back instead of free text | [Structured output](/harnest/build/agents/structured-output) |
+| Runs that continue after a crash | [A durable agent](/harnest/runtime/durable-execution) |
+| To keep an agent you already built in ADK or LangGraph | [Advanced mode](#advanced-target) |
+
+Start with one `Agent`. Add a graph or SubAgents when one prompt has too many jobs to do well.
+
+## Decide how much the agent remembers
+
+By default, the model sees the earlier messages of the conversation. That is right for chat. Set `history="turn"` when each request stands alone, such as classifying a ticket. The agent then sees only the current message, which is cheaper and avoids confusion from earlier turns.
 
 ```python agent.py
-from harnest.graph import START, Edge, Event, Graph, Join
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
 
-def normalize(request):
-    return Event(output=request.strip(), route="ready")
-
-root_agent = Graph(
-    name="support_flow",
-    nodes={
-        "normalize": normalize,
-        "specialist": "order_specialist",
-        "complete": Join(),
-    },
-    edges=(
-        Edge(START, "normalize"),
-        Edge("normalize", "specialist", route="ready"),
-        Edge("specialist", "complete"),
-    ),
+root_agent = Agent(
+    name="classifier",
+    model=LiteLLMModel.from_openai_environment(),
+    history="turn",
 )
 ```
 
-Return an [Event](/harnest/reference/api/graph#event) to pass output, route execution, emit text, or update session state. See [node event fields](/harnest/reference/api/graph#node-event-fields).
-
-Nodes can be callables, agents, nested graphs, joins, discovered resources, or supported native nodes. Harnest rejects unknown edges, duplicates, and unreachable nodes before execution.
-
-## Structured input and output
-
-Pass Pydantic classes from `harnest.models.*` as `input_schema` or `output_schema`. Harnest applies them to JSON, SSE, WebSocket, and OpenAPI. Add an explicit `FrameworkMetadata[...]` field only when you need native turn metadata.
+To remember facts *across* conversations, use [long-term memory](/harnest/runtime/long-term-memory). To limit how many tokens an agent uses, see [Token utilisation](/harnest/build/models-and-libraries/token-utilisation).
 
 ## Advanced target
 
-Supply a native target from your own module. Your code controls routing, state, middleware and tool wiring.
+In advanced mode you build the agent with ADK or LangGraph yourself, then wrap it. Harnest still provides the server, sessions, authentication, and tests. Your code controls routing, state, and which tools the agent has, so Harnest does not discover the `tools/` folder for you.
 
-<Tabs>
-  <Tab title="Standard">
-    ```python agent.py
-    from harnest.agent import Agent
-    from harnest.lib.workflow import compiled_graph
+<CodeGroup>
 
-    root_agent = Agent.advanced(target=compiled_graph, name="support")
-    ```
-  </Tab>
-  <Tab title="Recoverable">
-    ```python agent.py
-    from harnest import durable
-    from harnest.lib.workflow import compiled_graph
+```python agent.py
+from harnest.agent import Agent
+from harnest.lib.workflow import compiled_graph
 
-    root_agent = durable.Agent.advanced(target=compiled_graph, name="support")
-    ```
+root_agent = Agent.advanced(target=compiled_graph, name="support")
+```
 
-    Check [framework storage requirements](/harnest/runtime/checkpoints#configure-advanced-framework-ownership) before enabling restart recovery.
-  </Tab>
-</Tabs>
+```python Recoverable agent.py
+from harnest import durable
+from harnest.lib.workflow import compiled_graph
+
+root_agent = durable.Agent.advanced(target=compiled_graph, name="support")
+```
+
+</CodeGroup>
+
+Check the [framework storage requirements](/harnest/runtime/checkpoints#configure-advanced-framework-ownership) before you rely on recovery in advanced mode.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Add tools" icon="wrench" href="/harnest/build/agent-tools">
+    Let the agent read data and take action.
+  </Card>
+  <Card title="Configure a model" icon="microchip" href="/harnest/build/models-and-libraries/configure-a-model">
+    Connect any OpenAI-compatible model or another provider.
+  </Card>
+  <Card title="Graphs" icon="diagram-project" href="/harnest/build/agents/graphs">
+    Run steps in an order you control.
+  </Card>
+  <Card title="Agent API" icon="code" href="/harnest/reference/api/agent#agent">
+    Every option of `Agent`.
+  </Card>
+</CardGroup>

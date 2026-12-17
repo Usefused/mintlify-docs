@@ -1,134 +1,148 @@
 ---
 icon: "sliders"
-title: "Project configuration"
-sidebarTitle: "Project config"
-description: "Configure the agent, framework, server, discovery metadata, and dependencies."
+title: "Configuration files"
+sidebarTitle: "Configuration files"
+description: "Settings, packages, and lock files: what each one is for, and when you change it."
 ---
 
-Keep project and server settings together in `config.yaml`. The Agent Card owns public identity, and `pyproject.toml` owns dependencies.
+Most of a Harnest project is Python and Markdown. A few files in the root hold settings. You edit three of them. Harnest writes the rest.
 
-| File | Owns | Commit it? |
-|---|---|---:|
-| `config.yaml` | Framework, runtime environment, and optional `server` overrides | Yes |
-| `harnest-deployment.yaml` | Deployment workloads, services, resource limits, and replicas | When deploying |
-| `agent-card.yaml` | Public agent identity and capabilities | Yes |
-| `pyproject.toml` | Agent-owned Python dependencies | Yes |
-| `harnest-runtime.lock` | Hash-verified production compilation resolution | Yes |
-| `harnest-development.lock`, `harnest-eval.lock` | Optional development/eval resolutions | When used |
-| `harnest.lock` | Project schema and resolved framework version | Yes |
-| `.harnest/` | Generated environments and artifacts | No |
+| File | For | Who changes it |
+|---|---|---|
+| `config.yaml` | Framework, environment, and server | You |
+| `pyproject.toml` | Python packages that your code needs | You |
+| `agent-card.yaml` | The agent's name and description, for other systems | You |
+| `harnest.lock`, `harnest-runtime.lock`, ... | Exact versions | Harnest. Commit them |
 
-## Fix folder validation errors
+Two more are optional: [`harnest-deployment.yaml`](/harnest/runtime/serving/provisioning) for containers, and [`harnest-compile.yaml`](/harnest/build/compile#select-compilation-dependencies) for optional packages.
 
-Harnest validates declarations in managed feature folders during discovery.
+## Example
 
-Validation errors identify the file and required repair. Prefix notes, backups, and unused examples with `_`, or move them outside discovery folders.
+<CodeGroup>
 
-| Problem | Repair |
-|---|---|
-| `sandbox/notes.txt` is treated as a sandbox resource | Rename the note to `_notes.txt` or move it elsewhere. Put each active sandbox in `sandbox/<name>.py`, define a matching variable, and assign the name with [`Agent(sandboxes=["<name>"])`](/harnest/reference/api/agent#agent). |
-| `tools/search.py` “must export 'search'” | Define the intended tool as a top-level function or variable named `search`. |
-| A skill folder has no `SKILL.md` | Create the skill's instruction file with that exact uppercase filename. |
-| A Python file is named `search-customer.py` | Use a Python-compatible name such as `search_customer.py`, then update its matching declaration and imports. |
-
-Underscore-prefixed entries are excluded from discovery. Shared Python belongs in `lib/`; underscore-prefixed modules in `lib/` or `models/` remain importable.
-
-See [generated examples](/harnest/get-started/initialize) and [Sandboxing](/harnest/build/sandboxing) for feature setup.
-
-## `config.yaml`
-
-`config.yaml` selects the entrypoint, framework, authoring mode, Python runtime, environment, secret references, and permissions:
-
-```yaml
+```yaml config.yaml
 apiVersion: harnest.dev/v1alpha1
 kind: Agent
 metadata:
-  name: support-agent
+  name: support
+  displayName: Support
 spec:
   entrypoint: agent:root_agent
   framework:
     name: adk
     mode: managed
-  interfaces:
-    cli: true
-```
-
-Choose [ADK or LangGraph](/harnest/runtime/adk-and-langgraph) with `name: adk` or `name: langgraph`. Only [framework plugins](/harnest/runtime/framework-plugins) need a `package` field. Managed mode is the portable default. Advanced mode accepts a native framework target. Unknown fields and invalid deployment values fail before authored Python loads.
-
-`interfaces.cli: true` explicitly enables `harnest run` and the compiled
-launcher's `run` command. Omit it for a server-only artifact.
-
-Configure CPU, memory, and `replicas` in [`harnest-deployment.yaml`](/harnest/runtime/serving/provisioning).
-
-<Card title="Configure a model" icon="microchip" href="/harnest/build/models-and-libraries/configure-a-model">
-  Choose the model and endpoint, supply local or deployment credentials, and configure eval model reuse.
-</Card>
-
-## Server settings in `config.yaml`
-
-The optional root `server:` section controls the standalone bind, remote-bind consent, request timeout, concurrency, request-size limit, and playground. Omit the section to use all defaults, or specify only what you want to change:
-
-```yaml config.yaml
-# Alongside apiVersion, kind, metadata, and spec:
+  runtime:
+    version: "3.14"
+    dependencyFile: pyproject.toml
+  environment:
+    OPENAI_MODEL: gpt-5-mini
+    ORDERS_URL: https://orders.example.com
 server:
-  live: true
   http:
-    port: 9090
+    port: 8080
 ```
 
-`${NAME}` values resolve and undergo type checks at startup. See [Server configuration](/harnest/runtime/serving/server-configuration) for HTTP limits and defaults.
+```toml pyproject.toml
+[project]
+name = "support"
+version = "0.1.0"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "httpx>=0.28,<1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<9"]
+
+[tool.uv]
+package = false
+```
+
+```yaml agent-card.yaml
+name: Support
+description: Answers questions about orders and refunds.
+version: 1.2.0
+supportedInterfaces:
+  - url: https://support.example.com
+    protocolBinding: HTTP+JSON
+    protocolVersion: "1.0"
+capabilities:
+  streaming: true
+defaultInputModes: [text/plain]
+defaultOutputModes: [text/plain]
+skills:
+  - id: orders
+    name: Orders
+    description: Finds orders and explains their status.
+    tags: [orders]
+```
+
+</CodeGroup>
+
+## `config.yaml`
+
+| Setting | |
+|---|---|
+| `metadata.name` | The agent's technical name. It also separates [stored data](/harnest/runtime/checkpoints-and-storage) of different agents, so do not change it later |
+| `spec.entrypoint` | The file and variable of your agent. `agent:root_agent` is `root_agent` in `agent.py` |
+| `spec.framework` | [ADK or LangGraph](/harnest/runtime/adk-and-langgraph), and the mode |
+| `spec.runtime.version` | The Python version |
+| `spec.environment` | Environment variables with their default values. A real environment variable wins over them |
+| `spec.interfaces.cli` | Set to `true` if the [compiled agent](/harnest/build/compile) should also work as a command, with `run` |
+| `server` | [Port, limits, and what is on](/harnest/runtime/serving/server-configuration) |
+
+A misspelled setting is an error. Harnest does not ignore it silently.
+
+<Warning>
+  Do not write passwords or API keys into this file. It is part of your project. Set them as environment variables. Harnest does not read `.env` files. If you use one on your own machine, load it into your terminal first with `set -a; source .env; set +a`, and do not commit it.
+</Warning>
+
+To choose a model, see [configure a model](/harnest/build/models-and-libraries/configure-a-model).
+
+## `pyproject.toml`
+
+List the packages that your own code imports. Do **not** list Harnest, ADK, or LangGraph. Harnest brings versions that work together, and reports a conflict if you add others.
+
+After a change, install them:
+
+```bash
+harnest env sync .
+```
+
+This installs everything into `.harnest/` and writes the exact versions to `harnest-runtime.lock`. `harnest serve` does it too, when it sees a change.
 
 ## `agent-card.yaml`
 
-The Agent Card supplies public discovery metadata and declared capabilities. Compilation validates and copies it into the artifact. The server exposes the card at `/.well-known/agent-card.json` and includes its identity and route links in `GET /agent`. Declare an A2A interface here when you want to [serve the agent through A2A](/harnest/runtime/a2a/serve).
+Other systems read this to learn what your agent can do. The server shows it at `/.well-known/agent-card.json`. If other agents should be able to call yours, see [A2A](/harnest/runtime/a2a/serve). Users do not see it, and neither does the model.
 
-## `pyproject.toml` and `harnest-runtime.lock`
+## Lock files
 
-Declare only agent-owned provider, tool, and ordinary Python dependencies in `pyproject.toml`. Do not declare Harnest, ADK, LangGraph, LangChain adapters, or other Harnest-owned framework packages. Each Harnest release supplies and checks a compatible framework version.
+A package can release a new version tomorrow. With lock files, your colleague, your build server, and production get the same versions that you have tested.
 
-Synchronize the project environment and commit the resulting lock:
+| File | Exact versions for |
+|---|---|
+| `harnest.lock` | ADK or LangGraph |
+| `harnest-runtime.lock` | Running the agent |
+| `harnest-development.lock` | `harnest test` |
+| `harnest-eval.lock` | `harnest test --evals` |
 
-```bash
-harnest env sync AGENT_DIR
-```
-
-The runtime profile writes hash-verified framework, project, extension, and transitive dependencies to `harnest-runtime.lock`. Include dependencies for [online evaluation](/harnest/build/evaluations/online-evaluation) in the runtime environment. Harnest adds MCP adapters only for active `mcp/*.py` files.
-
-Tests and evaluations use independent dependency profiles and locks:
-
-```bash
-harnest env sync AGENT_DIR --profile development
-harnest env sync AGENT_DIR --profile eval
-```
-
-Development adds pytest; eval adds pytest and ADK evaluation dependencies. Commit the corresponding locks used by CI. These locks are portable and excluded from deployment artifacts.
-
-Harnest manages separate environments for running the agent and for testing and evaluating it. When a command is using an interpreter, Harnest can install changed dependencies in an alternate directory for that profile. The running process keeps its original interpreter until it exits. If both directories are in use, stop a command before changing dependencies again.
-
-To add a package while `harnest serve . --reload` is running, use `uv add --no-sync 'mcp>=1.26,<2'`. This uses the MCP version range supported by Harnest’s adapters. It updates your project dependencies and lets Harnest install them for the new server process. Plain `uv add mcp` can sync directly into `.venv`, which may point at the running interpreter. With plain `harnest serve`, restart to use the new dependency. See [development reload](/harnest/runtime/serving/development-reload) and [editor setup](/harnest/build/python-imports#ide-autocomplete-and-hover-help).
-
-CI can require an unchanged committed lock:
+Commit them. On your build server, use `--frozen`. It fails if a lock file does not match the project, so that nobody forgets to update it:
 
 ```bash
-harnest env sync AGENT_DIR --frozen
-harnest env sync AGENT_DIR --profile development --frozen
-harnest env sync AGENT_DIR --profile eval --frozen
+harnest env sync . --frozen
+harnest env sync . --profile development --frozen
 ```
 
-## `harnest.lock`
+To get a newer version of ADK or LangGraph that your Harnest supports, delete the `framework` part of `harnest.lock` and run `harnest env sync .`. For anything newer, [upgrade Harnest](/harnest/get-started/upgrade).
 
-`harnest.lock` records the project schema and the exact framework distribution installed by `harnest env sync`. For built-in frameworks, the initial lock contains only the schema. The first sync adds the framework pin, as in this LangGraph example.
+## When something is in the wrong place
 
-```yaml harnest.lock
-apiVersion: harnest.dev/v1alpha1
-kind: ProjectLock
-projectSchema: 7
-framework:
-  name: langgraph
-  distribution: langgraph
-  version: 1.2.11
-```
+Harnest checks the folders when it compiles. The message names the file and says what to do. The usual ones:
 
-Commit this file alongside the profile locks used by the project. Later environment syncs install the exact resolution, and compilation rejects a different installed framework version before loading agent code. A frozen profile sync requires matching framework and profile locks and leaves them unchanged. It rejects changed dependency inputs before installation.
-
-To deliberately resolve a newer supported framework release, remove only the `framework` entry and run environment sync again, then review and commit the new pin. Changing the selected framework in `config.yaml` followed by normal sync records the new framework; frozen sync rejects that change. Project schema migrations use `harnest upgrade` and preserve the framework pin.
+| Message or problem | What to do |
+|---|---|
+| A file in `tools/` "must export" a name | Give the function the same name as the file |
+| A file "exports additional" resources | Keep one per file. Move helpers to `lib/`, or start their names with `_` |
+| A skill folder has no `SKILL.md` | The name must be in capital letters |
+| `search-customer.py` is not accepted | Use `_` in Python file names: `search_customer.py` |
+| A note in `sandbox/` is treated as a sandbox | Call it `_notes.txt` |

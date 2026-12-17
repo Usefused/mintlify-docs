@@ -1,33 +1,44 @@
 ---
-title: "Write tools in Go, JavaScript or TypeScript"
-sidebarTitle: "Multi-language tools"
-description: "Add a tool to a managed agent, share schemas with Python and ship only the programs the agent uses."
+title: "Write tools in Go, JavaScript, or TypeScript"
+sidebarTitle: "Go, JavaScript, TypeScript"
+description: "Use code that your team already has, next to tools in Python."
 icon: "code"
 tag: "Beta"
 ---
 
-**Beta** · You can mix Go, JavaScript and TypeScript tools with [Python tools](/harnest/build/agent-tools/server-tools) in one managed agent. Keep your agent definition in Python. Harnest discovers each tool by filename, supplies the matching SDK and exposes its input schema to the model.
+Your pricing rules are in a Go package, or your team writes TypeScript. You do not have to move that code to Python. Put a `.go`, `.js`, or `.ts` file into `tools/`, and it is a tool like any other. The agent itself stays in Python.
 
-For another language or a team-specific build, use the [Harnest protocol](/harnest/build/unit-protocol) to register a program such as a Java JAR or native executable. You can supply a prebuilt file or configure a build in a pack.
+## Example
 
-## Add a tool
-
-Choose **one** of these files in the root agent’s `tools/` directory. Each defines `quote_shipping`, which charges 500 pence per parcel. For an input of `{"parcels": 3}`, the result is `{"total_pence": 1500}`.
+Choose one language. Each file defines the same tool, `quote_shipping`:
 
 <CodeGroup>
+
 ```go tools/quote_shipping.go
 package tools
 
 import "github.com/usefused/harnest/sdk/go/unit"
 
 type QuoteShippingInput struct {
-    Parcels int `json:"parcels" minimum:"1" desc:"Number of parcels"`
+	Parcels int `json:"parcels" minimum:"1" desc:"Number of parcels"`
 }
 
 // Quote shipping in pence for a shipment of one or more parcels.
 var QuoteShipping = unit.Tool(func(ctx *unit.Ctx, in QuoteShippingInput) (any, error) {
-    return map[string]int{"total_pence": 500 * in.Parcels}, nil
+	return map[string]int{"total_pence": 500 * in.Parcels}, nil
 })
+```
+
+```typescript tools/quote_shipping.ts
+import { s, tool } from "@harnest/unit";
+
+export default tool({
+  description: "Quote shipping in pence for a shipment of one or more parcels.",
+  input: { parcels: s.integer("Number of parcels").min(1) },
+  run(_ctx, input): { total_pence: number } {
+    return { total_pence: 500 * input.parcels };
+  },
+});
 ```
 
 ```javascript tools/quote_shipping.js
@@ -42,56 +53,59 @@ export default tool({
 });
 ```
 
-```typescript tools/quote_shipping.ts
-import { s, tool } from "@harnest/unit";
-
-export default tool({
-  description: "Quote shipping in pence for a shipment of one or more parcels.",
-  input: { parcels: s.integer("Number of parcels").min(1) },
-  run(_ctx, input): { total_pence: number } {
-    return { total_pence: 500 * input.parcels };
-  },
-});
-```
 </CodeGroup>
 
-Use one lowercase snake_case filename per tool. In Go, match the package to the folder and export the corresponding PascalCase variable. The comment above the variable describes the tool. In JavaScript and TypeScript, default-export the tool definition. Keep names unique across languages within the folder, including Python files.
+Run `harnest serve .` and ask what shipping costs for three parcels.
 
-## Build and run
+The file name is the tool's name. In Go, the variable has the same name in capitals, `QuoteShipping`, and the comment above it is the description for the model. In JavaScript and TypeScript, the tool is the default export. A name can exist only once, also across languages.
 
-Install the build tools for the languages you use. From the agent folder, run the usual commands. You can omit `spec.units`.
+## What you need
 
-```bash
-harnest test .
-harnest compile .
-```
+| | To build | On the server |
+|---|---|---|
+| Go | Go 1.22 or later | Nothing. Harnest adds a compiled program |
+| JavaScript, TypeScript | Node.js 18 or later, and `esbuild` | Node.js 18 or later |
 
-| Source | Build machine | Deployment |
-| --- | --- | --- |
-| Go | Go 1.22 or later. Standalone tools can omit `go.mod`. | Harnest ships a native executable. Build for the deployment platform. The server needs no Go installation. |
-| JavaScript or TypeScript | Node.js 18 or later and esbuild installed locally or on `PATH`. A standalone tool can omit `package.json` if esbuild is on `PATH`. | Harnest ships a JavaScript bundle. Provide Node.js 18 or later on `PATH`. |
+Small tools need no `go.mod` or `package.json`. Add them if you use other packages. Put code that several tools share into `lib/`.
 
-Harnest builds one program per active language runtime. JavaScript and TypeScript share the Node.js program. An unused language adds no program or toolchain to the deployed agent, even if a pack supplies defaults for it.
+Build Go tools on the same kind of system that the server has.
 
-### Prepare your editor
-
-The SDK ships with Harnest. The compiler resolves the imports in the examples automatically. To prepare local SDK files and generate types from the agent’s Pydantic models before the first build, run the following command.
+For completion in your editor, run this once:
 
 ```bash
 harnest units sync
 ```
 
-The command writes `.harnest/sdk/go` and `.harnest/sdk/node` and prints their paths. Import generated models from `github.com/usefused/harnest/sdk/go/models` or `@harnest/unit/models`. Keep shared helpers in `lib/` and manage third-party dependencies in your own module or package.
+It writes the Go and JavaScript helper packages to `.harnest/sdk/`. It also turns your Python [data models](/harnest/build/data-models-and-shared-libraries) into types for both languages.
 
 ## Call another tool
 
-Use Harnest’s tool context to call another root tool by its registered name. This preserves the target’s approval checks across languages. For example, an async TypeScript handler can call a Python tool with `await ctx.tools.call("lookup_order", { order_id: input.order_id })`. In Go, use `err := ctx.CallTool("lookup_order", args, &order)` and handle the returned error.
+A tool can call another one, in any language. Approvals still apply:
 
-Reserve standard output for the protocol. Use the SDK logger for diagnostics. Read configured environment variables and secrets through `os.Getenv` or `process.env`.
+<CodeGroup>
 
-## Choose process and replay settings
+```typescript TypeScript
+const order = await ctx.tools.call("lookup_order", { order_id: input.order_id });
+```
 
-Go starts a process per call (`exec`). Node.js reuses a process (`serve`). Both default to a 60-second timeout and a concurrency limit of 8 in `serve` mode. Override individual fields in `config.yaml` or share [pack defaults](/harnest/build/project-packs/manifest#compiled-unit-defaults-units).
+```go Go
+var order Order
+if err := ctx.CallTool("lookup_order", map[string]string{"order_id": in.OrderID}, &order); err != nil {
+	return nil, err
+}
+```
+
+</CodeGroup>
+
+## Do not print
+
+Harnest talks to these programs over their standard output. `fmt.Println` and `console.log` break that. Use `ctx.Log("info", "...")` in Go, and `ctx.log("info", "...")` in JavaScript and TypeScript.
+
+Read settings and keys from the environment, as usual: `os.Getenv("API_KEY")` or `process.env.API_KEY`.
+
+## Keep the program running
+
+Go starts a new program for each call, which is fast. Node.js starts slowly, so one program stays and handles many calls. You can change this, and the limits:
 
 ```yaml config.yaml
 spec:
@@ -103,6 +117,12 @@ spec:
       maxConcurrency: 4
 ```
 
-For [durable execution](/harnest/runtime/durable-execution), append `.Durable()` to a Go tool declaration or set `durable: true` on a JavaScript or TypeScript tool. Harnest records the unit reply before applying effects or requesting approval. Protect external writes with an idempotency key because a crash can still happen before that reply is saved.
+`exec` means a new program for each call, and `serve` means one that stays. In `serve`, do not keep data of one user in a global variable. By default, a call may take 60 seconds, and 8 can run at once.
 
-The same build process supports [queued tasks](/harnest/build/queued-tasks) in `tasks/` and [scheduled jobs](/harnest/build/scheduled-tasks) in `cron/`. Use the SDK’s task or cron declaration for those folders.
+## Tasks, schedules, and recovery
+
+[Background tasks](/harnest/build/queued-tasks) in `tasks/` and [schedules](/harnest/build/scheduled-tasks) in `cron/` can be written in these languages too.
+
+For a [durable](/harnest/runtime/durable-execution) tool, add `.Durable()` in Go, or `durable: true` in JavaScript and TypeScript. As always, the tool may run twice if the server stops at the wrong moment, so use an idempotency key when you write to another system.
+
+For Java, Rust, or any other language, see the [compiled-unit protocol](/harnest/build/unit-protocol).

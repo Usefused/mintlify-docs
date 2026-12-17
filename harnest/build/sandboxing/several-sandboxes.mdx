@@ -1,0 +1,80 @@
+---
+icon: "boxes-stacked"
+title: "Use more than one sandbox"
+sidebarTitle: "Several sandboxes"
+description: "Give each job its own limits, and each agent only the sandboxes it needs."
+---
+
+A calculation needs no network. A program that collects data from one website does. If both run in the same sandbox, the calculation gets a network that it should not have. Make two, each with only what it needs.
+
+## Example
+
+<CodeGroup>
+
+```python sandbox/calculations.py
+from harnest.extensions.docker import docker
+from harnest.sandbox import SandboxNetworkPolicy
+
+calculations = docker.sandbox(
+    image="python:3.12-slim",
+    network_policy=SandboxNetworkPolicy.none(),
+    timeout_seconds=10,
+)
+```
+
+```python sandbox/reports.py
+from harnest.extensions.docker import docker
+from harnest.sandbox import SandboxNetworkPolicy
+
+reports = docker.sandbox(
+    image="registry.example.com/report-tools:1.4",
+    network_policy=SandboxNetworkPolicy.none(),
+    timeout_seconds=300,
+)
+```
+
+```python agent.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+
+root_agent = Agent(
+    name="support",
+    model=LiteLLMModel.from_openai_environment(),
+    sandboxes=["calculations"],
+)
+```
+
+```python subagents/analyst.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+
+analyst = Agent(
+    name="analyst",
+    model=LiteLLMModel.from_openai_environment(),
+    description="Builds reports with charts.",
+    instruction="You build reports from the data that you are given.",
+    sandboxes=["calculations", "reports"],
+)
+```
+
+</CodeGroup>
+
+The main agent can only calculate. The analyst can also build reports, with an image that has the chart libraries and more time.
+
+In a tool, you choose one by its name:
+
+```python
+result = await context.sandboxes["reports"].aexecute(code)
+```
+
+## Who may use which?
+
+**Each agent lists its own.** A SubAgent does not inherit the list from the main agent, also not if it is in a folder below it. Without a list, an agent has none. If a tool asks for one that its agent does not have, it gets a [`ContextResourceError`](/harnest/reference/api/context#contextresourceerror).
+
+**A SubAgent can bring its own.** Put it in `subagents/analyst/sandbox/`. Only this SubAgent, and the ones below it, can use it. Its name must not exist further up.
+
+**Let your tool choose.** Do not make the name of the sandbox an argument of the tool. Otherwise the model decides how much freedom its own code gets.
+
+## Names
+
+The file and the variable have the same name, such as `reports`. Use letters, digits, and `_`, at most 47 characters. Files that start with `_` are ignored.

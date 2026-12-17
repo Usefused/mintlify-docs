@@ -1,83 +1,147 @@
 ---
-icon: "chart-line"
-title: "Online evaluation"
-description: "Score live responses, assign metrics for your own evaluator or save conversations for later review."
+icon: "wave-square"
+title: "Score real replies"
+sidebarTitle: "Score real replies"
+description: "Check how the agent does with real users, without making them wait."
 ---
 
-Score a response or a managed tool call in the background without rerunning the agent. [Register a store](#register-a-store), then define a module-level function under `lifecycle/`.
+Tests tell you how the agent handles questions you thought of. Online evaluation tells you how it handles the ones you did not.
+
+You write a function that looks at each finished reply and decides what to check. Harnest scores it in the background, after the user has their answer, so nobody waits for it.
+
+## Set it up
+
+You need a function and a place to keep the scores:
+
+<CodeGroup>
+
+```python lifecycle/quality.py
+from harnest import evals
+
+
+@evals.online(store="quality", version="1", revision="support-v3")
+def support(event: evals.Event):
+    """Check every problem and every refund, and a few of the rest."""
+    if event.failed or event.tool_error:
+        return evals.evaluate(metrics=["completed", "tool_success"], reason="failure")
+    if event.used_tool("refund_order"):
+        return evals.evaluate(metrics=["tool_success"], reason="refund")
+    if event.sample(0.05):
+        return evals.evaluate(metrics=["completed"], reason="routine")
+    return None
+```
+
+```python lifecycle/quality_store.py
+from harnest import lifecycle
+from harnest.evals import SQLiteEvalStore
+
+
+@lifecycle.storage.custom("quality")
+def quality() -> SQLiteEvalStore:
+    return SQLiteEvalStore(
+        "/var/lib/support/quality.db",
+        namespace="support-prod",
+        retention_days=30,
+    )
+```
+
+</CodeGroup>
+
+`event` describes the reply: which tools were used, whether something failed, how long it took. What you return decides what happens:
+
+| Return | What Harnest does |
+|---|---|
+| `evals.evaluate(metrics=[...])` | Scores the reply now |
+| [`evals.defer(...)`](/harnest/build/evaluations/online-evaluation/own-evaluator) | Puts it in a queue for a scorer of your own |
+| [`evals.capture(...)`](/harnest/build/evaluations/production-capture) | Saves chosen details, without a score |
+| `None` | Nothing |
+
+`reason` is a label that you can filter by later. Use a fixed word, and never anything about the customer.
+
+To see the scores, open the Playground and click **Evals → Online**. See [read the scores](/harnest/build/evaluations/online-evaluation/judges-and-results#read-the-scores).
+
+<Note>
+  Harnest saves the score, the reason, and the names of the tools. It does not save what people wrote, unless you [choose to](/harnest/build/evaluations/production-capture).
+</Note>
+
+## Choose what to check
+
+Two scores are built in and cost nothing:
+
+- `completed`: the agent finished without an error.
+- `tool_success`: no tool failed. Replies without tool calls get no score.
+
+Add your own rule as a function that returns a number from 0 to 1:
+
+```python lifecycle/quality.py
+from harnest import evals
+
+
+def efficient(event: evals.Event) -> float:
+    """Four tool calls are enough for any support question."""
+    return float(len(event.tool_calls) <= 4)
+
+
+@evals.online(
+    store="quality",
+    metrics=(evals.Metric("efficient", efficient, version="1", threshold=1.0),),
+)
+def support(event: evals.Event):
+    return evals.evaluate(metrics=["efficient"], reason="all")
+```
+
+Return `None` from the rule if it does not apply to this reply.
+
+Neither of these tells you whether the answer was *good*. For that, [ask a model](/harnest/build/evaluations/online-evaluation/judges-and-results). To compare with a correct answer, you need to know it in advance, so use an [eval set](/harnest/build/evaluations/eval-sets-and-configuration).
+
+## Choose which replies to check
+
+Check the important ones always, and a sample of the rest. Decide in this order, as in the first example: failures, then risky actions, then a sample.
+
+`event.sample(0.05)` is true for about one in twenty replies.
+
+There is also a `sample_rate` setting on the decorator. It works differently: it drops replies *before* your function sees them, including failures. Leave it at 1 unless the agent is so busy that the function itself is too much work.
+
+You can use information from your app, such as a flag that the user opted out. Name it first:
+
+```python lifecycle/quality.py
+from harnest import evals
+
+
+@evals.online(store="quality", metadata_keys=("opted_out",))
+def support(event: evals.Event):
+    if event.metadata.get("opted_out"):
+        return None
+    return evals.evaluate(metrics=["completed"], reason="all")
+```
+
+Remember that metadata comes from whoever sends the request.
+
+## Watch single tool calls
+
+To look at tools instead of whole replies, use `on_tool_call`:
+
+```python lifecycle/tool_quality.py
+from harnest import evals
+
+
+@evals.on_tool_call(store="quality")
+def failed_calls(call: evals.ToolCall):
+    if call.failed:
+        return evals.capture(reason="tool_failure", tool=call.name)
+    return None
+```
+
+## Choose a store
 
 <Tabs>
-  <Tab title="Final response">
-    ```python lifecycle/quality.py
-    from harnest import evals
-
-    @evals.online(store="quality")
-    def refund_quality(event: evals.Event):
-        if event.used_tool("refund"):
-            return evals.evaluate(metrics=["completed", "tool_success"], reason="refund")
-    ```
-
-    Use the full turn to check the order of calls or score the final answer.
+  <Tab title="One server">
+    `SQLiteEvalStore` keeps everything in a file, as above. Put the file on a disk that stays when the server is replaced.
   </Tab>
-  <Tab title="Tool call">
-    ```python lifecycle/quality.py
-    from harnest import evals
+  <Tab title="Several servers">
+    Install `harnest[postgres]` and use a database:
 
-    @evals.on_tool_call(store="quality")
-    def failed_calls(call: evals.ToolCall):
-        if call.failed:
-            return evals.capture(reason="tool_failure", tool=call.name, trace_id=call.trace_id)
-    ```
-
-    For gateway routing, [match MCP calls against a registry](/harnest/build/evaluations/production-capture#match-mcp-tools-from-a-registry).
-  </Tab>
-</Tabs>
-
-Use a unique function name across both decorators or supply `name=`. Each sync or async function takes one positional argument.
-
-| Return | Result |
-| --- | --- |
-| [`evals.evaluate(...)`](#choose-responses-in-python) | Run selected metrics now |
-| [`evals.defer(...)`](#assign-metrics-for-your-own-evaluator) | Queue versioned checks for your evaluator |
-| [`evals.capture(...)`](#save-conversations-in-your-database) | Keep selected fields for later review |
-| `None` | Skip the event |
-
-## Choose what to evaluate
-
-| Check | Use |
-| --- | --- |
-| Final status | `completed` |
-| Tool errors | `tool_success` leaves turns without calls unscored |
-| Call order, latency or cost | A Python `evals.Metric` using `tool_calls`, `duration_ms` or `total_tokens` when available |
-| Answer quality | [A judge](#use-a-model-judge) with approved text and a rubric |
-| Reference answers, exact arguments or multiple turns | [Offline metrics](/harnest/build/evaluations/metrics) |
-
-## Register a store
-
-Use a separate namespace per deployment or tenant. Both SQL stores support captures, pending assignments and shared judge budgets.
-
-<Tabs>
-  <Tab title="SQLite">
-    Use a writable directory on persistent disk for a single host.
-
-    ```python lifecycle/storage.py
-    from harnest import lifecycle
-    from harnest.evals import SQLiteEvalStore
-
-
-    @lifecycle.storage.custom("quality")
-    def quality() -> SQLiteEvalStore:
-        return SQLiteEvalStore(
-            "/var/lib/support/quality.db",
-            namespace="support-prod",
-            retention_days=30,
-        )
-    ```
-  </Tab>
-  <Tab title="PostgreSQL">
-    Install `harnest[postgres]` for shared workers. After the first startup provisions the schema, you can set `setup_schema=False` for a restricted database role.
-
-    ```python lifecycle/storage.py
+    ```python lifecycle/quality_store.py
     import os
 
     from harnest import lifecycle
@@ -92,288 +156,51 @@ Use a separate namespace per deployment or tenant. Both SQL stores support captu
             retention_days=30,
         )
     ```
+
+    The tables are created at the first start. If your database user may not create tables, do that once with another user and then set `setup_schema=False`.
+  </Tab>
+  <Tab title="Your own system">
+    [Write a connector](/harnest/build/evaluations/production-capture#write-to-your-own-storage), or keep one of the two stores and [send a copy of each score](/harnest/build/evaluations/components#send-scores-somewhere).
   </Tab>
 </Tabs>
 
-Expired rows disappear from reads immediately. Writes prune them in batches. For other destinations, [register a custom connector](/harnest/build/evaluations/production-capture#write-to-a-custom-connector).
-
-## Choose responses in Python
-
-Check failures and refunds before sampling routine turns. Treat caller metadata as untrusted.
-
-```python lifecycle/quality.py
-from harnest import evals
-
-
-def efficient(event: evals.Event) -> float:
-    return float(len(event.tool_calls) <= 4)
-
-
-@evals.online(
-    store="quality",
-    version="1",
-    revision="support-v3",
-    metrics=(evals.Metric("efficient", efficient, version="1", threshold=1.0),),
-    metadata_keys=("exclude_from_scoring",),
-)
-def support(event: evals.Event):
-    if event.metadata.get("exclude_from_scoring"):
-        return None
-    if event.failed or event.tool_error:
-        return evals.evaluate(
-            metrics=["completed", "tool_success"],
-            reason="failure",
-            capture={"trace_id": event.trace_id},
-        )
-    if event.used_tool("refund"):
-        return evals.evaluate(metrics=["efficient", "tool_success"], reason="refund")
-    if event.sample(0.05):
-        return evals.evaluate(metrics=["efficient"], reason="routine")
-    return None
-```
-
-[`evals.Event`](/harnest/reference/api/evals#event) includes structural tool activity. Choose [which references and approved text to retain](/harnest/build/evaluations/production-capture#choose-what-content-to-keep) separately.
-
-Use stable reason codes without customer data. Change the decorator's `version` when selection logic changes, `revision` for a new agent release and a metric's `version` for a new scorer, model or rubric.
-
-Custom metrics can return a number from 0 to 1, `MetricScore` or `None`. Return `None` when the check does not apply. Harnest discards free-form evidence from stored scores.
-
-## Assign metrics for your own evaluator
-
-Assign external checks without installing a scorer or reserving judge budget. A list of names uses each registered version or `"1"` for an unknown metric. A mapping pins versions explicitly.
-
-```python lifecycle/review.py
-from harnest import evals
-
-
-@evals.online(store="quality", name="external")
-def review_tools(event: evals.Event):
-    if not event.tool_error:
-        return None
-    return evals.defer(
-        metrics={"tool_accuracy": "2", "helpfulness": "1"},
-        reason="tool_failure",
-        capture={"trace_id": event.trace_id, "mcp_calls": event.mcp_calls},
-    )
-```
-
-Start the store in your evaluator and close it after use. Filter by agent and configuration to avoid mixing assignments.
-
-<Tabs>
-  <Tab title="SQL workers">
-    Claim work before scoring when workers share a SQLite or PostgreSQL queue. Supply an async `evaluate` function that returns a score from 0 to 1.
-
-    ```python
-    from harnest import evals
-
-
-    async def score_next(store, evaluate):
-        leases = await store.claim_evaluations(
-            "support", configuration="external", limit=1, lease_seconds=60
-        )
-        for lease in leases:
-            scores = []
-            for check in lease.result.assignment.metrics:
-                value = await evaluate(lease.result.capture, check.metric, check.version)
-                scores.append(evals.Score(
-                    metric=check.metric, version=check.version,
-                    status="scored", score=value,
-                ))
-            return await store.complete_evaluation(lease, scores=scores)
-        return False
-    ```
-
-    Completion writes all scores together. A stale or repeated completion returns `False`. For a long check, call `await store.renew_evaluation(lease, lease_seconds=60)` before expiry and use the returned lease. Stop if it returns `None`. To release a job after a transient failure, call `await store.retry_evaluation(lease, delay_seconds=30)`. An expired lease makes unfinished work available again until the record expires.
-  </Tab>
-  <Tab title="Read only">
-    Listing leaves assignments pending. Track completion in your own system by namespace, record ID, metric and version.
-
-    ```python
-    async def pending_checks(store):
-        cursor = None
-        while True:
-            page = await store.evaluations(
-                "support", configuration="external", mode="defer", cursor=cursor
-            )
-            for row in page.items:
-                for check in row.assignment.metrics:
-                    yield row.record_id, row.capture, check.metric, check.version
-            cursor = page.next_cursor
-            if cursor is None:
-                return
-    ```
-  </Tab>
-</Tabs>
-
-To group assignments, set [`conversation_secret`](#save-conversations-in-your-database). To retain approved text, configure [a projection](#use-a-model-judge) and pass `retain_evidence=True` to `evals.defer`. Only store readers can access `row.assignment.evidence`. Timed-out responses omit text.
-
-## Save conversations in your database
-
-Select each eligible turn as it arrives. A flag on the last turn cannot recover earlier messages.
-
-Generate a random secret of at least 32 bytes, store it as hex in `CAPTURE_KEY_HEX` and use the same value across replicas. Harnest uses it to group turns by agent, user and session without storing the raw user or session ID. Changing the secret starts new groups.
-
-```python lifecycle/archive.py
-import os
-
-from harnest import evals
-
-
-@evals.online(
-    store="quality",
-    metadata_keys=("save_for_review",),
-    conversation_secret=bytes.fromhex(os.environ["CAPTURE_KEY_HEX"]),
-)
-def archive(event: evals.Event):
-    if event.metadata.get("save_for_review") is not True:
-        return None
-    return evals.capture(
-        reason="review",
-        conversation_id=event.conversation_id,
-        tool_calls=event.tool_calls,
-    )
-```
-
-<Warning>
-  Enforce retention permissions in trusted application code. A caller-supplied flag alone cannot establish consent.
-</Warning>
-
-To retain text, [project approved evidence](/harnest/build/evaluations/production-capture#choose-what-content-to-keep) and include `evidence=event.evidence` in `evals.capture()`. See [which records support conversation queries](/harnest/build/evaluations/production-capture#store-a-conversation-for-later-evaluation).
-
-## Run checks on a saved conversation
-
-Check whether a lookup preceded the first refund in each saved turn. Run from the agent directory with access to the same store and namespace.
-
-```python review.py
-import asyncio
-
-from harnest.evals import Event, Metric, evaluate_capture
-from lifecycle.storage import quality
-
-
-def lookup_before_refund(event: Event) -> float | None:
-    names = [call.name for call in event.tool_calls]
-    if "refund" not in names:
-        return None
-    return float("lookup_order" in names[:names.index("refund")])
-
-
-async def review():
-    store = quality()
-    await store.start()
-    try:
-        recent = await store.list(limit=100)
-        group = next((r.conversation_id for r in recent if r.conversation_id), None)
-        if group is None:
-            print("No grouped turns in the latest 100 records.")
-            return
-
-        rule = Metric("lookup_first", lookup_before_refund, version="1", threshold=1)
-        after = None
-        while turns := await store.conversation(group, after=after, limit=100):
-            for turn in turns:
-                scores = await evaluate_capture(
-                    turn, metrics=["completed", "tool_success", rule]
-                )
-                for score in scores:
-                    print(turn.id, score.metric, score.status, score.score)
-            after = turns[-1]
-    finally:
-        await store.close()
-
-
-asyncio.run(review())
-```
-
-Turns without refunds stay unscored. Tool arguments are unavailable, so this check cannot verify the order ID.
-
-`evaluate_capture` returns scores without updating live results. For retained text, pass a `project` callback. Metered judges also require `store` and `max_calls_per_day`.
-
-## Use a model judge
-
-Define the judge in [your shared library](/harnest/build/models-and-libraries/typed-decisions/judges) so tools, decisions and metrics can import it. The judge uses `OPENAI_MODEL`, `OPENAI_BASE_URL` and the optional `OPENAI_API_KEY` from [model configuration](/harnest/build/models-and-libraries/configure-a-model). To request another model at the same endpoint, pass its ID as `model`.
-
-```python lib/opening_hours.py
-from harnest.judges import Judge
-
-HOURS = Judge.llm("hours", rubric="Score 1 for 9am and 0 otherwise.", version="1")
-```
-
-Restrict the judge to approved text. Here the allowlist contains one public question and two possible answers.
-
-```python lifecycle/quality.py
-from harnest import evals
-from harnest.lib.opening_hours import HOURS
-
-
-def project(text: evals.Evidence) -> evals.Evidence | None:
-    if text.input_text == "When do you open?" and text.output_text in {
-        "We open at 9am.", "We open at 10am."
-    }:
-        return text
-    return None
-
-
-@evals.online(
-    store="quality",
-    revision="support-v3",
-    metrics=(evals.Metric.from_judge(HOURS, threshold=1.0),),
-    project=project,
-    max_calls_per_day=100,
-    timeout_seconds=10,
-)
-def hours(event: evals.Event):
-    if event.evidence is None:
-        return None
-    return evals.evaluate(metrics=["hours"], reason="hours_question")
-```
-
-Judges receive only projected `input` and `answer`. Returning `None` withholds text. A projection error skips scoring.
-
-SQL stores reserve judge calls by namespace, agent and UTC day. Failed calls count against the budget. External services called directly by a Python scorer need their own cost controls.
-
-For a local rule, use [`Judge.function`](/harnest/build/models-and-libraries/typed-decisions/judges#define-a-check) with `metered=False`. To score a provider decision, use a [DecisionJudge](/harnest/build/models-and-libraries/typed-decisions/judges#use-a-decision-as-an-evaluation-metric). [Exporters](/harnest/build/evaluations/components#deliver-results) receive scores after commit.
-
-## Review results
-
-Grant reviewers the verified boolean claim `harnest:evals:review` in your [authenticator](/harnest/runtime/authentication-and-credentials). Reviewers see structural results without captured text, references or tool details.
-
-<Tabs>
-  <Tab title="Playground">
-    Open **Evals → Online**. Filter by revision, mode and reason to compare scores with thresholds.
-  </Tab>
-  <Tab title="HTTP">
-    Discover `endpoints.onlineEvaluations` on `GET /agent`.
-
-    ```http
-    HEAD /evaluations/online
-    ```
-
-    ```http
-    GET /evaluations/online?mode=defer&configuration=external&limit=25
-    ```
-
-    Set `configuration` to select the function and its store. Use `next_cursor` as the next `cursor`. Pages contain up to 100 results. Additional filters include `policy_version`, `revision` and `reason`.
-  </Tab>
-</Tabs>
-
-Counts cover matching stored records. Deferred assignments count as selected and pending. A response counts as scored when at least one metric returns a number.
-
-## Build a regression case
-
-Choose **Draft regression case** on a result or [author a case](/harnest/build/evaluations/eval-sets-and-configuration) from a capture. Sanitize the input and verify the expected answer and tool sequence independently. [Run the suite](/harnest/build/evaluations/run-and-inspect-results) with fixtures or a sandbox.
-
-## Operating limits
-
-Harnest starts the evaluation worker only when at least one registration has a positive `sample_rate`. Set `HARNEST_EVAL_ONLINE=off` at startup to disable all registrations.
-
-| Setting | Default | Scope |
-| --- | --- | --- |
-| `sample_rate` | `1` | Fraction admitted before your function runs, including failures |
-| `concurrency` | `2` | Concurrent evaluations per registration |
-| `queue_size` | `128` | Waiting events per registration |
-| `timeout_seconds` | `10` | Each callback, projection, metric or write |
-
-To keep every failure, sample inside the function with `event.sample(0.05)` or `call.sample(0.05)` after checking errors.
-
-Delivery is best effort. Oversized inputs, full queues and process exits can lose events. The review endpoint reports per-process counters since startup in `X-Harnest-Online-<counter>` headers. Filter `Offered`, `Admitted`, `Skipped`, `Failed` and `Persisted` by `configuration`. `Dropped` stays global. Counters can lag writes and exclude events rejected before handoff.
+`namespace` keeps the data of several deployments apart, such as test and production. After `retention_days`, entries disappear.
+
+## Compare releases
+
+Three labels say what a score belongs to. Change each one when its thing changes, so that you never compare apples with pears:
+
+| Label | Change it when |
+|---|---|
+| `revision` | You release a new version of the agent |
+| `version` on the decorator | You change which replies are checked |
+| `version` on a metric | You change how it scores |
+
+## When there is a lot of traffic
+
+Online evaluation never slows the agent down. If it cannot keep up, it skips replies instead. So the numbers are a good picture, but not a complete record.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `concurrency` | `2` | How many replies are scored at the same time |
+| `queue_size` | `128` | How many can wait. More are dropped |
+| `timeout_seconds` | `10` | How long one step may take |
+
+To find out whether replies are dropped, ask for `HEAD /evaluations/online`. The headers that start with `X-Harnest-Online-` count what was offered, scored, and dropped since the server started.
+
+Set `HARNEST_EVAL_ONLINE=off` and restart to switch everything off.
+
+<CardGroup cols={2}>
+  <Card title="Ask a model for an opinion" icon="scale-balanced" href="/harnest/build/evaluations/online-evaluation/judges-and-results">
+    Score whether an answer was good, and read the results.
+  </Card>
+  <Card title="Use your own scorer" icon="share-from-square" href="/harnest/build/evaluations/online-evaluation/own-evaluator">
+    Queue replies for a service or a nightly job.
+  </Card>
+  <Card title="Save details for later" icon="floppy-disk" href="/harnest/build/evaluations/production-capture">
+    Keep what you need to investigate a problem.
+  </Card>
+  <Card title="Turn a failure into a test" icon="clock-rotate-left" href="/harnest/build/evaluations/online-evaluation/saved-conversations">
+    Make sure that it never happens twice.
+  </Card>
+</CardGroup>

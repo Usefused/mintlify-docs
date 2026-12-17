@@ -1,0 +1,150 @@
+---
+icon: "cloud-arrow-up"
+title: "Deploy with Hostlier"
+sidebarTitle: "Deploy with Hostlier"
+description: "Put your agent on a server of your own, with a database and HTTPS."
+---
+
+Hostlier deploys applications to servers that you control. It has a package for Harnest that compiles your agent, sends it to the server, and connects it to services such as Redis. Use it if you want your own server, but not your own deployment scripts.
+
+## Set it up once
+
+Install the Harnest package for Hostlier on your computer, and add it to your project:
+
+```bash
+hostlier package available
+hostlier package install harnest --version CATALOG_COMMIT
+hostlier init
+hostlier package add harnest
+```
+
+The first command lists the packages with their version. Use the one that it shows for `harnest`.
+
+## Describe the deployment
+
+Everything is in one file, `.hostlier`, in your agent's folder:
+
+```yaml .hostlier
+version: 2
+name: support
+packages:
+  harnest:
+    baseImage: debian@sha256:REPLACE_WITH_BASE_IMAGE_DIGEST
+    requiredBindings: [REDIS_URL]
+source:
+  container: {context: ., architecture: amd64}
+endpoint: {exposure: public, port: 1907, route: support.example.com}
+health: {path: /healthz}
+dependencies:
+  cache: {type: redis, source: provision, storage: 1Gi}
+bindings:
+  REDIS_URL: cache.url
+```
+
+- `baseImage` is the Linux image that the agent runs in. Give the exact digest, so that it never changes by surprise.
+- `dependencies` creates a Redis for the agent, and `bindings` gives its address to the agent as `REDIS_URL`.
+- `requiredBindings` lists what the agent cannot work without. Hostlier stops before deploying if one is missing.
+- `endpoint` makes the agent available at your domain.
+
+Your agent has to use the address. For example, to keep conversations there:
+
+```python lifecycle/storage.py
+import os
+
+from harnest import lifecycle
+from harnest.store import RedisStore
+
+
+@lifecycle.storage.sessions
+@lifecycle.storage.durability
+def storage():
+    return RedisStore(os.environ["REDIS_URL"])
+```
+
+Put the keys for your model into Hostlier's secret store, and refer to them in the file. Do not write them into it. Set up [sign-in](/harnest/runtime/authentication-and-credentials) before you make the agent public.
+
+## Deploy
+
+```bash
+hostlier plan
+hostlier deploy --server production
+```
+
+`plan` shows what will happen, and changes nothing.
+
+### From a Mac or Windows computer
+
+Hostlier compiles the agent on your computer if it runs the same system as the server. If it does not, compile the agent on a Linux machine, for example your build server:
+
+```bash
+harnest compile . --format executable --output .harnest/build/support-agent
+```
+
+Copy the file to the same path on your computer, and tell Hostlier to use it:
+
+```yaml .hostlier
+packages:
+  harnest:
+    artifact: .harnest/build/support-agent
+```
+
+## Use Redis as a cache
+
+You can also use this Redis for your own values, such as a result that is slow to compute:
+
+<CodeGroup>
+
+```python lifecycle/cache.py
+import os
+
+from harnest import lifecycle
+from harnest_redis.cache import RedisCache
+
+
+@lifecycle.storage.custom("cache")
+def cache() -> RedisCache:
+    return RedisCache(os.environ["REDIS_URL"], application="support")
+```
+
+```python tools/exchange_rate.py
+from harnest import context
+from harnest.agent import tool
+from harnest.lib import rates
+from harnest_redis.cache import RedisCache
+
+
+@tool
+async def exchange_rate(currency: str) -> str:
+    """Get today's exchange rate for a currency."""
+    store = context.storage("cache", RedisCache)
+    saved = await store.get(f"rate:{currency}")
+    if saved is not None:
+        return saved.decode()
+    rate = await rates.fetch(currency)
+    await store.set(f"rate:{currency}", rate.encode(), ttl_seconds=3600)
+    return rate
+```
+
+</CodeGroup>
+
+Values are bytes. Each user has their own, so two users never see each other's.
+
+## Run generated code
+
+If your agent uses a [sandbox](/harnest/build/sandboxing), the code should not run next to the agent. Give it a second Docker server and connect to that one over TLS:
+
+```yaml .hostlier
+packages:
+  harnest:
+    requiredBindings: [REDIS_URL, DOCKER_HOST, DOCKER_TLS_VERIFY, DOCKER_CERT_PATH]
+env:
+  DOCKER_HOST: tcp://sandbox.internal.example.com:2376
+  DOCKER_TLS_VERIFY: "1"
+  DOCKER_CERT_PATH: /run/sandbox-tls
+configs:
+  sandbox-ca: {secret: support-sandbox-ca, mount: /run/sandbox-tls/ca.pem}
+  sandbox-cert: {secret: support-sandbox-cert, mount: /run/sandbox-tls/cert.pem}
+  sandbox-key: {secret: support-sandbox-key, mount: /run/sandbox-tls/key.pem, mode: 0400}
+```
+
+In the project, use the [Docker example](/harnest/build/sandboxing#run-code-in-docker) without `base_url`. It then takes the connection from these variables. Do not use the Docker server that Hostlier deploys to.

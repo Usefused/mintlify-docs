@@ -1,148 +1,132 @@
 ---
-icon: "file-code"
-title: "Accept multimodal data"
-sidebarTitle: "Multimodal data"
-description: "Validate image, audio, video, file, text, and custom data across agents and tools."
+icon: "photo-film"
+title: "Accept images, audio, and files"
+sidebarTitle: "Images, audio, and files"
+description: "Let users send a photo, a voice note, or a PDF, and refuse what you cannot use."
 ---
 
-Define a Pydantic contract once. Harnest applies it to agents, tools, JSON, SSE, WebSockets, SubAgents, and session messages.
+A customer wants to show you the damaged parcel, not describe it. To accept a photo, tell Harnest what your agent's input looks like. You do this with a Pydantic model, and you can add limits, such as the size of the file.
 
-## Choose a content type
+Harnest checks the real content of each file against the limits before it calls the model. A 40 MB photo or a program renamed to `.png` costs you nothing.
 
-| Content | Type | Configure with |
-|---|---|---|
-| Text | [`Text`](/harnest/reference/api/content#text) | Pydantic field rules |
-| Images | [`Image`](/harnest/reference/api/content#image) | [`ImageConstraints`](/harnest/reference/api/content#imageconstraints) |
-| Audio | [`Audio`](/harnest/reference/api/content#audio) | [`AudioConstraints`](/harnest/reference/api/content#audioconstraints) |
-| Video | [`Video`](/harnest/reference/api/content#video) | [`VideoConstraints`](/harnest/reference/api/content#videoconstraints) |
-| Files | [`File`](/harnest/reference/api/content#file) | [`FileConstraints`](/harnest/reference/api/content#fileconstraints) |
-| Custom JSON | `Data[T]` | [`DataConstraints`](/harnest/reference/api/content#dataconstraints) |
-| Generic stored media | [`AssetRef`](/harnest/reference/api/content#assetref) | Pydantic field rules |
+You need a model that understands the kind of file you accept.
 
-Media constraints can limit MIME type, decoded byte size, dimensions, pixels, duration, pages, frame rate, sample rate, channels, animation, and archive expansion.
+## Accept a photo
 
-## Define the contract
+<CodeGroup>
 
-Keep shared contracts in the root `models/` directory. Use `Annotated` to keep limits beside the field they protect.
-
-```python models/vision.py
+```python models/parcel.py
 from typing import Annotated
 
 from pydantic import BaseModel
 
 from harnest.content import Image, ImageConstraints
 
-Screenshot = Annotated[
+Photo = Annotated[
     Image,
     ImageConstraints(
         media_types=frozenset({"image/jpeg", "image/png"}),
-        max_bytes=500 * 1024,
-        max_width=1920,
-        max_height=1080,
-        max_pixels=2_073_600,
-        animated=False,
+        max_bytes=5 * 1024 * 1024,
+        max_width=4000,
+        max_height=4000,
     ),
 ]
 
-class VisionInput(BaseModel):
-    question: str
-    screenshot: Screenshot
 
-class VisionOutput(BaseModel):
+class ParcelReport(BaseModel):
+    question: str
+    photo: Photo
+
+
+class ParcelAnswer(BaseModel):
+    damaged: bool
     answer: str
 ```
 
-Harnest inspects decoded bytes. Client-supplied metadata does not bypass the contract.
+```python agent.py
+from harnest.agent import Agent
+from harnest.model import LiteLLMModel
+from harnest.models.parcel import ParcelAnswer, ParcelReport
 
-## Apply the contract
-
-<Tabs>
-  <Tab title="Agent input and output">
-    ```python agent.py
-    from harnest.agent import Agent
-    from harnest.model import LiteLLMModel
-    from harnest.models.vision import VisionInput, VisionOutput
-
-    root_agent = Agent(
-        name="vision",
-        model=LiteLLMModel("provider/vision-model"),
-        input_schema=VisionInput,
-        output_schema=VisionOutput,
-    )
-    ```
-  </Tab>
-  <Tab title="Server tool output">
-    ```python tools/analyze.py
-    from harnest.models.vision import VisionOutput
-    from harnest.agent import tool
-
-    @tool(output_schema=VisionOutput)
-    async def analyze() -> VisionOutput:
-        return VisionOutput(answer="Ready")
-    ```
-  </Tab>
-  <Tab title="Client tool output">
-    ```python tools/browser.py
-    from pydantic import BaseModel
-
-    from harnest.agent import client_tool
-    from harnest.models.vision import Screenshot
-
-    class CaptureResult(BaseModel):
-        screenshot: Screenshot
-
-    @client_tool(output_schema=CaptureResult)
-    async def capture_viewport() -> CaptureResult:
-        """Capture the visible browser viewport."""
-        ...
-    ```
-  </Tab>
-</Tabs>
-
-Client-tool stubs execute on the client. Harnest validates the submitted result before the waiting agent or SubAgent resumes.
-
-## Send transient media
-
-Without a storage annotation, media is available only to the current model turn.
-
-```json
-{
-  "sessionId": "demo",
-  "input": {
-    "question": "What is visible?",
-    "screenshot": {
-      "type": "image",
-      "mediaType": "image/jpeg",
-      "data": "<base64>"
-    }
-  }
-}
+root_agent = Agent(
+    name="parcels",
+    model=LiteLLMModel.from_openai_environment(),
+    input_schema=ParcelReport,
+    output_schema=ParcelAnswer,
+)
 ```
 
-<Steps>
-  <Step title="Harnest validates the bytes">
-    The Pydantic field limits are applied to inspected content.
-  </Step>
-  <Step title="The adapter builds the model request">
-    ADK or LangGraph receives the media only for the immediate provider call. This includes mid-turn tool results inside SubAgents.
-  </Step>
-  <Step title="Harnest clears the private lease">
-    Success clears the bytes. A provider retry can reuse them before that point.
-  </Step>
-</Steps>
+```python send_photo.py
+import base64
+from pathlib import Path
 
-| Surface | Stored value |
-|---|---|
-| Native checkpoint and history | `{ "type": "image", "mediaType": "image/jpeg", "content": "attached" }` |
-| Logs, traces, and audit records | No bytes or private correlation IDs |
-| Public events and `/messages` | Safe attachment placeholder |
-| Final inline agent output | Returned once on the authenticated response; not replayable |
+import httpx
 
-<CardGroup cols={2}>
-  <Card title="Store and retrieve media" icon="database" href="/harnest/build/models-and-libraries/store-and-retrieve-media">
-    Return durable references or make media replayable.
-  </Card>
-  <Card title="Build client tools" icon="browser" href="/harnest/build/agent-tools/client-tools">
-    Resume an agent with browser or device data.
-  </Card>
-</CardGroup>
+photo = base64.b64encode(Path("parcel.jpg").read_bytes()).decode()
+
+response = httpx.post(
+    "http://127.0.0.1:1907/responses",
+    json={
+        "input": {
+            "question": "Is this parcel damaged?",
+            "photo": {"type": "image", "mediaType": "image/jpeg", "data": photo},
+        }
+    },
+    timeout=60,
+)
+print(response.json())
+```
+
+</CodeGroup>
+
+`Annotated` keeps the limits next to the type. Models in `models/` can be used by agents and tools, so you write the rules once.
+
+`input_schema` also means that a plain text message is no longer accepted. Each request must have the fields of `ParcelReport`.
+
+## Other kinds of content
+
+| Content | Type | Limits |
+|---|---|---|
+| Image | [`Image`](/harnest/reference/api/content#image) | [`ImageConstraints`](/harnest/reference/api/content#imageconstraints): type, size, width, height, animation |
+| Audio | [`Audio`](/harnest/reference/api/content#audio) | [`AudioConstraints`](/harnest/reference/api/content#audioconstraints): type, size, length, sample rate, channels |
+| Video | [`Video`](/harnest/reference/api/content#video) | [`VideoConstraints`](/harnest/reference/api/content#videoconstraints): type, size, length, dimensions, frame rate |
+| A file, such as a PDF | [`File`](/harnest/reference/api/content#file) | [`FileConstraints`](/harnest/reference/api/content#fileconstraints): type, size, pages, unpacked size |
+| Your own JSON | `Data[YourModel]` | [`DataConstraints`](/harnest/reference/api/content#dataconstraints) |
+| Text | [`Text`](/harnest/reference/api/content#text) | The usual Pydantic rules |
+
+Always set `media_types` and `max_bytes`.
+
+## Return a file from a tool
+
+A tool can give the model a picture. Use the same types in its output:
+
+```python tools/capture_screen.py
+from pydantic import BaseModel
+
+from harnest.agent import client_tool
+from harnest.models.parcel import Photo
+
+
+class Screenshot(BaseModel):
+    image: Photo
+
+
+@client_tool(output_schema=Screenshot)
+async def capture_screen() -> Screenshot:
+    """Take a picture of the user's screen."""
+    ...
+```
+
+This is a [browser tool](/harnest/build/agent-tools/client-tools), so the browser takes the picture and sends it. Harnest checks the limits before the agent sees it. A normal `@tool` works in the same way.
+
+## What happens to the file
+
+The model sees the file once, for this request. Then Harnest forgets it. The conversation remembers only that there was an image:
+
+```json
+{"type": "image", "mediaType": "image/jpeg", "content": "attached"}
+```
+
+So the user cannot ask "and what about the left corner?" in the next message, unless they send the photo again. Files do not appear in logs, traces, or the list of messages either.
+
+To keep a file, [store it](/harnest/build/models-and-libraries/store-and-retrieve-media).
