@@ -1,6 +1,4 @@
-Use [`task`](#task) to decorate application work. It returns a [`TaskCallable`](#taskcallable) whose direct call runs inline and whose [`defer`](#taskcallable-defer) method submits queued work. The returned [`TaskHandle`](#taskhandle) exposes status, cancellation, and result access.
-
-For discovery, storage setup, and durable waiting, see [Create and run Tasks](/harnest/build/queued-tasks), [Task and cron storage](/harnest/runtime/task-storage), and [Durable execution](/harnest/runtime/durable-execution).
+Use [`@task`](#task) for local jobs or [`@durable.task`](/harnest/reference/api/durable#task) for replay. Call [`.defer()`](#taskcallable-defer) to queue work. Direct calls run inline. See [queue and wait examples](/harnest/build/queued-tasks#decide-whether-to-wait).
 
 ## Task parameters
 
@@ -23,8 +21,8 @@ The names `idempotency_key` and `schedule_in` are options on `.defer()`; avoid u
 | `task_name` | Compiler-owned registered task name. |
 | `await status()` | Returns the owning runtime's job state. |
 | `await cancel()` | Returns whether cancellation succeeded. |
-| `await result()` | Returns the JSON-safe completed result. Unfinished work requires an async `@tool(durable=True)` and Harnest-owned checkpointer so the invocation can suspend and resume. |
+| `await result()` | Returns the JSON-safe completed result. Unfinished work requires an async `@durable.tool` to wait for the result. |
 
 Handles belong to the compiled runtime that returned them. There is no public handle reconstruction or job-listing API. Calling `.defer()` without an active compiled runtime raises `TaskUnavailableError`; calling the decorated function directly does not require queue storage.
 
-Workers use the [durability store](/harnest/runtime/task-storage) for jobs, schedules and leases. A waiting job releases its lease and keeps its retry budget. Use `timeout` to bound each attempt. Concurrency groups, rate limits and priority require a tier 3 store.
+[Execution controls](/harnest/runtime/task-storage#control-task-execution) apply locally by default. For shared concurrency, rate limits or priority, use `@durable.task` with a tier 3 provider.

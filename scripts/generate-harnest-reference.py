@@ -47,7 +47,7 @@ EXTRA_EXPORTS = {
 PUBLIC_NAMES: dict[str, str] = {}
 # Dataclasses with only optional private fields that the guides construct directly.
 # Their signatures hide the private parameters instead of hiding the constructor.
-CONSTRUCTIBLE = {'harnest.agent.Agent', 'harnest.agent.AgentDefinition', 'harnest.graph.Graph', 'harnest.judges.DecisionJudge', 'harnest.skills.DecisionSkillSelector'}
+CONSTRUCTIBLE = {'harnest.durable.Agent', 'harnest.durable.Graph', 'harnest.agent.Agent', 'harnest.agent.AgentDefinition', 'harnest.graph.Graph', 'harnest.judges.DecisionJudge', 'harnest.skills.DecisionSkillSelector'}
 # These facades are reached through public objects, not imported from internal modules.
 NESTED_APIS = {
     'harnest.authoring': {
@@ -448,9 +448,17 @@ def class_factory(value: type) -> tuple[str, object] | None:
     return None
 
 
+def decision_contract(module: str, name: str) -> bool:
+    """Keep decision signatures searchable while teaching the evals helpers in examples."""
+    return module == 'harnest.evals' and name == 'EvaluationDecision'
+
+
 def class_example(value: type, module: str, name: str, constructible: bool) -> list[str]:
     """Import a class and show the one way a caller normally meets it."""
     lines = [f'from {module} import {name}', '']
+    # The online helpers own validation of the mode-specific constructor arguments.
+    if decision_contract(module, name):
+        return []
     if issubclass(value, BaseException):
         return lines + ['try:', '    ...', f'except {name} as error:', '    ...']
     if issubclass(value, enum.Enum):
@@ -486,6 +494,9 @@ FACADES = {
 def member_example(member: object, qualified: str, module: str, receiver: Receiver, *, static: bool, prop: bool) -> str:
     """Import the owning export, then use this one member."""
     head, _, attribute = qualified.rpartition('.')
+    # Keep class methods discoverable without duplicating the module-level examples.
+    if decision_contract(module, head):
+        return ''
     if receiver.target is not None:
         target = receiver.target
         # A lone import needs a blank line; an annotation line already ends the setup.
@@ -929,7 +940,13 @@ def module_page(module: str, names: list[str]) -> str:
         lines.append(f'| [`{name}`](#{anchor(name)}) | {kind} |')
     lines += ['']
     for name in names:
-        lines += symbol_blocks(module, name, getattr(loaded, name))
+        value = getattr(loaded, name)
+        # Render the shared event contract under the spelling used by @evals.online.
+        # Keep the longer public name addressable, and expand it if the types diverge.
+        if module == 'harnest.evals' and name == 'EvaluationEvent' and 'Event' in names and value is loaded.Event:
+            lines += ['## EvaluationEvent', '', 'Alias of [`Event`](#event).', '']
+            continue
+        lines += symbol_blocks(module, name, value)
     for name, (owner, class_name) in NESTED_APIS.get(module, {}).items():
         value = getattr(importlib.import_module(owner), class_name)
         # A named sandbox lookup returns a handle; documenting that type avoids

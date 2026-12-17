@@ -84,6 +84,19 @@ class ReferenceTests(unittest.TestCase):
         self.assertIn('`location` | `str`', table)
         self.assertNotIn('Annotated', table)
 
+    def test_online_reference_emphasizes_public_helpers(self):
+        """Keep the decision contract and both event names without duplicate examples."""
+        from harnest import evals
+
+        page = self.api['module_page']('harnest.evals', list(evals.__all__))
+
+        self.assertIn('## EvaluationEvent', page)
+        self.assertIn('Alias of [`Event`](#event)', page)
+        self.assertIn('### Event.sample', page)
+        self.assertNotIn('### EvaluationEvent.sample', page)
+        self.assertIn('### EvaluationDecision.evaluate', page)
+        self.assertNotIn('from harnest.evals import EvaluationDecision', page)
+
     def test_examples_distinguish_factory_decorator_and_callable(self):
         class Client:
             @classmethod

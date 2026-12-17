@@ -28,3 +28,135 @@ framework_durable_call:
 is_durable_tool:
   params:
     value: The function to check.
+
+tool:
+  params:
+    function: Async tool function with a docstring or explicit description.
+    journal: Record successful results for replay.
+    description: Description the model sees. Defaults to the docstring.
+    output_schema: Pydantic model that validates the result.
+    permission: Permission name required under an Agent Runtime Principal.
+  example: |
+    from harnest import durable
+
+    @durable.tool
+    async def lookup_ticket(ticket_id: str) -> str:
+        """Return the current ticket summary."""
+        ...
+
+task:
+  params:
+    function: Task with a docstring and JSON-safe arguments and results.
+    queue: Queue name, 1–64 characters, starting with a letter. Set it here, not on `.defer()`.
+    max_retries: Retries after a failed run, from 0 to 100.
+    timeout: Maximum duration of each attempt in seconds or as a timedelta.
+    concurrency_key: Group name shared by tasks in the same application.
+    concurrency_limit: Maximum simultaneous attempts in the group.
+    rate_limit: Starts per second or a pair of starts and window length in seconds.
+    priority: Higher values get first choice of free slots.
+  example: |
+    from harnest import durable
+
+    @durable.task(queue="reports", max_retries=3)
+    async def build_report(account_id: str) -> dict:
+        """Build one account report."""
+        return {"account_id": account_id}
+
+cron:
+  params:
+    schedule: Five-field UTC cron expression. Omit for user-created schedules.
+    arguments: JSON-safe keyword arguments for every occurrence.
+    timezone: Only `"UTC"` is supported.
+    queue: Queue name for the generated task.
+    max_retries: Retries for one occurrence, from 0 to 100.
+  example: |
+    from harnest import durable
+
+    @durable.cron("0 9 * * 1-5")
+    async def daily_report() -> None:
+        """Build the weekday report."""
+        ...
+
+Agent:
+  fields:
+    journal_tools: Record successful tool results during this run.
+    journal_models: Record model responses during this run.
+    retention: Keep completed records for a positive duration in seconds, minutes, hours or days.
+    max_attempts: Maximum crash recovery attempts. Zero disables retries.
+    lease_seconds: Positive lease duration before another worker can claim abandoned work.
+    name: Name of the agent.
+    model: Model the agent calls, for example `LiteLLMModel("openai/your-model")`.
+    instruction: System instruction. Use `instruction_file(__file__)` to load it from a file.
+    description: Short description of what the agent does.
+    tools: Agent Tools. Usually discovered from `tools/`, so you rarely set this.
+    subagents: SubAgents. Usually discovered from the filesystem.
+    mcp: MCP clients whose tools the agent can use.
+    input_schema: Pydantic model that validates request `input`.
+    output_schema: Pydantic model for structured output, returned as `result`.
+    history: '`"session"` (default) keeps earlier turns; `"turn"` isolates each invocation.'
+    output_key: ADK only. Session state key that stores the agent's final reply. LangGraph agents reject it.
+    generate_content_config: ADK generation settings, as an ADK config or mapping. Artifact compilation warns and ignores
+      this field for frameworks without generation-config support, including LangGraph.
+    sandboxes: Names of the sandboxes this agent may use, such as `["python"]`.
+    token_policy: Token budget and reporting policy for this agent. Child agents need their own.
+    skill_selection: Selects which Agent Skills to load for each turn.
+  example: |
+    from harnest import durable
+    from harnest.model import LiteLLMModel
+
+    root_agent = durable.Agent(name="support", model=LiteLLMModel("openai/your-model"))
+
+Graph:
+  fields:
+    journal_tools: Record successful tool results during this run.
+    journal_models: Record model responses during this run.
+    retention: Keep completed records for a positive duration in seconds, minutes, hours or days.
+    max_attempts: Maximum crash recovery attempts. Zero disables retries.
+    lease_seconds: Positive lease duration before another worker can claim abandoned work.
+    name: Graph name. A valid Python identifier other than `user`.
+    nodes: Map of node name to node (callable, agent, nested graph, `Join()`, or agent name).
+    edges: Edges between node names, starting from `Edge(START, ...)`.
+    description: Short description of the graph.
+    output_schema: Pydantic model that validates the final output.
+    max_concurrency: Maximum nodes that run at the same time. `None` uses the framework's default.
+  example: |
+    from harnest.graph import START, Edge
+    from harnest import durable
+
+    root_agent = durable.Graph(
+        name="support_flow",
+        nodes={"respond": "responder"},
+        edges=(Edge(START, "respond"),),
+    )
+
+Agent.advanced:
+  example: |
+    from harnest import durable
+    from harnest.lib.workflow import builder
+
+    root_agent = durable.Agent.advanced(builder.compile())
+
+step:
+  example: |
+    from harnest import durable
+    from harnest.lib.orders import lookup_order
+
+    order = await durable.step("lookup", lookup_order, order_id)
+
+sleep:
+  example: |
+    from harnest import durable
+
+    await durable.sleep(60)
+
+wait_for_signal:
+  example: |
+    from harnest import durable
+
+    payment = await durable.wait_for_signal("paid", timeout=300)
+
+signal:
+  example: |
+    from harnest import durable
+
+    accepted = await durable.signal(run_id, "paid", {"invoice_id": invoice_id})

@@ -5,7 +5,7 @@ sidebarTitle: "Storage overview"
 description: "Choose storage authorities for committed sessions, in-progress checkpoints, media, and application data."
 ---
 
-Choose a session store for committed conversations and a [durability provider](/harnest/runtime/task-storage) for in-progress work. Harnest uses memory for durability by default. To [recover after a restart](/harnest/runtime/durable-execution), persist both roles. They can share a backend.
+Choose a session store for committed conversations and a [durability provider](/harnest/runtime/task-storage) for in-progress work. Use `durable.Agent` or `durable.Graph` for run checkpoints. To [recover after a restart](/harnest/runtime/durable-execution), persist both roles. They can share a backend.
 
 | Role | Holds | Agent access | Guide |
 |---|---|---|---|
@@ -13,67 +13,41 @@ Choose a session store for committed conversations and a [durability provider](/
 | Checkpoints | Active run state, framework snapshots, pending writes, and resumable waits | Framework-owned | [Checkpoints](/harnest/runtime/checkpoints) |
 | Recorded steps and signals | Completed step results, timers and named waits | [`harnest.durable`](/harnest/reference/api/durable) | [Durable execution](/harnest/runtime/durable-execution) |
 | Learned skills (Beta) | Workflow evidence, drafts, decisions and versions | Approved skills through `context.skills` | [Dynamic skill creation](/harnest/build/agent-skills/learning) |
-| Tasks and cron | Queued work, results, leases, and recurring schedules | [`harnest.task`](/harnest/reference/api/task) / [`harnest.cron`](/harnest/reference/api/cron) | [Task and cron storage](/harnest/runtime/task-storage) |
+| Tasks and cron | Queued work, results, leases, and recurring schedules | [`harnest.task`](/harnest/reference/api/task) / [`harnest.cron`](/harnest/reference/api/cron) | [Durability providers](/harnest/runtime/task-storage) |
 | Named assets | Session-owned media bytes | [`context.assets("name")`](/harnest/reference/api/context#scopedassets) | [Store and retrieve media](/harnest/build/models-and-libraries/store-and-retrieve-media) |
 | Named custom storage | Domain repositories | [`context.storage("name")`](/harnest/reference/api/context#storagecontext) | [Sessions and application storage](/harnest/runtime/session-storage#register-a-domain-repository) |
 
 ## Reuse a backend without merging roles
 
-Put a shared connection in `lib/`, then declare each responsibility in its own extension file:
+For a single factory, [stack both storage decorators](/harnest/runtime/task-storage#share-a-python-provider). If you keep separate factories, return the same instance from both.
 
-<Steps>
-  <Step title="lib/state.py">
-    ```python
-    import os
+```python lib/state.py
+import os
 
-    from harnest.store import PostgresStore
+from harnest.store import PostgresStore
 
-    state = PostgresStore(os.environ["DATABASE_URL"])
-    ```
-  </Step>
-  <Step title="lifecycle/sessions.py">
-    ```python
-    from harnest.lib.state import state
-    from harnest import lifecycle
+state = PostgresStore(os.environ["DATABASE_URL"])
+```
 
-    @lifecycle.storage.sessions
-    def sessions():
-        """Provide committed session and conversation storage."""
+```python lifecycle/storage.py
+from harnest import lifecycle
+from harnest.lib.state import state
 
-        return state
-    ```
-  </Step>
-  <Step title="lifecycle/checkpoints.py">
-    ```python
-    from harnest.lib.state import state
-    from harnest import lifecycle
+@lifecycle.storage.sessions
+def sessions():
+    return state
 
-    @lifecycle.storage.durability
-    def checkpoints():
-        """Provide private in-progress execution storage."""
-
-        return state
-    ```
-  </Step>
-</Steps>
-
-Harnest starts the shared object once and closes it once. Separate factories make ownership visible even when the physical backend is the same. If one small factory intentionally owns both roles, you can stack the two decorators.
+@lifecycle.storage.durability
+def checkpoints():
+    return state
+```
 
 ## Choose a backend
 
 | Store | Best for | Limitation |
 |---|---|---|
 | [`MemoryStore`](/harnest/reference/api/store#memorystore) | Local development and tests | Process-local and lost on restart |
-| SQLite (`spec.durability.store: sqlite`) | Persistent execution on one host | Configure committed session storage separately |
+| SQLite (`SQLiteDurabilityStore(path)`) | Persistent execution on one host | Configure committed session storage separately |
 | [`PostgresStore`](/harnest/reference/api/store#postgresstore) | Durable sessions, checkpoints, and continuations | Requires PostgreSQL |
 | [`RedisStore`](/harnest/reference/api/store#redisstore) | Distributed sessions and expiring checkpoints | Durability depends on Redis configuration |
 | Custom store | Existing infrastructure | You own schema, migration, and durability |
-
-<CardGroup cols={2}>
-  <Card title="Sessions and application storage" icon="messages" href="/harnest/runtime/session-storage">
-    Configure conversation state, `context.session`, assets, and domain repositories.
-  </Card>
-  <Card title="Checkpoints" icon="clock-rotate-left" href="/harnest/runtime/checkpoints">
-    Configure active-run recovery, framework adapters, and replica safety.
-  </Card>
-</CardGroup>

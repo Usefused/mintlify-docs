@@ -7,25 +7,33 @@ description: "Author validated static conversations, expected behavior, session 
 
 An eval set groups related cases using ADK’s `EvalSet` schema for either framework. Harnest validates these files during compilation.
 
-Custom questions do not require a custom Python metric. Use this page to author cases with built-in scoring, or follow [Create custom evals](/harnest/build/evaluations/create-custom-evals) when you need to implement your own scoring rule.
-
 ## Add an evaluation
 
-```bash
-harnest add eval answer-quality --i
-```
+Run from the agent folder or pass `--project PATH`. Use `harnest add eval answer-quality -i` to compare scoring backends.
 
-Choose from 13 built-in metrics or a custom scorer. The picker labels each scoring backend: local comparison, LLM judge, or Vertex evaluation service. `-i` and `--interactive` also work.
+<Tabs>
+  <Tab title="Shared criteria">
+    ```bash
+    harnest add eval answer-quality
+    ```
 
-```bash
-harnest add eval answer-quality                              # response text similarity
-harnest add eval tool-routing --metric tool_trajectory_avg_score
-harnest add eval company-quality --metric custom             # Python stub only
-```
+    Adds missing criteria to `tests/evals/test_config.json` and preserves existing thresholds.
+  </Tab>
+  <Tab title="Per-set criteria">
+    ```bash
+    harnest add eval tool-routing --metric tool_trajectory_avg_score --scoped
+    ```
 
-Built-ins create `tests/evals/<name>.evalset.json` and add missing criteria to the shared `tests/evals/test_config.json`. Existing criteria and settings are preserved; shared criteria apply to sets without a configuration of their own. Edit the sample cases, thresholds, and rubrics before running `harnest test . --evals`. Scaffolding does not install dependencies or call a model.
+    Keeps tool scoring in `tool_routing.test_config.json` for this set alone.
+  </Tab>
+  <Tab title="Custom metric">
+    ```bash
+    harnest add eval company-quality --metric custom
+    ```
 
-Custom scoring creates only `lib/<name>.py`; implement it and [register the metric](/harnest/build/evaluations/custom-metrics#harnest-scoring-helper). Names use underscores in generated files. Use `--project PATH` when running outside the agent folder.
+    Implement `lib/company_quality.py` and [register the scorer](/harnest/build/evaluations/custom-metrics#register-the-function) in an existing suite.
+  </Tab>
+</Tabs>
 
 ## Save a Playground conversation
 
@@ -35,8 +43,9 @@ After a chat turn in local `harnest serve`, select **Save as eval**, choose an e
 
 ```text AGENT_DIR/tests/evals/
 tests/evals/
-├── answer-quality.evalset.json
-├── tool-routing.evalset.json
+├── answer_quality.evalset.json
+├── tool_routing.evalset.json
+├── tool_routing.test_config.json
 └── test_config.json
 ```
 
@@ -106,16 +115,7 @@ A static case replays each authored `userContent` and records the actual agent r
 }
 ```
 
-Both turns run in one session: “it” in the second prompt refers to Paris in the first. Keep the default `history="session"` for this test. See [Agents and graphs](/harnest/build/agents-and-graphs).
-
-The expected behavior is explicit per turn:
-
-| Turn | Expected response | Expected tool behavior |
-|---:|---|---|
-| 1 | Names Paris, France, and the verified landmark | Calls `get_city_fact(city="Paris")` once |
-| 2 | Resolves “it” from history and answers France | Makes no tool call |
-
-Inspect per-turn content, tool events, and session evidence in [Run and inspect evaluation results](/harnest/reference/api/evals#case-diagnostics).
+Keep [`history="session"`](/harnest/build/agents-and-graphs) so the second turn can refer to Paris. Inspect [per-turn evidence](/harnest/reference/api/evals#case-diagnostics) to check the tool calls.
 
 ### Case fields
 
@@ -144,71 +144,58 @@ Scoring excludes provider-marked reasoning and retains visible text and tool eve
 
 ## Score sets independently
 
-To score `tool_calls.evalset.json` only on tool use, create a configuration with the same set name:
+The CLI and Playground use `tool_routing.test_config.json` in place of the shared configuration for every case in `tool_routing.evalset.json`. Split cases into separate sets when they need different criteria.
 
-```json tests/evals/tool_calls.test_config.json
+```json tests/evals/tool_routing.test_config.json
 {
   "criteria": {"tool_trajectory_avg_score": 1.0}
 }
 ```
 
-The CLI and Playground use this entire configuration for the matching set. Other sets use the shared `tests/evals/test_config.json` unless they have a configuration of their own. All cases in a set use the same criteria. Split cases into different sets when they need different scoring.
-
 Use `response_match_score` when the wording of a reference answer matters. A longer, semantically correct answer can score poorly on text overlap. For open-ended answers, use a rubric or a judge metric from the [metrics reference](/harnest/build/evaluations/metrics).
 
 ## Configure criteria
 
-Every key under `criteria` names a built-in or custom metric. A numeric value is a threshold. Metrics with judge, rubric, hallucination, simulation, or trajectory options use an object containing `threshold` and their additional fields.
+Use a number for a threshold or an object for additional metric options. If the set has neither a shared nor a per-set configuration, ADK applies its defaults.
 
-```json tests/evals/test_config.json
-{
-  "criteria": {
-    "tool_trajectory_avg_score": {
-      "threshold": 1.0,
-      "matchType": "IN_ORDER"
-    },
-    "response_match_score": 0.8,
-    "final_response_match_v2": {
-      "threshold": 0.8,
-      "judgeModelOptions": {
-        "numSamples": 3,
-        "parallelismLimit": 1
+<Tabs>
+  <Tab title="Configured">
+    ```json tests/evals/test_config.json
+    {
+      "criteria": {
+        "tool_trajectory_avg_score": {
+          "threshold": 1.0,
+          "matchType": "IN_ORDER"
+        },
+        "response_match_score": 0.8,
+        "final_response_match_v2": {
+          "threshold": 0.8,
+          "judgeModelOptions": {
+            "numSamples": 3,
+            "parallelismLimit": 1
+          }
+        }
       }
     }
-  }
-}
-```
+    ```
+  </Tab>
+  <Tab title="ADK defaults">
+    ```json
+    {
+      "criteria": {
+        "tool_trajectory_avg_score": 1.0,
+        "response_match_score": 0.8
+      }
+    }
+    ```
+  </Tab>
+</Tabs>
 
-If neither configuration exists for a set, ADK uses these default criteria:
-
-```json
-{
-  "criteria": {
-    "tool_trajectory_avg_score": 1.0,
-    "response_match_score": 0.8
-  }
-}
-```
-
-<Warning>
-  A threshold is a pass boundary, not a target shown only in reports. A metric passes when its score is greater than or equal to its threshold. A failed metric makes its case and the command fail.
-</Warning>
+A score below its threshold fails the case and the command.
 
 ## Choose tool trajectory behavior
 
-The trajectory policy affects only `tool_trajectory_avg_score`, preserving its threshold.
-
-| Policy | Effective ADK match type | Behavior |
-|---|---|---|
-| `business` | `IN_ORDER` | Every expected call and argument must occur in order. Extra discovery or helper calls are allowed. |
-| `strict` | `EXACT` | Actual and expected calls, order, and arguments must match exactly. |
-
-```bash
-harnest test AGENT_DIR --evals
-harnest test AGENT_DIR --evals --eval-trajectory strict
-```
-
-The CLI selection replaces an authored `matchType` for this metric. Use separate business and strict CI lanes when you need both behavioral confidence and exact orchestration.
+The [CLI trajectory policy](/harnest/build/evaluations/run-and-inspect-results#select-the-trajectory-policy) overrides `matchType` for `tool_trajectory_avg_score` and preserves its threshold. Use `business` for ordered calls with extra helpers or `strict` for an exact match.
 
 ## Add rubrics
 
