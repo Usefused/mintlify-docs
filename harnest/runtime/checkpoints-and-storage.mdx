@@ -5,7 +5,7 @@ sidebarTitle: "Overview"
 description: "Decide what your agent remembers, and where it is kept."
 ---
 
-A model forgets everything after each call. Whatever your agent seems to remember comes from storage. Harnest splits this into a few kinds, because they live for different lengths of time and belong to different people.
+A model forgets everything after each call. Whatever your agent seems to remember comes from storage. Harnest separates storage into distinct kinds because each piece of data lives for a different length of time and belongs to a different owner.
 
 | Kind | Example | Lives for | Guide |
 |---|---|---|---|
@@ -16,97 +16,99 @@ A model forgets everything after each call. Whatever your agent seems to remembe
 | **Work in progress** | A tool waiting for approval | Until the run ends | [Durable execution](/harnest/runtime/durable-execution) |
 | **Your own data** | Orders, customers, tickets | You decide | [Custom stores](/harnest/runtime/session-storage#register-a-domain-repository) |
 
-A new project keeps conversations in memory. That is fine while you build, but everything disappears when the server stops. Choose a database before real users arrive.
+A new project uses Harnest's built-in in-memory store with zero external dependencies. That is fine while you build, but everything disappears when the server stops. Choose SQLite for a single server, or wire an opt-in Go store module such as PostgreSQL or Redis before real users arrive.
 
-## Use one database for everything
+## Configure persistent storage
 
-Most teams only need this. One PostgreSQL database holds conversations, unfinished work, and memories.
+Most single-node deployments use built-in SQLite. For multi-replica production services, import the opt-in `sdk/go/stores/postgres` module and register it in your Go app entrypoint. Harnest keeps database drivers out of the default CLI binary so local installs stay compact.
 
 <CodeGroup>
 
-```python lifecycle/storage.py
-import os
+```go main.go
+package main
 
-from harnest import lifecycle
-from harnest.store import PostgresStore
+import (
+	"context"
+	"log"
+	"os"
 
-@lifecycle.storage.sessions
-@lifecycle.storage.durability
-def storage():
-    """Keep conversations and unfinished work in PostgreSQL."""
-    return PostgresStore(os.environ["DATABASE_URL"])
+	"github.com/usefused/harnest/sdk/go/harnest"
+	"github.com/usefused/harnest/sdk/go/stores/postgres"
+)
+
+func main() {
+	ctx := context.Background()
+	store, err := postgres.New(ctx, postgres.Config{
+		DSN:          os.Getenv("DATABASE_URL"),
+		TablePrefix:  "support_",
+		CreateSchema: true,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer store.Close(ctx)
+
+	harnest.RegisterSessionStore(store, "risk_tier", "plan")
+	// Register a MemoryStore and DurabilityStore implementation here when needed.
+}
 ```
 
-```python lifecycle/memory.py
-import os
+```typescript tools/choose_language.ts
+import { s, tool } from "@harnest/unit";
 
-from harnest import lifecycle
-from harnest_postgres import PostgresMemoryStore
-
-@lifecycle.storage.memory
-def memory():
-    """Keep long-term memories in the same database."""
-    return PostgresMemoryStore(os.environ["DATABASE_URL"])
+export default tool({
+  description: "Save the language the customer wants us to use from now on.",
+  input: {
+    language: s.string().describe("Preferred reply language, such as French."),
+  },
+  async run(ctx, { language }) {
+    await ctx.memory.store("preferences", "language", language);
+    await ctx.state.set("language", language);
+    return { saved: language };
+  },
+});
 ```
 
-```python Use it in a tool
-from harnest import context
-from harnest.agent import tool
+```python tools/choose_language.py
+from unit import UnitContext, tool
 
-@tool
-async def choose_language(language: str) -> dict:
-    """Save the language the customer wants us to use from now on."""
-    await context.memory.put(key="language", content=language)
-    await context.session.set("language", language)
+
+@tool(description="Save the language the customer wants us to use from now on.")
+async def choose_language(ctx: UnitContext, language: str) -> dict:
+    await ctx.memory.store("preferences", "language", language)
+    await ctx.state.set("language", language)
     return {"saved": language}
 ```
 
 </CodeGroup>
 
-Harnest opens the connections when the server starts and closes them when it stops. It creates its own tables on first start.
+In Go, `postgres.New` connects using `pgx/v5`, validates `TablePrefix` as a safe SQL identifier (defaulting to `harnest_`), and creates the `sessions` and `journal` tables automatically when `CreateSchema` is `true`.
 
 ## Choose a database
 
 | Store | Choose it when | Keep in mind |
 |---|---|---|
-| [`MemoryStore`](/harnest/reference/api/store#memorystore) | You are building or testing | A restart deletes everything |
-| [`SQLiteDurabilityStore`](/harnest/reference/api/durability#sqlitedurabilitystore) | You run one server and need durable work | It does not hold conversations |
-| [`PostgresStore`](/harnest/reference/api/store#postgresstore) | You want one reliable default | You run PostgreSQL |
-| [`RedisStore`](/harnest/reference/api/store#redisstore) | You already run Redis with persistence | Without persistence, Redis loses data on restart |
-| Your own | Your company requires another database | You write and test the store |
+| Built-in in-memory | You are building or running tests | Zero dependencies; a restart deletes everything |
+| Built-in SQLite | You run one server and want local persistence | Zero external dependencies; single-server only |
+| [PostgreSQL (`sdk/go/stores/postgres`)](/harnest/reference/api/go-sdk) | You want durable multi-replica storage | Opt-in Go module implementing `harnest.SessionStore` with `pgx/v5` |
+| [Redis (`sdk/go/stores/redis`)](/harnest/reference/api/go-sdk) | You already run Redis with persistence | Opt-in Go module implementing `harnest.SessionStore` with `go-redis/v9` |
+| Custom Go interface | Your company requires another database | Implement `harnest.SessionStore`, `MemoryStore`, `AssetStore`, or `DurabilityStore` |
 
-## Reuse a backend without merging roles
+## Registering multiple store roles
 
-Stack both decorators on one function, as above. If you prefer separate functions, return the same object from both, so the application does not open two pools.
+Each storage concern has its own registration call on `harnest.Registry` (or `harnest.DefaultRegistry()`):
 
-<CodeGroup>
+- `harnest.RegisterSessionStore(store, protectedStateKeys...)` for conversations, session state, and durable tool journals.
+- `harnest.RegisterMemoryStore(store)` for scoped long-term key-value memories.
+- `harnest.RegisterAssetStore(store)` for binary and media uploads.
+- `harnest.RegisterDurabilityStore(store)` for run statuses, continuation waits, leases, and A2A tasks.
+- `harnest.RegisterCustomStore(name, store)` for your own application databases and repositories.
 
-```python lib/state.py
-import os
-
-from harnest.store import PostgresStore
-
-state = PostgresStore(os.environ["DATABASE_URL"])
-```
-
-```python lifecycle/storage.py
-from harnest import lifecycle
-from harnest.lib.state import state
-
-@lifecycle.storage.sessions
-def sessions():
-    return state
-
-@lifecycle.storage.durability
-def checkpoints():
-    return state
-```
-
-</CodeGroup>
+If you manage a shared database pool across roles, register the pool with `harnest.RegisterResource(name, res)` so Harnest calls `Start(ctx)` before serving traffic and `Close(ctx)` during graceful shutdown.
 
 ## Who can see the data
 
-Every read and write includes the signed-in user. One user cannot open another user's conversation or memories, even with the right ID. This depends on [authentication](/harnest/runtime/authentication-and-credentials). Without it, all callers share one anonymous user.
+Every read and write includes the signed-in caller identity. One user cannot open another user's conversation or memories, even with the right ID. This depends on [authentication](/harnest/runtime/authentication-and-credentials). Without it, all callers share one anonymous user.
 
 ## Next steps
 

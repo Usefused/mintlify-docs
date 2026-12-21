@@ -2,22 +2,18 @@
 icon: "microchip"
 title: "Configure a model"
 sidebarTitle: "Configure a model"
-description: "Connect your agent to a model: a hosted one, one behind a company gateway, or one on your own computer."
+description: "Connect your agent to OpenAI-compatible gateways, Bedrock, Vertex AI, Azure OpenAI, local models, or custom providers."
 ---
 
-A new Harnest agent does not have a model yet. You choose one by giving its name, its address, and, if needed, a key.
+A Harnest agent reads its model configuration from `config.yaml` (in zero-code projects) or from `agent.go` (in Go-authored projects). By default, Harnest speaks the OpenAI-compatible API format, which works with hosted providers, internal gateways, and local runners like Ollama.
 
-By default, Harnest talks to models in the OpenAI format. Most providers and gateways understand it, and so do tools for running models on your own computer, such as Ollama. You can also use a provider's own format.
-
-## Connect a model
-
-The agent reads three settings:
+## Connect a model with environment variables
 
 <CodeGroup>
 
 ```bash OpenAI
 export OPENAI_BASE_URL=https://api.openai.com/v1
-export OPENAI_MODEL=your-model
+export OPENAI_MODEL=gpt-5-mini
 export OPENAI_API_KEY=your-key
 harnest serve .
 ```
@@ -29,115 +25,96 @@ export OPENAI_API_KEY=your-key
 harnest serve .
 ```
 
-```bash Ollama on your computer
+```bash Ollama (local)
 export OPENAI_BASE_URL=http://localhost:11434/v1
 export OPENAI_MODEL=qwen3
 harnest serve .
 ```
 
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-)
+```go agent.go
+root := harnest.NewAgent(harnest.AgentConfig{
+	Name:  "support",
+	Model: harnest.FromOpenAIEnvironment(),
+})
 ```
 
 </CodeGroup>
 
-| Setting | What it is |
+| Variable | Purpose |
 |---|---|
-| `OPENAI_MODEL` | The name of the model, exactly as your provider writes it |
-| `OPENAI_BASE_URL` | The address, with the version at the end. This is usually `/v1` |
-| `OPENAI_API_KEY` | The key. Leave it out if the model does not need one |
+| `OPENAI_MODEL` | Exact model identifier expected by the provider |
+| `OPENAI_BASE_URL` | Endpoint base URL (typically ending in `/v1`) |
+| `OPENAI_API_KEY` | API key (omit if your local endpoint requires no key) |
 
-If the agent has tools, choose a model that can call tools. Not all small models can.
+Compiling and running unit tests do not call the model, so both work before you set an API key.
 
-Compiling and unit tests do not call the model, so you can do both before you have a key.
+## Configure in `config.yaml`
 
-## Put the settings in the project
-
-The name and the address are not secret. Write them in `config.yaml`, so that your colleagues do not have to set them:
+Non-secret defaults belong in `config.yaml` so everyone on your team shares the same setup:
 
 ```yaml config.yaml
 spec:
+  model:
+    provider: openai
+    name: gpt-5-mini
   environment:
-    OPENAI_MODEL: your-model
     OPENAI_BASE_URL: https://models.example.com/v1
 ```
 
-Values in `config.yaml` win over the ones in your terminal. There is one exception: the example values that a new project contains. If you did not change them, your terminal wins.
-
 <Warning>
-  Never write a key in `config.yaml`, in the agent's code, or in an evaluation file. They are copied into the deployed agent and into Git. Harnest does not read `.env` files.
+  Never put API keys in `config.yaml` or source code. Pass secrets as environment variables or via a credential provider at runtime. Harnest does not read `.env` files automatically.
 </Warning>
 
-For a deployment, refer to the key in your secret store. The [deployment](/harnest/reference/deployment-configuration) fills it in:
+## Configure providers in Go
 
-```yaml config.yaml
-spec:
-  secrets:
-    - environmentVariable: OPENAI_API_KEY
-      secretRef: projects/example/secrets/model-api-key/latest
-```
+In Go-authored projects (`--lang go`), use `github.com/usefused/harnest/sdk/go/harnest`:
 
-## Use another provider
+<Tabs>
+  <Tab title="Custom endpoint">
+    ```go agent.go
+    model := harnest.NewModel(harnest.ModelConfig{
+    	Provider:   "openai",
+    	Model:      "team/your-model",
+    	BaseURL:    "https://models.example.com/v1",
+    	APIKeyEnv:  "SUPPORT_MODEL_KEY",
+    	MaxOutputTokens: harnest.Int(2048),
+    })
+    ```
+  </Tab>
+  <Tab title="Cloud providers">
+    ```go agent.go
+    bedrock := harnest.BedrockModel("anthropic.claude-sonnet-4-20250514-v1:0")
+    vertex := harnest.VertexModel("gemini-2.5-pro")
+    azure := harnest.AzureOpenAIModel("my-gpt-deployment")
+    ```
+  </Tab>
+  <Tab title="Custom provider & lifecycle">
+    Implement `harnest.ModelLifecycle` (embedding `BaseModelLifecycle` to override only `CreateTransport`, `BeforeRequest`, `AfterResponse`, `OnError`, or `Close`) to attach custom TLS, headers, or observability hooks. Register entirely custom backends with `harnest.RegisterModelProvider(name, provider)`.
+  </Tab>
+</Tabs>
 
-`LiteLLMModel` supports many providers through [LiteLLM](https://docs.litellm.ai/docs/providers). Write `provider/model`, and set the provider's own key:
+## Defer resolution during offline compilation
 
-<CodeGroup>
+When your gateway URL or API key only exists at runtime, wrap construction in `harnest.NewDeferredModel`:
 
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel("anthropic/claude-sonnet-5-5"),
+```go agent.go
+deferred := harnest.NewDeferredModel(
+	harnest.ModelConfig{Provider: "openai", Model: "placeholder"},
+	func() (*harnest.Model, error) {
+		return harnest.FromOpenAIEnvironment(), nil
+	},
 )
 ```
 
-```bash Terminal
-export ANTHROPIC_API_KEY=your-key
-```
+During offline compilation, `harnest.IsCompiling()` returns `true`, so Harnest never reaches out to a provider or reads ambient credentials while building your binary.
 
-</CodeGroup>
+## Troubleshooting
 
-To set everything in code, for example when two agents in one project use different gateways:
-
-```python agent.py
-import os
-
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel(
-        "openai/team/your-model",
-        api_base="https://models.example.com/v1",
-        api_key=os.getenv("SUPPORT_MODEL_KEY"),
-    ),
-)
-```
-
-`openai/` means "use the OpenAI format". What follows is the name that the gateway expects. `from_openai_environment()` adds this prefix for you.
-
-## Models for evaluations
-
-[Evaluations](/harnest/build/evaluations) can use more models: one that judges the answers, and one that plays the user. If you do not name them, they use `OPENAI_MODEL`.
-
-If you name another one, such as `openai/my-judge-model`, Harnest looks at your agent's connections. If one of them goes to the same provider, it is reused, with its address, its key, and its certificates. If there are two that could fit, Harnest stops with an "ambiguous" error. Give the evaluation the full name of a model that your agent uses, or remove one of the two.
-
-A model of another provider needs that provider's key. `OPENAI_API_KEY` does not work for Google's evaluation service. See [Google's evaluation service](/harnest/build/evaluations/metrics#use-googles-evaluation-service).
-
-## When it does not work
-
-| What you see | What to check |
+| Symptom | What to check |
 |---|---|
-| A connection error | Can the computer that runs Harnest reach the address? Inside a container, `localhost` is the container itself |
-| `404` | Does the address end in `/v1`? Is the model's name right? |
-| `401` | Is `OPENAI_API_KEY` set in the terminal where you run Harnest? Without it, Harnest sends the word `not-required` |
-| The agent never uses its tools | Can the model call tools? |
+| Connection refused / timeout | Can the host or container reach `OPENAI_BASE_URL`? Remember `localhost` inside a container refers to the container itself. |
+| `404 Not Found` | Does `OPENAI_BASE_URL` end in `/v1`? Does the model name match your provider? |
+| `401 Unauthorized` | Is the API key exported in the shell or runtime environment? |
+| Agent never invokes tools | Confirm the chosen model supports tool calling. |
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk) for every `ModelConfig` field and lifecycle hook.

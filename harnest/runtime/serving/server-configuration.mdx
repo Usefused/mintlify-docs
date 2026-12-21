@@ -5,10 +5,11 @@ sidebarTitle: "Configure the server"
 description: "Change the port, the limits, and which parts of the API are on."
 ---
 
-Without any settings, the server listens on `127.0.0.1:1907`. Only your own computer can reach it. That is right while you build. Before you deploy, you usually change a few things.
+By default, the server listens on `127.0.0.1:1907` so only your local machine can reach it. Before deploying, adjust binding, concurrency limits, timeouts, and enabled protocol surfaces in `config.yaml`, `server.yaml`, or Go code.
+
+<CodeGroup>
 
 ```yaml config.yaml
-# Below apiVersion, kind, metadata, and spec:
 server:
   live: true
   http:
@@ -21,59 +22,78 @@ server:
     maxRequestBytes: 10MiB
 ```
 
-Write only what you want to change. For all settings and their defaults, see the [reference](/harnest/reference/server-configuration).
+```go lifecycle/server.go
+package lifecycle
 
-| This example | |
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+func RegisterServer(reg *harnest.Registry) {
+	reg.RegisterServerConfig(harnest.ServerConfig{
+		A2A:                   true,
+		AGUI:                  true,
+		Live:                  true,
+		OpenAPI:               true,
+		Host:                  "0.0.0.0",
+		Port:                  1907,
+		AllowRemote:           true,
+		MaxRequestBytes:       10 << 20,
+		MaxConcurrentRequests: 50,
+		RequestTimeoutSeconds: 600,
+		AgentPrincipal:        "required",
+		Feedback:              true,
+	})
+}
+```
+
+</CodeGroup>
+
+| Setting | Purpose |
 |---|---|
-| `live` | Turns on the [WebSocket](/harnest/runtime/serving/neutral-api#keep-one-connection-open) at `/live` |
-| `host`, `allowRemote` | Other computers can connect. You need both, so that it does not happen by accident |
-| `port: ${PORT}` | The value comes from an environment variable when the server starts |
-| `requestTimeoutSeconds` | An answer may take ten minutes |
-| `maxConcurrentRequests` | 50 requests at the same time. The next one gets `503` |
-| `maxRequestBytes` | A request may have 10 MB, for example with a photo |
+| `live` | Enables the [WebSocket](/harnest/runtime/serving/neutral-api#keep-one-connection-open) endpoint at `/live`. |
+| `host`, `allowRemote` | Allows remote connections. Both must be set so exposure is intentional. |
+| `port` | Listening port (supports `${PORT}` environment variable interpolation in YAML). |
+| `requestTimeoutSeconds` | Maximum duration for one request. |
+| `maxConcurrentRequests` | Concurrent request cap per replica; excess requests receive `503`. |
+| `maxRequestBytes` | Maximum accepted request body size (for example uploaded media). |
+| `agentPrincipal` | Set to `"required"` to reject requests missing an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals). |
 
 <Warning>
-  `allowRemote: true` opens the door. It does not add a lock. Set up [sign-in](/harnest/runtime/authentication-and-credentials) and HTTPS before others can reach the server.
+  `allowRemote: true` exposes the network listener; it does not add authentication. Always configure [authentication](/harnest/runtime/authentication-and-credentials) and HTTPS before accepting external traffic.
 </Warning>
 
-## How many requests at once?
+## Enable WebSockets, AG-UI, and OpenAPI
 
-The limit protects the server, your database, and your account with the model provider. Most of the time, an agent waits for the model, so one server can handle many requests. Start low, test with real questions, and raise it while answers stay fast.
+- Set `live: true` to serve `/live` WebSockets on the same port (`wss://` behind HTTPS).
+- AG-UI is enabled by default; set `agui: false` to disable it.
+- Set `openapi: false` to hide `/docs`, `/redoc`, and `/openapi.json` without disabling API routes.
 
-This is for each server. If one is not enough, run [more of them](/harnest/runtime/serving/production). It is not a limit per user or per minute.
+## TLS and CORS
 
-## Enable WebSockets
-
-Set `live: true`. The WebSocket uses the same address and port as everything else. Behind HTTPS, clients use `wss://`.
-
-AG-UI is on by default. To turn it off, set `agui: false`.
-
-## Hide API documentation
+In Go, configure `ServerConfig.TLS` (`*harnest.ServerTLSConfig`) and `ServerConfig.CORS` (`*harnest.ServerCORSConfig`). In `config.yaml`:
 
 ```yaml config.yaml
 server:
-  openapi: false
+  tls:
+    certFile: ${AGENT_TLS_CERT}
+    keyFile: ${AGENT_TLS_KEY}
+    caCerts: ${AGENT_TLS_CA}
+    clientAuth: required
 ```
 
-This removes `/docs`, `/redoc`, and `/openapi.json`. The API still works. It hides the description, and does not protect anything.
+`certFile` and `keyFile` must be supplied together, and `clientAuth: required` also requires `caCerts`.
 
-## Values from the environment
+## Parent-exit watchdog
 
-`${NAME}` must be the whole value. `${HOST}:8080` does not work. If the variable is missing, or is not a number where one is needed, the server does not start and tells you which one.
+When embedding a compiled binary as a child process, launch it with `--watch-stdin` (or `HARNEST_WATCH_STDIN=1`):
 
-Options on the command line win over the file, for this one start: `harnest serve . --port 9090`.
+```bash
+./dist/agent serve --server-config ./server.yaml --watch-stdin
+```
 
-## After you compile
+Closing stdin shuts the agent down cleanly so it never becomes an orphaned background process.
 
-[Compiling](/harnest/build/compile) writes the settings to `server.yaml` in the output. Whoever runs the server can change them there and restart, without the source code.
+## Environment interpolation and compiled configs
 
-In your project, you can also keep the settings in a `server.yaml` of your own in place of the `server:` section. Use one or the other, not both. In `server.yaml`, `live` is on by default.
+In YAML, `${NAME}` must occupy the entire field value (not `${HOST}:8080`). Missing or invalid values stop startup with an explicit error. Pass `--server-config ./server.yaml` to override settings on a compiled executable without rebuilding.
 
-## What does not belong here
-
-- Passwords and keys: in [environment variables](/harnest/build/project-configuration)
-- Who may connect: [sign-in](/harnest/runtime/authentication-and-credentials)
-- Where data is saved: [storage](/harnest/runtime/checkpoints-and-storage)
-- Number of servers, memory, and CPU: [containers](/harnest/runtime/serving/provisioning)
-
-If you start the server from your own Python program with `create_fastapi_app`, pass the settings as arguments. See the [runtime reference](/harnest/reference/api/runtime).
+See the [Go SDK reference](/harnest/reference/api/go-sdk) for every `ServerConfig` field and the [CLI reference](/harnest/reference/api/cli) for serve flags.

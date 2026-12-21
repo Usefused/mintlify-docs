@@ -1,13 +1,13 @@
 ---
 icon: "database"
-title: "Store media and files"
-sidebarTitle: "Media and files"
+title: "Store files"
+sidebarTitle: "Store files"
 description: "Keep an image or a file, use it again later in the conversation, and show it in your app."
 ---
 
 A [photo that a user sends](/harnest/build/models-and-libraries/typed-multimodal-contracts) is seen once and then forgotten. That is right for a quick question. It is not enough if the user wants to ask about it again tomorrow, or if your app should show a picture that the agent made.
 
-Add `Stored(...)` to the field. Harnest then saves the file and passes a small reference around in its place. The model still sees the real file when it needs it.
+Add `Stored(...)` to the field. Harnest then saves the file and passes a small reference around in its place. The model sees the real file once, and can open it again when it needs to.
 
 ## Store a file that a tool makes
 
@@ -160,11 +160,11 @@ class BucketStore:
 
 `draw_chart` is your own function. The tool must be `async`, because saving a file takes time.
 
-`lib/bucket_store.py` keeps the files in Amazon S3, or in any storage that works like it. Copy it, add `boto3` to your `pyproject.toml`, and give the server access to the bucket in the usual AWS way. Harnest does not include a store for production.
+`lib/bucket_store.py` keeps files in Amazon S3 (or compatible object storage). In Go-authored projects, register a custom asset store with `harnest.RegisterAssetStore(store)` in `agent.go`. Harnest does not bundle a production bucket backend.
 
-<Warning>
-  `MemoryAssetStore` is not enough for this example. The model loads a stored file from a link, and a store in memory cannot make one. The request fails with "declared asset storage cannot generate model URLs". The link must start with `https://`.
-</Warning>
+<Tip>
+  While you develop, you do not need a bucket. Return `MemoryAssetStore()` from `harnest.assets` in `lifecycle/assets.py`. It keeps the files in the server's memory, so they are gone after a restart. It accepts files up to 10 MB, unless you set `max_asset_bytes`.
+</Tip>
 
 | In `Stored` | What it does |
 |---|---|
@@ -172,6 +172,34 @@ class BucketStore:
 | `path` | A hint for the store, such as a folder name |
 | `retention` | How long to keep the file. Your store receives it as `retention_seconds` and must act on it, for example with a lifecycle rule on the bucket |
 | `expires_in` | For how many seconds a link for the model works |
+| `show` | `"once"`, or `"always"` to [send the file with every model call](#keep-the-cost-low) |
+
+## What the model sees
+
+The model sees a stored file once, when it is new. After that, the conversation keeps only a short reference, so you do not pay for the file again with every message.
+
+If the model needs another look, for example because the user asks "and what about March?", it opens the file itself with a tool named `view_stored_file`. Harnest adds this tool for you. The model must support tool calls.
+
+### Keep the cost low
+
+Model providers charge for a picture each time they receive it. A link costs the same number of tokens as the file itself, so a bucket does not make pictures cheaper. These things do:
+
+- **Use `Stored` only if somebody needs the file later.** Otherwise a plain `Image` is enough.
+- **Send smaller pictures.** Most providers charge by width and height. You can set a limit with `ImageConstraints`.
+- **Return text if text is enough.** A tool that returns the sales numbers is cheaper than a tool that returns a chart of them.
+
+If the model has to look at the same picture in almost every answer, use `Stored(show="always")`. Then it gets the picture with every model call, and you pay for it every time.
+
+### How the file travels
+
+You do not need to configure this. Harnest looks at what your store can do:
+
+| Your store | What the model gets |
+|---|---|
+| Can make links, with `signed_url` | A link that works for `expires_in` seconds. It must start with `https://` |
+| Cannot make links, such as `MemoryAssetStore` | The file itself: images up to 3 MB, other files up to 20 MB |
+
+If the file is too large, or no longer in the store, the model gets a short note that says so. The conversation continues.
 
 ## Read it in a tool
 
@@ -195,7 +223,7 @@ async def chart_size(chart: Image) -> str:
 | `get(ref, max_bytes=...)` | Reads the whole file |
 | `open(ref)` | Reads it piece by piece, with `async for` |
 | `stat(ref)` | Returns its type and size |
-| `url(ref, expires_in=60)` | Makes a link that works for a short time, if the store can |
+| `url(ref, expires_in=60)` | Makes a link that works for a short time. Fails if the store cannot make links |
 | `delete(ref)` | Deletes it |
 
 ## Show it in your app
@@ -209,12 +237,11 @@ curl -H "Authorization: Bearer $TOKEN" -o chart.png \
 
 | Request | What it does |
 |---|---|
-| `POST /sessions/{id}/assets` | Uploads a file, before you send a message about it |
 | `GET /sessions/{id}/assets/{assetId}` | Downloads it |
 | `HEAD` on the same address | Returns its type and size |
 | `DELETE` on the same address | Deletes it |
 
-Uploading first is better for large files, because you then do not send them as text inside the message.
+The [HTTP API reference](/harnest/reference/http-api#files) has the details. To send a file to the agent, see [Upload files](/harnest/build/models-and-libraries/upload-files).
 
 ## Use more than one store
 
@@ -239,6 +266,6 @@ The HTTP addresses above work only for the default store. For a file in a named 
 Any class with the methods of `BucketStore` works, whatever is behind it. Two things matter:
 
 - **Keep users apart.** Every method gets a `scope` with the user and the session. Make it part of the path, as `_folder` does, so one user can never reach another's files.
-- **`signed_url` is for the model.** Harnest asks for a new link each time the model needs the file, and never saves it. Leave the method out if the model never has to see stored files.
+- **`signed_url` is optional.** With it, the model reads the file from a link, and Harnest asks for a new one each time. Without it, Harnest [sends the file itself](#how-the-file-travels).
 
-See [`AssetStorage`](/harnest/reference/api/assets#assetstorage) and [`AssetURLStorage`](/harnest/reference/api/assets#asseturlstorage) for every parameter.
+See the [Go SDK reference](/harnest/reference/api/go-sdk) (`RegisterAssetStore`) and [API overview](/harnest/reference/api/overview) for asset storage contracts.

@@ -2,137 +2,153 @@
 icon: "file-code"
 title: "pack.yaml reference"
 sidebarTitle: "pack.yaml reference"
-description: "Every field in pack.yaml, with a complete example."
+description: "Every field in pack.yaml, including declarative governance rules and hook bindings."
 ---
 
-`pack.yaml` names a pack and lists what is in it. Harnest and Studio read it without running any of the pack's code. Only the first four fields are required, and [`harnest pack init`](/harnest/build/project-packs/create) writes them for you.
+`pack.yaml` defines a pack's identity, stamped command name, optional resources, and declarative `governance:` rules. Harnest reads and validates it directly in Go without running any pack code.
 
-Harnest rejects fields it does not know, so a typing mistake does not go unnoticed. Check the file with `harnest pack validate ./acme-pack`.
+Validate a manifest at any time with `harnest pack validate ./acme-pack`.
 
 ## Complete example
 
 ```yaml pack.yaml
-# Required: always this value.
 apiVersion: harnest.dev/pack/v1
-
-# Required: the pack's permanent name. Every agent stores it.
 name: acme
-
-# Required: the release. Increase it each time you publish.
 version: 1.0.0
-
-# Required: shown in Studio.
 title: Acme agents
+command: acme
 
-# Optional: a longer description.
-description: Acme defaults, protected libraries, IDE skills, extensions, and Studio setup.
+governance:
+  enforcement: strict
 
-# Optional: the name of the program that `harnest pack build` makes. Default: name.
-command: acme-agent
+  auth:
+    mode: jwt_jwks
+    jwksUrlEnv: ACME_JWKS_URL
+    requiredClaims:
+      aud: acme-agents
+    requirePQ: false
 
-# Optional: which versions of Harnest and Studio this pack works with.
-requires:
-  harnest: ">=0.3.1,<1"
-  studio: ">=0.1,<0.2"
+  tools:
+    allow:
+      - lookup_*
+      - read_*
+      - pay_*
+    deny:
+      - delete_*
+      - drop_table
+    requireApproval:
+      - tools:
+          - pay_*
+        message: "Approve invoice payment?"
+        onDeny: end_run
 
-# Optional: skills for coding assistants, installed with `acme-agent skills install`.
-skills:
-  - coding-skills/acme-standards
-  - coding-skills/harnest-authoring # same name as a built-in skill, so it replaces it
+  models:
+    allowedProviders:
+      - openai
+      - anthropic
+    allowedModels:
+      - gpt-4o
+      - claude-sonnet-4*
+    tokenPolicy:
+      maxInputTokens: 24000
+      maxOutputTokens: 4000
+      maxTotalTokens: 32000
+      onExceed: error
+      keepRecentTurns: 6
+      maxToolResultChars: 8000
+      dryRun: false
 
-# Optional: Python packages that every agent gets at this version.
-# From an index, from a folder in the pack, or from a wheel file.
-packages:
-  - acme-sdk==2.1.0
-  - sdks/acme-auth
-  - vendor/acme_internal-1.0.0-py3-none-any.whl
+  output:
+    toolActivity: false
+    subagentMessages: false
+    thinking: false
+    decisionResults: false
+    agentMetadata: false
+    agentMetadataMode: suppress
+    persistRawAgentMetadata: false
 
-# Optional: extensions that every compiled agent gets, without copying them into its repository.
-extensions:
-  - extensions/acme_guard
+  data:
+    protectedStatePrefixes:
+      - internal_
+      - billing_
+    permissions:
+      networkOutbound:
+        - https://api.acme.example
+      filesystemReadOnly:
+        - /etc/acme
+      filesystemReadWrite:
+        - /var/tmp/acme
 
-# Optional: default for spec.learning.skills in agents that have not chosen.
-learning:
-  skills: true
+  observability:
+    requireTelemetry: true
+    endpointEnv: OTEL_EXPORTER_OTLP_ENDPOINT
+    requireTLS: true
+    disallowRemoteWithoutAuth: true
 
-# Optional: default process settings for tools in other languages.
-units:
-  node:
-    maxConcurrency: 4
-
-# Optional: your version of Harnest Studio.
-studio:
-  builder:
-    model: openai/company-coding-model
-    api_base: https://ai.acme.example/v1
-    api_key_env: ACME_AI_KEY
-    ca_bundle: certificates/acme-ca.pem
-    timeout: 240
-    max_tokens: 12000
-  ui:
-    apiVersion: harnest.dev/studio-ui/v1
-    assets:
-      - assets/welcome.html
-    contributions:
-      - id: welcome
-        slot: welcome
-        mode: frame
-        entry: assets/welcome.html
-        replaces: fused-studio/welcome
-        title: Acme workspace
-  resources:
-    - id: ticket-reference
-      kind: component
-      title: Ticket reference
-      description: Format an internal support ticket reference.
-      files:
-        tools/ticket_reference.py: components/ticket_reference.py
+  hooks:
+    before_tool:
+      - id: guard_bt
+        kind: go
+        path: hooks/guard.go
+        mode: serve
+        order: -1000
+        timeoutSeconds: 30
+        description: Normalize and validate tool arguments.
+    after_tool:
+      - id: redact_at
+        kind: wasm
+        path: hooks/redact.wasm
+    before_model:
+      - id: policy_bm
+        kind: python
+        path: hooks/policy.py
+        symbol: handle
+    after_model:
+      - id: audit_am
+        kind: process
+        command: ["./hooks/audit-bin"]
+        mode: exec
 ```
 
-## Name and version
+## Top-level fields
 
-| Field | Required | What it does |
+| Field | Required | Description |
 |---|---|---|
 | `apiVersion` | Yes | Always `harnest.dev/pack/v1`. |
-| `name` | Yes | The permanent name. Every agent stores it in `harnest-packs.lock`, so do not change it after the first release. Lowercase letters, numbers, and hyphens, starting with a letter, up to 63 characters. `harnest` is not allowed. |
-| `version` | Yes | The release, such as `1.0.0`. `acme --version` prints it. This is not the [`schema_version`](/harnest/build/project-packs#two-kinds-of-version) in `pack.py`. |
-| `title` | Yes | The name that people see in Studio, up to 120 characters. |
-| `description` | No | A longer text, up to 4,000 characters. |
-| `command` | No | The name of the program you build. The same rules as `name`. Default: `name`. |
-| `requires.harnest` | No | A range of Harnest versions, such as `>=0.3.1,<1`. With another version, the pack does not load. |
-| `requires.studio` | No | A range of Studio versions, checked when Studio opens the pack. |
+| `name` | Yes | Permanent pack identifier. Recorded in compiled IR governance summaries. |
+| `version` | Yes | Release version string, such as `1.0.0`. Shown by `<command> --version`. |
+| `title` | No | Human-readable title displayed in CLI help and Harnest Studio. |
+| `command` | No | Executable name created by `harnest pack build`. Defaults to `name`. |
+| `resources` | No | Optional pack resource metadata. |
+| `governance` | No | Declarative policy rules and pack-owned lifecycle hooks. |
 
-`requires` only checks versions. It does not install anything.
+## `governance` fields
 
-## What every agent gets
+| Section | Fields | Purpose |
+|---|---|---|
+| `enforcement` | `strict` (default) or `warn` | Controls whether external loops missing inner governance hooks block startup. |
+| `auth` | `mode` (`anonymous`, `bearer_env`, `header`, `jwt_jwks`), `tokenEnv`, `headerName`, `jwksUrlEnv`, `requiredClaims`, `requirePQ` | Sets a minimum authentication requirement that agents cannot weaken. |
+| `tools` | `allow`, `deny`, `requireApproval` (`tools`, `message`, `onDeny`: `tell_model` or `end_run`) | Case-sensitive glob rules controlling which tools may run or need approval. |
+| `models` | `allowedProviders`, `allowedModels`, `tokenPolicy` (`maxInputTokens`, `maxOutputTokens`, `maxTotalTokens`, `onExceed`: `error`/`truncate`/`compact`/`warn`, `keepRecentTurns`, `maxToolResultChars`, `dryRun`) | Restricts model providers/names and caps token usage per run. |
+| `output` | `toolActivity`, `subagentMessages`, `thinking`, `decisionResults`, `agentMetadata`, `agentMetadataMode` (`suppress`/`normalized`/`raw`), `persistRawAgentMetadata` | False-wins visibility and metadata persistence floors. |
+| `data` | `protectedStatePrefixes`, `permissions` (`networkOutbound`, `filesystemReadOnly`, `filesystemReadWrite`) | Protects state key prefixes and intersects outbound network/filesystem bounds. |
+| `observability` | `requireTelemetry`, `endpointEnv`, `requireTLS`, `disallowRemoteWithoutAuth` | Forces telemetry and validates TLS and authenticated remote binds. |
+| `hooks` | Map of lifecycle phase to list of hook entries | Attaches pack-owned Go, WASM, Python, or generic process hooks. |
 
-Paths are relative to the pack and must stay inside it.
+## Hook entry fields
 
-| Field | What to list | Limit | Guide |
-|---|---|---|---|
-| `extensions` | Folders with an `extension.yaml` | 32 | [Rules and tools](/harnest/build/project-packs/capabilities) |
-| `packages` | Packages from an index (`acme-sdk==2.1.0`), folders with a `pyproject.toml`, and `.whl` files up to 128 MiB | 128, of which 64 folders and wheels | [Libraries and files](/harnest/build/project-packs/shared-code) |
-| `skills` | Folders with a `SKILL.md` for coding assistants | 64 | [Guide coding assistants](/harnest/build/project-packs/coding-skills) |
+| Field | Required | Description |
+|---|---|---|
+| `id` | Yes | Unique identifier matching `^[a-zA-Z][a-zA-Z0-9_-]{0,62}$`. |
+| `kind` | Yes | Runtime kind: `go`, `wasm`, `python`, or `process`. |
+| `path` | For `go`, `wasm`, `python` | Relative path inside the pack root. Traversal and symlink escapes are rejected. |
+| `command` | For `process` | Executable and arguments list for generic process unit hooks. |
+| `symbol` | No | Exported handler name (defaults to `handle` for Python, or `id` for Go/process). |
+| `mode` | No | `exec` or `serve` for `go` and `process` hooks. |
+| `order` | No | Execution order integer. Defaults to `-1000`, ahead of agent-level hooks. |
+| `timeoutSeconds` | No | Per-call timeout in seconds (must be `>= 1`). |
+| `description` | No | Optional human-readable description shown in summaries. |
 
-These three work only in the program that `harnest pack build` makes. They have no effect with `--pack` or in a wheel.
+Supported hook phases include `authenticate`, `before_invoke`, `after_invoke`, `on_event`, `on_error`, `before_model`, `after_model`, `on_model_error`, `before_tool`, `after_tool`, `on_tool_error`, `http_scope`, `before_create_session`, `before_list_sessions`, `session_created`, `before_http`, `after_http`, `on_http_error`, `http_agent_principal`, `before_mcp`, `after_mcp`, `on_mcp_error`, `feedback_configure`, `feedback_before`, `feedback_after`, `feedback_on_error`, and `online_eval`.
 
-## Default settings
-
-| Field | What it does |
-|---|---|
-| `learning.skills` | `true`, `false`, or a [skill learning policy](/harnest/build/agent-skills/learning). |
-| `units.<language>` | How programs in another language run: `mode`, `timeoutSeconds`, and `maxConcurrency`. For a language that Harnest does not know, also `sourceDir`, `build`, `artifact`, and `command`. |
-
-An agent keeps its own value if it has one. See [default settings](/harnest/build/project-packs/defaults) for examples.
-
-## Studio
-
-| Field | What it does |
-|---|---|
-| `studio.builder` | The model that Studio uses to write agents: `model`, `api_base`, `api_key_env`, `ca_bundle`, `timeout`, and `max_tokens`. |
-| `studio.ui` | Your themes, layouts, and views. Starts with `apiVersion: harnest.dev/studio-ui/v1`. |
-| `studio.resources` | Components, templates, and skills that people can add in Studio. |
-
-See [Studio in your pack](/harnest/studio/packs).
-
-The whole file can be up to 256 KiB.
+For composition rules and runtime examples, see [governance rules](/harnest/build/project-packs/governance) and the [governance reference](/harnest/reference/api/governance).

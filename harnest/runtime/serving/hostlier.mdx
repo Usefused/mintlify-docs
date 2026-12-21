@@ -5,11 +5,11 @@ sidebarTitle: "Deploy with Hostlier"
 description: "Put your agent on a server of your own, with a database and HTTPS."
 ---
 
-Hostlier deploys applications to servers that you control. It has a package for Harnest that compiles your agent, sends it to the server, and connects it to services such as Redis. Use it if you want your own server, but not your own deployment scripts.
+Hostlier deploys applications to servers that you control. It compiles your agent into a single native binary, ships it to your server, and wires managed services such as Redis.
 
 ## Set it up once
 
-Install the Harnest package for Hostlier on your computer, and add it to your project:
+Install the Harnest package for Hostlier on your computer and add it to your project:
 
 ```bash
 hostlier package available
@@ -18,11 +18,11 @@ hostlier init
 hostlier package add harnest
 ```
 
-The first command lists the packages with their version. Use the one that it shows for `harnest`.
+Use the version shown for `harnest` by the first command.
 
 ## Describe the deployment
 
-Everything is in one file, `.hostlier`, in your agent's folder:
+Define your deployment in `.hostlier` at your project root:
 
 ```yaml .hostlier
 version: 2
@@ -41,27 +41,34 @@ bindings:
   REDIS_URL: cache.url
 ```
 
-- `baseImage` is the Linux image that the agent runs in. Give the exact digest, so that it never changes by surprise.
-- `dependencies` creates a Redis for the agent, and `bindings` gives its address to the agent as `REDIS_URL`.
-- `requiredBindings` lists what the agent cannot work without. Hostlier stops before deploying if one is missing.
-- `endpoint` makes the agent available at your domain.
+- `baseImage` pins the Linux base image by digest so deployments stay reproducible.
+- `dependencies` provisions Redis and `bindings` injects its URL as `REDIS_URL`.
+- `requiredBindings` fails deployment early if a required variable is missing.
+- `endpoint` exposes the agent on your domain over port `1907`.
 
-Your agent has to use the address. For example, to keep conversations there:
+Wire the opt-in Go Redis store module (`sdk/go/stores/redis`) so sessions and durable tool journals persist in Redis:
 
-```python lifecycle/storage.py
-import os
+```go lifecycle/storage.go
+package lifecycle
 
-from harnest import lifecycle
-from harnest.store import RedisStore
+import (
+	"os"
 
+	"github.com/usefused/harnest/sdk/go/harnest"
+	"github.com/usefused/harnest/sdk/go/stores/redis"
+)
 
-@lifecycle.storage.sessions
-@lifecycle.storage.durability
-def storage():
-    return RedisStore(os.environ["REDIS_URL"])
+func RegisterRedis(reg *harnest.Registry) (*redis.Store, error) {
+	store, err := redis.New(os.Getenv("REDIS_URL"), "support")
+	if err != nil {
+		return nil, err
+	}
+	reg.RegisterSessionStore(store)
+	return store, nil
+}
 ```
 
-Put the keys for your model into Hostlier's secret store, and refer to them in the file. Do not write them into it. Set up [sign-in](/harnest/runtime/authentication-and-credentials) before you make the agent public.
+Keep model API keys in Hostlier's secret store and configure [authentication](/harnest/runtime/authentication-and-credentials) before exposing the endpoint publicly.
 
 ## Deploy
 
@@ -70,68 +77,31 @@ hostlier plan
 hostlier deploy --server production
 ```
 
-`plan` shows what will happen, and changes nothing.
+`hostlier plan` previews changes without applying them.
 
-### From a Mac or Windows computer
+### Build a Linux executable
 
-Hostlier compiles the agent on your computer if it runs the same system as the server. If it does not, compile the agent on a Linux machine, for example your build server:
+To compile a self-contained native binary for your Linux server:
 
 ```bash
-harnest compile . --format executable --output .harnest/build/support-agent
+harnest compile . --format executable --output ./dist/support-agent
 ```
 
-Copy the file to the same path on your computer, and tell Hostlier to use it:
+Reference the compiled binary in `.hostlier`:
 
 ```yaml .hostlier
 packages:
   harnest:
-    artifact: .harnest/build/support-agent
+    artifact: ./dist/support-agent
 ```
 
-## Use Redis as a cache
+## Use Redis for application caching
 
-You can also use this Redis for your own values, such as a result that is slow to compute:
+To store custom cached values alongside session data, register a named `harnest.CustomStore` wrapping your `go-redis/v9` client and call it from tools in any language via `ctx.storage("cache")`. See [custom stores](/harnest/runtime/session-storage#register-a-domain-repository).
 
-<CodeGroup>
+## Run generated code in an isolated sandbox
 
-```python lifecycle/cache.py
-import os
-
-from harnest import lifecycle
-from harnest_redis.cache import RedisCache
-
-
-@lifecycle.storage.custom("cache")
-def cache() -> RedisCache:
-    return RedisCache(os.environ["REDIS_URL"], application="support")
-```
-
-```python tools/exchange_rate.py
-from harnest import context
-from harnest.agent import tool
-from harnest.lib import rates
-from harnest_redis.cache import RedisCache
-
-
-@tool
-async def exchange_rate(currency: str) -> str:
-    """Get today's exchange rate for a currency."""
-    store = context.storage("cache", RedisCache)
-    saved = await store.get(f"rate:{currency}")
-    if saved is not None:
-        return saved.decode()
-    rate = await rates.fetch(currency)
-    await store.set(f"rate:{currency}", rate.encode(), ttl_seconds=3600)
-    return rate
-```
-
-</CodeGroup>
-
-Values are bytes. Each user has their own, so two users never see each other's.
-
-## Run generated code
-
-If your agent uses a [sandbox](/harnest/build/sandboxing), the code should not run next to the agent. Give it a second Docker server and connect to that one over TLS:
+If your agent uses a [sandbox](/harnest/build/sandboxing), connect to a dedicated remote Docker daemon over TLS rather than the host Docker socket:
 
 ```yaml .hostlier
 packages:
@@ -146,5 +116,3 @@ configs:
   sandbox-cert: {secret: support-sandbox-cert, mount: /run/sandbox-tls/cert.pem}
   sandbox-key: {secret: support-sandbox-key, mount: /run/sandbox-tls/key.pem, mode: 0400}
 ```
-
-In the project, use the [Docker example](/harnest/build/sandboxing#run-code-in-docker) without `base_url`. It then takes the connection from these variables. Do not use the Docker server that Hostlier deploys to.

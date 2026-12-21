@@ -2,21 +2,24 @@
 icon: "sliders"
 title: "Configuration files"
 sidebarTitle: "Configuration files"
-description: "Settings, packages, and lock files: what each one is for, and when you change it."
+description: "Settings, metadata, and lock files: what each one is for, and when you edit it."
 ---
 
-Most of a Harnest project is Python and Markdown. A few files in the root hold settings. You edit three of them. Harnest writes the rest.
+A Harnest project keeps its root configuration in a few small files. You edit `config.yaml`, `instructions.md`, and `agent-card.yaml`. Harnest manages `harnest.lock` for you.
 
-| File | For | Who changes it |
+| File | Purpose | Who edits it |
 |---|---|---|
-| `config.yaml` | Framework, environment, and server | You |
-| `pyproject.toml` | Python packages that your code needs | You |
-| `agent-card.yaml` | The agent's name and description, for other systems | You |
-| `harnest.lock`, `harnest-runtime.lock`, ... | Exact versions | Harnest. Commit them |
+| `config.yaml` | Agent identity, model settings, environment defaults, and server configuration | You |
+| `instructions.md` | System instructions for the agent in plain Markdown | You |
+| `agent-card.yaml` | Name, description, and capabilities advertised to other systems | You |
+| `harnest.lock` | Pinned versions and resolved digests for reproducible builds | Harnest (commit it) |
+| `agent.go`, `go.mod` | Optional Go root agent (`harnest init --lang go`) | You |
 
-Two more are optional: [`harnest-deployment.yaml`](/harnest/runtime/serving/provisioning) for containers, and [`harnest-compile.yaml`](/harnest/build/compile#select-compilation-dependencies) for optional packages.
+If you deploy your agent in containers, you can also add [`harnest-deployment.yaml`](/harnest/runtime/serving/provisioning).
 
 ## Example
+
+A zero-code project created by `harnest init support` includes these files:
 
 <CodeGroup>
 
@@ -27,35 +30,20 @@ metadata:
   name: support
   displayName: Support
 spec:
-  entrypoint: agent:root_agent
-  framework:
-    name: adk
-    mode: managed
-  runtime:
-    version: "3.14"
-    dependencyFile: pyproject.toml
+  instructions: instructions.md
+  model:
+    provider: openai
+    name: gpt-5-mini
   environment:
-    OPENAI_MODEL: gpt-5-mini
     ORDERS_URL: https://orders.example.com
 server:
   http:
     port: 8080
 ```
 
-```toml pyproject.toml
-[project]
-name = "support"
-version = "0.1.0"
-requires-python = ">=3.14,<3.15"
-dependencies = [
-    "httpx>=0.28,<1",
-]
-
-[dependency-groups]
-dev = ["pytest>=8,<9"]
-
-[tool.uv]
-package = false
+```markdown instructions.md
+You are a helpful support agent.
+Answer questions about orders, shipping status, and refunds clearly and concisely.
 ```
 
 ```yaml agent-card.yaml
@@ -79,70 +67,56 @@ skills:
 
 </CodeGroup>
 
+If you scaffold with `harnest init support --lang go`, Harnest also creates `agent.go` and `go.mod` so you can define custom tools, graphs, stores, and providers in Go using `github.com/usefused/harnest/sdk/go`.
+
 ## `config.yaml`
 
-| Setting | |
+| Setting | Purpose |
 |---|---|
-| `metadata.name` | The agent's technical name. It also separates [stored data](/harnest/runtime/checkpoints-and-storage) of different agents, so do not change it later |
-| `spec.entrypoint` | The file and variable of your agent. `agent:root_agent` is `root_agent` in `agent.py` |
-| `spec.framework` | [ADK or LangGraph](/harnest/runtime/adk-and-langgraph), and the mode |
-| `spec.runtime.version` | The Python version |
-| `spec.environment` | Environment variables with their default values. A real environment variable wins over them |
-| `spec.interfaces.cli` | Set to `true` if the [compiled agent](/harnest/build/compile) should also work as a command, with `run` |
-| `server` | [Port, limits, and what is on](/harnest/runtime/serving/server-configuration) |
+| `apiVersion` | Manifest version (`harnest.dev/v1alpha1`) |
+| `kind` | Resource kind (`Agent`) |
+| `metadata.name` | Technical name of the agent; also separates [stored data](/harnest/runtime/checkpoints-and-storage) between agents, so keep it stable |
+| `metadata.displayName` | Human-readable name shown in Studio and API responses |
+| `spec.instructions` | Path to the agent's Markdown instructions file |
+| `spec.model` | Default model provider and model name (see [configure a model](/harnest/build/models-and-libraries/configure-a-model)) |
+| `spec.environment` | Environment variables with default values; a real environment variable always overrides them |
+| `spec.interfaces.cli` | Set to `true` when a [compiled executable](/harnest/build/compile) should support one-shot CLI invocations |
+| `server` | [Port, limits, and enabled HTTP features](/harnest/runtime/serving/server-configuration) |
 
-A misspelled setting is an error. Harnest does not ignore it silently.
+A misspelled setting is an error. Harnest does not ignore unknown fields silently.
 
 <Warning>
-  Do not write passwords or API keys into this file. It is part of your project. Set them as environment variables. Harnest does not read `.env` files. If you use one on your own machine, load it into your terminal first with `set -a; source .env; set +a`, and do not commit it.
+  Do not write passwords or API keys into `config.yaml`. Pass secrets as environment variables or through a credential provider. Harnest does not automatically load `.env` files. On your local machine, export them in your shell first (`set -a; source .env; set +a`), and never commit `.env`.
 </Warning>
-
-To choose a model, see [configure a model](/harnest/build/models-and-libraries/configure-a-model).
-
-## `pyproject.toml`
-
-List the packages that your own code imports. Do **not** list Harnest, ADK, or LangGraph. Harnest brings versions that work together, and reports a conflict if you add others.
-
-After a change, install them:
-
-```bash
-harnest env sync .
-```
-
-This installs everything into `.harnest/` and writes the exact versions to `harnest-runtime.lock`. `harnest serve` does it too, when it sees a change.
 
 ## `agent-card.yaml`
 
-Other systems read this to learn what your agent can do. The server shows it at `/.well-known/agent-card.json`. If other agents should be able to call yours, see [A2A](/harnest/runtime/a2a/serve). Users do not see it, and neither does the model.
+Other systems read `agent-card.yaml` to learn what your agent can do. The server exposes it at `/.well-known/agent-card.json`. When other agents call yours over [A2A](/harnest/runtime/a2a/serve), they inspect this card. End users and the model do not see it directly.
 
-## Lock files
+## `harnest.lock`
 
-A package can release a new version tomorrow. With lock files, your colleague, your build server, and production get the same versions that you have tested.
+Harnest writes `harnest.lock` to pin resolved unit, skill, plugin, and runtime versions so your teammates, CI, and production builds produce identical binaries. Commit `harnest.lock` to version control.
 
-| File | Exact versions for |
-|---|---|
-| `harnest.lock` | ADK or LangGraph |
-| `harnest-runtime.lock` | Running the agent |
-| `harnest-development.lock` | `harnest test` |
-| `harnest-eval.lock` | `harnest test --evals` |
-
-Commit them. On your build server, use `--frozen`. It fails if a lock file does not match the project, so that nobody forgets to update it:
+When you add or modify polyglot folder units (`tools/`, `tasks/`, `cron/`, `hooks/`), run:
 
 ```bash
-harnest env sync . --frozen
-harnest env sync . --profile development --frozen
+harnest units sync
 ```
 
-To get a newer version of ADK or LangGraph that your Harnest supports, delete the `framework` part of `harnest.lock` and run `harnest env sync .`. For anything newer, [upgrade Harnest](/harnest/get-started/upgrade).
+This keeps generated unit SDK shims and locks aligned without virtualenvs or package-manager installs. Python folder units run on your host `python3` using the stdlib-only `unit` SDK.
 
-## When something is in the wrong place
+## Using ADK or LangGraph?
 
-Harnest checks the folders when it compiles. The message names the file and says what to do. The usual ones:
+Harnest compiles and runs its native Go turn-loop runtime. If you already run an existing Python ADK or LangGraph application and want Harnest governance inside it, see [ADK and LangGraph governance](/harnest/runtime/adk-and-langgraph) (`harnest.adk.govern` and `harnest.langgraph.govern`).
+
+## Common layout errors
+
+Harnest validates project files when compiling and reports the exact file to fix:
 
 | Message or problem | What to do |
 |---|---|
-| A file in `tools/` "must export" a name | Give the function the same name as the file |
-| A file "exports additional" resources | Keep one per file. Move helpers to `lib/`, or start their names with `_` |
-| A skill folder has no `SKILL.md` | The name must be in capital letters |
-| `search-customer.py` is not accepted | Use `_` in Python file names: `search_customer.py` |
-| A note in `sandbox/` is treated as a sandbox | Call it `_notes.txt` |
+| A file in `tools/` exports the wrong name | Match the exported unit name to the file name |
+| A file exports multiple units | Keep one unit per file; move helpers into a shared package or prefix them with `_` |
+| A skill folder has no `SKILL.md` | Name the file in uppercase: `SKILL.md` |
+| A draft file is picked up as a unit | Prefix the file name with `_` (for example, `_scratch.ts`) |
+| Unknown field in `config.yaml` | Check spelling against the schema in the [CLI reference](/harnest/reference/api/cli) |

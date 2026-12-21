@@ -1,62 +1,58 @@
 ---
 icon: "layer-group"
-title: "Share packages between agents"
-sidebarTitle: "Share packages"
-description: "Run several agents on one server without a copy of Python and all packages in each."
+title: "Native IR bundles and shared hosting"
+sidebarTitle: "IR bundles"
+description: "Ship multiple agents cleanly using native IR bundles and --format executable builds."
 ---
 
-An [executable](/harnest/build/compile#a-single-file) contains Python and all packages. That is simple, but large. With five agents on a server, you store and copy almost the same files five times.
+Every Harnest agent compiles with the pure-Go compiler into either a standalone native executable (`--format executable`) or a compact native IR bundle. Choose the format that matches how you run services.
 
-Instead, build the packages once, as a *runtime*, and keep the agents small.
+| Deployment pattern | Recommended format | Why |
+|---|---|---|
+| One agent per container or server | `--format executable` | Zero runtime dependencies beyond your secrets and databases |
+| Many agents managed by one Go host | Native IR bundle or [embedded agents](/harnest/build/embedded-agents) | Small per-agent artifacts loaded by one shared Go runtime binary |
+| Sidecar / desktop host process | `--format executable --watch-stdin` | Exits automatically when the parent process closes stdin |
 
-## Example
+## Standalone native executable
 
-You have two agents, in the folders `sales` and `support`:
-
-<CodeGroup>
-
-```bash 1. Build the runtime
-harnest runtime build \
-  --agent ./sales \
-  --agent ./support \
-  --output ./dist/runtime
+```bash
+harnest compile ./support --output ./dist/support --format executable
+./dist/support serve --server-config ./server.yaml
 ```
 
-```bash 2. Build the agents
-harnest compile ./sales --runtime ./dist/runtime --output ./dist/sales
-harnest compile ./support --runtime ./dist/runtime --output ./dist/support
+The executable is a single native binary containing the Harnest turn-loop runtime, your compiled agent graph, instructions, skills, and Go/WASM units. You do not need to manage separate runtime archives or shared virtual environments.
+
+## Native IR bundles
+
+When you omit `--format executable`, `harnest compile` writes a native bundle directory containing the compiled agent IR, metadata, and unit manifests:
+
+```bash
+harnest compile ./sales --output ./dist/sales-bundle
+harnest compile ./support --output ./dist/support-bundle
 ```
 
-```bash 3. Start them
-./dist/sales --runtime ./dist/runtime serve --port 8080
-./dist/support --runtime ./dist/runtime serve --port 8081
-```
+Bundles are small, deterministic, and easy to diff or archive per release. Because Go builds binaries fast and self-contained, most production teams deploy `--format executable` for independent scaling and isolate each agent's credentials, server config, and rollout lifecycle.
 
-```powershell On Windows
-harnest runtime build --agent .\sales --agent .\support --output .\dist\runtime
-harnest compile .\sales --runtime .\dist\runtime --output .\dist\sales.exe
-.\dist\sales.exe --runtime .\dist\runtime serve --port 8080
-```
+## Polyglot unit runtimes on the host
 
-</CodeGroup>
+If an agent includes non-Go folder units, make sure the matching host runtime is available where the agent runs:
 
-Copy the runtime and the agents to the server. Put `--runtime` before `serve`, or set `HARNEST_AGENT_RUNTIME` once for all.
+- **Go units**: compiled natively inside the executable (no external runtime needed).
+- **WASM units**: executed in-process via `wazero` (no external runtime needed).
+- **Python units**: executed via host `python3` using the stdlib-only `unit` SDK (no virtualenvs or pip installs).
+- **TypeScript / JavaScript units**: executed via Node.js.
 
-When you change only the code of `sales`, build and copy only `sales`.
+## Operational tips
 
-## Rules
+- Commit `harnest.lock` so every build produces reproducible output.
+- Pass environment-specific ports, CORS rules, and limits via `--server-config` instead of rebuilding the binary for each environment.
+- Use `--watch-stdin` when launching an executable as a child process from another app so orphaned servers cannot linger after the parent exits.
 
-- **One set of versions.** All agents in a runtime use the same version of each package, and the same Python. If two of them need different versions, the build fails. Make two runtimes.
-- **They belong together.** An agent starts only with the runtime that it was compiled with. After you add a package, build a new runtime in a *new* folder, and compile the agents again.
-- **Same system.** Build on the system on which it will run.
-- **Up-to-date lock files.** Run `harnest env sync` in each agent first.
-
-The runtime has a folder called `compiler/`. It is needed only to build. You can leave it out on the server.
-
-To put the runtime into one agent after all, add `--embed-runtime` to the compile command.
-
-## Where files are kept
-
-Harnest stores equal files once, also between runtimes. While building, it uses `.harnest-runtime-objects` next to your output. Choose another place with `--store`. You can delete it afterwards.
-
-On the server, the first start unpacks files into a cache in the user's home folder. Set `HARNEST_AGENT_CACHE` to move it. If the cache and the runtime are on the same disk, the files are linked and not copied.
+<CardGroup cols={2}>
+  <Card title="Compile and package" icon="box-archive" href="/harnest/build/compile">
+    Full list of compile flags and CLI mode options.
+  </Card>
+  <Card title="Embedded agents" icon="cube" href="/harnest/build/embedded-agents">
+    Compile and run Harnest agents inside your own Go service.
+  </Card>
+</CardGroup>

@@ -2,29 +2,27 @@
 icon: "puzzle-piece"
 title: "Harnest Extensions"
 sidebarTitle: "Overview"
-description: "Package an integration once and use it in every agent that needs it."
+description: "Package reusable Go tools, MCP servers, SubAgents, and lifecycle hooks once and install them into any agent."
 ---
 
-Your first agent talks to the stock system: it opens a connection, checks the API key, and offers a tool. Then a second team wants the same thing. Copying the files works until someone fixes a bug in only one of the copies.
+Your first agent talks to the stock system: it configures an HTTP client, reads environment variables, and exposes a tool. Then a second team needs the same integration. Copying files across repositories works until a bug fix lands in only one copy.
 
-A Harnest Extension is that integration in one folder. It can hold a client for another system, tools that use it, skills that explain it, and rules that apply to every tool call. You install the folder into an agent, and the agent gains all of it.
-
-An extension is Python code that runs inside your agent. It starts when the agent starts and stops when the agent stops, so it is a good place to keep a connection open.
+A Harnest Extension packages that integration into one folder under `extensions/<name>/`. It pairs a declarative `extension.yaml` manifest with a Go entrypoint (`extension.go`) built with `github.com/usefused/harnest/sdk/go/harnest`. Install the folder into any agent, and its tools, MCP servers, SubAgents, and lifecycle hooks join the agent automatically.
 
 ## When to use one
 
 | You want to | Use |
 |---|---|
-| Add a tool or a hook to one agent | The agent's own `tools/` and `lifecycle/` folders |
-| Share an integration between agents | **An extension** |
-| Share skills and MCP servers, with no Python code | An [agent plugin](/harnest/build/agent-plugins), which also works outside Harnest |
-| Apply company rules to every agent, without asking each team to install them | An extension inside a [pack](/harnest/build/project-packs/capabilities) |
+| Add a tool or hook to one agent | The agent's own `tools/` and `lifecycle/` folders |
+| Reuse tools, MCP servers, SubAgents, or lifecycle hooks across agents | **A Harnest Extension** |
+| Share Agent Skills and MCP configs with no Go code | An [Agent Plugin](/harnest/build/agent-plugins) |
+| Enforce non-relaxable governance rules across every team | A [Harnest Pack](/harnest/build/project-packs/governance) |
 
 Start without an extension. Move code into one when a second agent needs it.
 
-## Example: a stock service
+## Example: a stock extension
 
-This extension connects to a stock service and gives the agent a tool to check it.
+This extension registers a `check_stock` tool and a `before_tool` hook that blocks oversized orders.
 
 <CodeGroup>
 
@@ -34,109 +32,109 @@ kind: Extension
 metadata:
   name: stock
   version: 0.1.0
-contributes:
-  tools:
-    - tools
+runtime:
+  language: go
+  entrypoint: extension.go
 capabilities:
   - content.tools
+  - lifecycle.tool
 ```
 
-```python extensions/stock/extension.py
-import os
+```go extensions/stock/extension.go
+// Application-local stock Harnest Extension for Fused.
+package extension
 
-import httpx
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
 
-from harnest.extensions import Extension
+	"github.com/usefused/harnest/sdk/go/harnest"
+	"github.com/usefused/harnest/sdk/go/unit"
+)
 
+type checkStockInput struct {
+	SKU string `json:"sku" jsonschema:"required,description=Product SKU to look up."`
+}
 
-class StockExtension(Extension):
-    """Keeps one connection to the stock service open while the agent runs."""
+// Extension owns the reusable stock tool and order-limit hook.
+var Extension = harnest.NewExtension("stock", "0.1.0").
+	ContributeTools(
+		harnest.Tool("check_stock", "Return how many units of an item are in stock.", checkStock),
+	).
+	ContributeLifecycle(registerHooks, "lifecycle.tool")
 
-    def __init__(self) -> None:
-        self._client = None
+func init() {
+	// Register this extension with the process-wide Harnest app registry on import.
+	harnest.RegisterExtension(Extension)
+}
 
-    async def start(self, context) -> None:
-        self._client = httpx.AsyncClient(
-            base_url=os.environ["STOCK_API_URL"],
-            headers={"Authorization": f"Bearer {os.environ['STOCK_API_KEY']}"},
-        )
+// checkStock queries the configured stock API for the requested SKU.
+func checkStock(ctx *unit.Ctx, in checkStockInput) (any, error) {
+	url := fmt.Sprintf("%s/items/%s", os.Getenv("STOCK_API_URL"), in.SKU)
+	req, err := http.NewRequestWithContext(ctx.Context(), http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if key := os.Getenv("STOCK_API_KEY"); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("stock API returned %s", resp.Status)
+	}
+	var body struct {
+		InStock int `json:"in_stock"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, err
+	}
+	return fmt.Sprintf("%d in stock", body.InStock), nil
+}
 
-    async def stop(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-
-    async def count(self, sku: str) -> int:
-        response = await self._client.get(f"/items/{sku}")
-        response.raise_for_status()
-        return response.json()["in_stock"]
-
-
-extension = StockExtension()
-```
-
-```python extensions/stock/tools/check_stock.py
-from harnest.agent import tool
-from harnest.extensions.stock import extension as stock
-
-
-@tool
-async def check_stock(sku: str) -> str:
-    """Say how many of an item are in stock."""
-    return f"{await stock.count(sku)} in stock"
-```
-
-```toml extensions/stock/pyproject.toml
-[project]
-name = "harnest-extension-stock"
-version = "0.1.0"
-requires-python = ">=3.11"
-dependencies = ["httpx>=0.27"]
-
-[tool.uv]
-package = false
+// registerHooks stops oversized orders before any tool runs.
+func registerHooks(r *harnest.Registry) {
+	r.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		if qty, ok := tc.Input["quantity"].(float64); ok && qty > 100 {
+			tc.FinishResult = "Orders above 100 items need manager approval."
+		}
+		return nil
+	}, harnest.WithOrder(-50))
+}
 ```
 
 </CodeGroup>
 
-- `extension.yaml` names the extension and lists what it adds. Harnest reads it before it runs any of your code.
-- `extension.py` holds the connection. Harnest calls `start` once when the server starts and `stop` once when it shuts down. The file must end with a variable called `extension`.
-- `tools/check_stock.py` is an ordinary [Agent Tool](/harnest/build/agent-tools/server-tools). The agent can call it as soon as the extension is installed.
-- `pyproject.toml` lists the Python packages that the extension needs. Harnest installs them with the agent's own.
-
-The agent's code can also call `stock.count(...)` directly. See [use an extension](/harnest/build/extensions/use#call-it-from-your-own-code).
+- **`extension.yaml`** names the extension, sets `runtime.language: go` and `runtime.entrypoint: extension.go`, and declares its capabilities. Harnest reads it before compiling any code.
+- **`extension.go`** constructs the extension with `harnest.NewExtension("stock", "0.1.0")`, attaches tools, MCP servers, SubAgents, or lifecycle hooks, and calls `harnest.RegisterExtension(Extension)` inside `init()`.
+- **Capabilities** such as `content.tools` and `lifecycle.tool` are declared both in `extension.yaml` and automatically on the Go builder (`ContributeTools` adds `content.tools`; `ContributeLifecycle` defaults to `lifecycle.agent` unless you pass explicit capability names).
 
 ## What to know before you build one
 
-- **Nothing is picked up by folder name.** Each folder you add must be listed under `contributes`. Harnest stops with an error if it finds a `tools` or `skills` folder that the manifest does not mention.
-- **It shares everything with the agent.** There is one Python process and one set of installed packages. An extension is not a sandbox, so read the code of any extension you did not write.
-- **Names must be unique.** If the agent and the extension both define a tool called `check_stock`, compiling fails.
-
-## Extensions you can start from
-
-| Extension | What it adds | Where it is |
-|---|---|---|
-| [Threadify](/harnest/build/extensions/official/threadify) | Shared business workflows and notifications | `official-extensions/threadify` |
-| Docker | Containers for [sandboxed code](/harnest/build/sandboxing) | `examples/extensions/docker` |
-| RAG | Document search with memory or PostgreSQL | `examples/rag-agent/extensions/rag` |
-| Hatchet | Jobs on an existing Hatchet worker | `examples/extensions/hatchet` |
-
-The folders are in the Harnest repository. The last three are examples: copy one, read it, and maintain your copy.
-
-For MCP servers and OpenAPI services you do not need an extension. Harnest has [MCP clients](/harnest/build/mcp-client) and an [OpenAPI bridge](/harnest/build/openapi-mcp) built in.
+- **Extensions run in the same Go process as the agent.** They share memory, credentials, and network access with your agent, so review the source code of any extension you install.
+- **No extra top-level files are allowed.** The extension root permits `extension.yaml`, `extension.go`, `go.mod`, `go.sum`, `README.md`, and declared contribution folders (`tools/`, `skills/`, `mcp/`, `subagents/`, `lifecycle/`, `lib/`).
+- **Names must be unique.** If the agent and an extension register the same tool name, compiling fails.
+- **For MCP servers and OpenAPI services**, you do not need a custom extension. Use Harnest's built-in [MCP Client](/harnest/build/mcp-client) and [OpenAPI bridge](/harnest/build/openapi-mcp).
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Use an extension" icon="plug" href="/harnest/build/extensions/use">
-    Find one, install it, and call it.
+    Install a local extension directory into an agent and configure it.
   </Card>
   <Card title="Create an extension" icon="plus" href="/harnest/build/extensions/create">
-    Build the stock example step by step and share it.
+    Build the stock extension step by step and compile it with `harnest test`.
   </Card>
-  <Card title="Startup, hooks, and requests" icon="arrows-rotate" href="/harnest/build/extensions/lifecycle">
-    Add rules, know who is asking, and record changes.
+  <Card title="Lifecycle and hooks" icon="arrows-rotate" href="/harnest/build/extensions/lifecycle">
+    Register hooks, order execution, and declare dependencies between extensions.
   </Card>
   <Card title="extension.yaml reference" icon="file-code" href="/harnest/build/extensions/manifest">
-    Every field and every capability.
+    Every field, runtime setting, and capability token.
   </Card>
 </CardGroup>

@@ -1,138 +1,70 @@
 ---
-title: "Use another framework"
-sidebarTitle: "Other frameworks"
+title: "Framework governance and plugins"
+sidebarTitle: "Framework governance"
 icon: "puzzle-piece"
-description: "Run an agent with a third-party framework or package your own framework adapter for Harnest."
+description: "How Harnest attaches Pack governance to Google ADK, LangGraph, and custom Python apps without replacing your runtime."
 ---
 
-Harnest comes with [ADK and LangGraph](/harnest/runtime/adk-and-langgraph). If your team uses another agent framework, a plugin can connect it, and you keep the same project layout, server, and tests. A plugin is a Python package. You can use one that somebody has written, or write your own.
+Harnest governs third-party Python agent apps in place rather than installing or wrapping them as managed frameworks. You install the offline `harnest` Python SDK into your existing environment and wire up either the built-in ADK/LangGraph helpers or `GovernanceCore` for any other framework.
 
-Most teams do not need this. It makes sense when you already have experience, or a lot of code, in another framework.
+## Built-in governance adapters
 
-## Use a plugin
+| Framework | Entrypoint | How enforcement attaches |
+|---|---|---|
+| Google ADK | `harnest.adk.govern(target, pack=...)` | Pins `HarnestPlugin` at `plugins[0]` ahead of all user `BasePlugin`s and `LlmAgent` callbacks; mutates redacted dict outputs in place |
+| LangGraph | `harnest.langgraph.govern(target, pack=...)` | Wraps `ToolNode` tools, injects an `AsyncCallbackHandler`, and calls `langgraph.types.interrupt()` inside checkpointed runs |
+| Custom Python framework | `GovernanceCore` + `SidecarClient` | Direct async calls to `before_model`, `after_model`, `before_tool`, `after_tool`, `list_pack_tools`, and `call_pack_tool` |
 
-The examples use a framework called `echo`, which does not exist. Take the real name and package from the plugin's documentation. Harnest installs the package and runs its code, so use only plugins that you trust.
+For Google ADK and LangGraph walkthroughs, see [Govern Google ADK and LangGraph apps](/harnest/runtime/adk-and-langgraph).
 
-<Tabs>
-  <Tab title="New project">
-    Run this in the parent of a new or empty directory.
+## Govern another Python framework with `GovernanceCore`
 
-    ```bash
-    harnest init support-agent --framework echo --framework-package "harnest-echo>=0.1,<1"
-    cd support-agent
-    ```
+If you use a custom Python agent loop or another framework, wrap its model and tool calls directly with `GovernanceCore`. You keep your own framework dependencies and execution loop.
 
-    Harnest installs the package, records the selection in `config.yaml`, and adds the plugin's starter files. The package and its dependencies must be available during initialization. If installation or rendering fails, Harnest rolls back the scaffold.
+```python custom_adapter.py
+from harnest import (
+    ApprovalRequest,
+    ApprovalRequiredError,
+    GovernanceCore,
+    PolicyDeniedError,
+    SidecarClient,
+)
 
-    Managed mode is the default. Add `--mode advanced` only if the plugin supplies an advanced `agent.py`. You cannot combine `--framework-package` with `--pack` or `--template`.
-  </Tab>
-  <Tab title="Existing project">
-    In your project directory, update the `framework` section under `spec`. Keep the rest of your [project configuration](/harnest/build/project-configuration).
 
-    ```yaml config.yaml
-    spec:
-      framework:
-        name: echo
-        package: "harnest-echo>=0.1,<1"
-        mode: managed
-    ```
+async def run_governed_tool(core: GovernanceCore, name: str, args: dict, fn):
+    # Evaluates Pack deny, require_approval, and modified_args hooks.
+    denial = await core.before_tool(name, args)
+    if denial is not None:
+        return denial
 
-    ```bash
-    harnest env sync .
-    ```
+    result = await fn(**args)
 
-    Sync installs the adapter without copying starter files over your code. Review any native targets, checkpoints, and framework extensions before switching. To switch back to a built-in framework, remove `package`, change `name`, and sync again.
-  </Tab>
-</Tabs>
+    # Evaluates Pack after_tool redaction/rewrite hooks.
+    rewritten, value = await core.after_tool(name, args, result)
+    return value if rewritten else result
 
-Keep the adapter requirement in `spec.framework.package`. Harnest manages it alongside its own dependencies, so a second declaration in your agent's `pyproject.toml` causes a dependency conflict.
 
-## Verify the installation
+client = SidecarClient(pack="./company-pack")
+core = GovernanceCore(
+    client,
+    framework="custom",
+    agent_name="billing-agent",
+)
+```
 
-Run `harnest doctor .` in the project directory to check the modules the plugin declares. The explicit `doctor --framework` flag accepts only built-in frameworks. If the CLI reports missing plugin metadata, run `harnest env sync .` first.
+`core.before_tool(...)` mutates `args` in place when a Pack hook returns `modified_args`, returns `{"error": ..., "denied_by_policy": True}` for `on_deny: tell_model`, raises `PolicyDeniedError` for `on_deny: end_run`, and calls your `approval_handler` or raises `ApprovalRequiredError` for `require_approval`.
 
-Review and commit both lock files.
+## Compose multiple Packs safely
 
-| File | What to check |
-|---|---|
-| `harnest-runtime.lock` | The resolved plugin package and its dependencies |
-| `harnest.lock` | The SDK distribution and exact version, plus the plugin's display name, capabilities, and doctor modules under `framework.plugin` |
+Pass a list of Packs (`pack=["./org-pack", "./team-pack"]`) when you want shared organization rules plus team-specific hooks or tools. Harnest combines Pack rules so stricter decisions always win: `deny` overrides `require_approval`, and `require_approval` overrides `allow`.
 
-The SDK and adapter can have different versions. For example, version `0.1.0` of the adapter might install version `2.3.0` of its SDK. The CLI uses the recorded capabilities to decide which commands apply. If the plugin declares `root-agent-subagents`, you can run `harnest add subagent helper --project .`.
+## Next steps
 
-## Write a plugin
-
-You write one class that tells Harnest how to build an agent in your framework, and how to run it.
-
-<Steps>
-  <Step title="Implement the framework hooks">
-    Create a subclass of `FrameworkAdapter` from `harnest.frameworks` in `harnest_echo/adapter.py`. Implement all abstract methods and the hooks for each capability you declare. Keep `__init__.py` light and import the SDK inside hook bodies so discovery works without loading the SDK.
-  </Step>
-  <Step title="Register the package">
-    Declare the SDK as a dependency of the adapter package and register the class in the `harnest.frameworks` entry-point group.
-
-    ```toml pyproject.toml
-    [project]
-    name = "harnest-echo"
-    version = "0.1.0"
-    dependencies = ["echo-sdk>=2,<3"]
-
-    [project.entry-points."harnest.frameworks"]
-    echo = "harnest_echo.adapter:EchoFramework"
-    ```
-  </Step>
-  <Step title="Describe the SDK and supported features">
-    Ship `framework.json` beside `adapter.py`. Match `name` to the entry-point name. Start with a lowercase letter and use up to 63 lowercase letters, digits, underscores, or hyphens.
-
-    ```json harnest_echo/framework.json
-    {
-      "name": "echo",
-      "display_name": "Echo",
-      "distribution": "echo-sdk",
-      "versions": ">=2,<3",
-      "requirements": ["echo-sdk>=2,<3"],
-      "doctor_modules": [{"module": "echo_sdk", "distribution": "echo-sdk"}],
-      "capabilities": ["root-agent-subagents"]
-    }
-    ```
-
-    Use the installed SDK distribution for `distribution` and the Python import path for each doctor module. Start with an empty `capabilities` list if your adapter requires no optional features.
-  </Step>
-  <Step title="Test the installed wheel">
-    Install your wheel in a clean environment with `harnest[test]` so `harnest.testing` can import pytest. In a Harnest project, run `harnest env sync . --profile development` to prepare that environment. Use the registered name to check that discovery finds your entry point and packaged metadata.
-
-    ```python test_adapter.py
-    from harnest.testing import assert_framework_adapter
-
-    def test_echo_adapter():
-        assert_framework_adapter("echo")
-    ```
-
-    [`assert_framework_adapter`](/harnest/reference/api/testing#assert_framework_adapter) checks the adapter class, required hooks, and declared capabilities. It also imports the module in a fresh interpreter to detect eager imports of the SDK modules listed in `doctor_modules`. Test a real invocation separately to verify hook behavior.
-  </Step>
-</Steps>
-
-### Choose capabilities
-
-Harnest rejects unknown capabilities during registration. When loading an adapter, it reports any missing abstract methods or required overrides.
-
-| Capability | What your adapter must support |
-|---|---|
-| `graphs` | Implement `lower_graph` to build native graphs. |
-| `framework-api-server` | Implement `exposes_framework_server` and `build_framework_server`. |
-| `framework-session-service` | Implement `host_sessions` and `accepts_framework_session_store`. |
-| `evals` | Implement `evaluator`, `run_builtin_evals`, and `playground_eval_agent_module`. |
-| `root-agent-subagents` | Build a managed root agent with discovered SubAgents. |
-| `generate-content-config` | Apply the agent's `generate_content_config`. Without this capability, Harnest warns and builds without the setting. |
-
-### Include starter files
-
-Package an optional `scaffold/` folder beside `framework.json`. Include the files in the wheel and check the result with `harnest init`.
-
-| Path | Purpose |
-|---|---|
-| `scaffold/starter/` | Add files to the shared scaffold before Harnest applies the mode and profile. |
-| `scaffold/advanced/agent.py` or `agent.py.tmpl` | Provide the native entrypoint required by `--mode advanced`. |
-
-Harnest renders files ending in `.tmpl` as Go templates and removes the suffix. Use `{{.Name}}` for the Python identifier, such as `support_agent` for `support-agent`. Keep `config.yaml`, `pyproject.toml`, `harnest.lock`, and `.harnest/` out of the scaffold. Use at most 200 UTF-8 files of up to 256 KiB each.
-
+<CardGroup cols={2}>
+  <Card title="ADK and LangGraph guide" icon="shield-check" href="/harnest/runtime/adk-and-langgraph">
+    Step-by-step setup for `harnest.adk.govern` and `harnest.langgraph.govern`.
+  </Card>
+  <Card title="Governance reference" icon="book" href="/harnest/reference/api/governance">
+    Policy rules, hook return shapes, and `GovernanceCore` methods.
+  </Card>
+</CardGroup>

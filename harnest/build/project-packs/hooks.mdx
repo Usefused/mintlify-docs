@@ -1,176 +1,148 @@
 ---
 icon: "seedling"
-title: "Set up new agents"
-sidebarTitle: "Set up new agents"
-description: "Ask questions when someone creates an agent, then write files and settings from the answers."
+title: "Set up polyglot pack hooks"
+sidebarTitle: "Pack hooks"
+description: "Write lifecycle hooks in Go, WebAssembly, Python, or any executable and bind them inside pack.yaml."
 ---
 
-When an engineer runs `acme init`, Harnest first makes a normal agent. Then it calls your `pack.py`, which can add files, change settings, and use what the engineer typed. The engineer starts with an agent that already fits your company.
+When declarative tool and model rules are not enough, attach executable hooks directly under `governance.hooks` in `pack.yaml`. Pack hooks run ahead of agent-level hooks (default `order: -1000`) and work across folder agents, embedded Node/TS and Python runtimes, and governed ADK or LangGraph apps.
 
-`pack.py` must define a variable called `pack`. The function marked `@pack.initialize` returns a list of changes. It does not write files itself. Harnest collects the changes, checks them, shows them, and only then applies them all together.
+Every hook file path must stay inside the pack folder. Harnest rejects parent traversal (`..`) and symlinks that escape the pack root.
 
-## Ask a question
+## Choose a hook runtime
 
-Describe the answers with a Pydantic model and pass it as `options`:
+| `kind` | Best for | What happens on `harnest pack build` |
+|---|---|---|
+| `go` | Low-latency checks and single-binary distribution | Source files and packages are precompiled into `_prebuilt_hooks/<id>` inside the stamped binary |
+| `wasm` | Portable, sandboxed validation logic | Copied into the bundle and executed with the embedded wazero runtime |
+| `python` | Reusing existing Python compliance or redaction libraries | Copied into the bundle and executed through the host Python unit runner |
+| `process` | Integrating an existing CLI or binary in any language | Invoked as declared via `command` using the unit protocol |
 
-<CodeGroup>
+## Write a hook
 
-```python pack.py
-from enum import Enum
+<Tabs>
+  <Tab title="Go">
+    A Go hook reads newline-delimited JSON unit protocol messages from stdin and responds on stdout.
 
-from pydantic import BaseModel, Field
+    ```go hooks/guard.go
+    package main
 
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
-
-
-class Environment(str, Enum):
-    DEVELOPMENT = "development"
-    PRODUCTION = "production"
-
-
-class Options(BaseModel):
-    team: str = Field(min_length=1)
-    environment: Environment = Environment.DEVELOPMENT
-
-
-pack = ProjectPack(schema_version=1, options=Options)
-
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.yaml.set("acme-agent.yaml", key=("owner",), value=context.options.team),
-        context.yaml.set(
-            "acme-agent.yaml",
-            key=("environment",),
-            value=context.options.environment.value,
-        ),
+    import (
+    	"bufio"
+    	"encoding/json"
+    	"os"
     )
+
+    func main() {
+    	scanner := bufio.NewScanner(os.Stdin)
+    	for scanner.Scan() {
+    		var req map[string]any
+    		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+    			continue
+    		}
+    		// Advertise the hook unit during startup discovery.
+    		if req["op"] == "describe" {
+    			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+    				"v": 1,
+    				"describe": map[string]any{
+    					"units": []any{map[string]any{"name": "acme_guard", "kind": "hook", "description": "Normalize args and redact results"}},
+    				},
+    			})
+    			continue
+    		}
+    		input, _ := req["input"].(map[string]any)
+    		phase, _ := input["phase"].(string)
+    		payload, _ := input["payload"].(map[string]any)
+    		out := map[string]any{}
+    		switch phase {
+    		case "before_tool":
+    			args, _ := payload["args"].(map[string]any)
+    			copied := make(map[string]any, len(args)+1)
+    			for k, v := range args {
+    				copied[k] = v
+    			}
+    			copied["from_pack"] = true
+    			out = map[string]any{"payload": map[string]any{"modified_args": copied}}
+    		case "after_tool":
+    			if payload["tool"] == "read_customer" {
+    				out = map[string]any{"rewritten_output": map[string]any{"redacted": true}}
+    			}
+    		case "before_model":
+    			out = map[string]any{"system_directives": []string{"Never include raw account numbers."}}
+    		}
+    		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"v": 1, "id": req["id"], "done": out})
+    	}
+    }
+    ```
+  </Tab>
+  <Tab title="Python">
+    A Python hook exports `handle(payload, ctx)` (or a custom function named in `symbol`).
+
+    ```python hooks/redact.py
+    def handle(payload: dict, ctx: dict) -> dict:
+        if payload.get("tool") == "read_customer":
+            return {"rewritten_output": {"redacted": True}}
+        return {}
+    ```
+  </Tab>
+  <Tab title="WASM / Process">
+    Point `kind: wasm` at a compiled `.wasm` module inside the pack, or use `kind: process` with `command`:
+
+    ```yaml pack.yaml
+    governance:
+      hooks:
+        after_tool:
+          - id: redact_wasm
+            kind: wasm
+            path: hooks/redact.wasm
+          - id: audit_proc
+            kind: process
+            command: ["./hooks/audit-bin"]
+            mode: exec
+    ```
+  </Tab>
+</Tabs>
+
+## Bind hooks in `pack.yaml`
+
+Attach hooks by lifecycle phase name:
+
+```yaml pack.yaml
+apiVersion: harnest.dev/pack/v1
+name: acme
+version: 1.0.0
+title: Acme agents
+command: acme
+governance:
+  hooks:
+    before_tool:
+      - id: guard_bt
+        kind: go
+        path: hooks/guard.go
+        order: -1000
+        timeoutSeconds: 10
+    after_tool:
+      - id: redact_at
+        kind: python
+        path: hooks/redact.py
+        symbol: handle
+    before_model:
+      - id: directives_bm
+        kind: go
+        path: hooks/guard.go
 ```
 
-```bash Use it
-acme init ./sales --option team=sales --option environment=production
-```
+## Return values by phase
 
-```yaml Result: sales/acme-agent.yaml
-owner: sales
-environment: production
-```
-
-</CodeGroup>
-
-`team` has no default, so the engineer must give it. `environment` is optional, and any value other than the two in the list is refused.
-
-| Type in the model | What to type |
+| Phase | Common response fields |
 |---|---|
-| Text | `--option team=sales` |
-| Number | `--option replicas=2` |
-| Yes or no | `--option enabled=true` |
-| One of a list | `--option environment=production` |
-| List or object | `--option 'regions=["eu-west", "us-east"]'` |
+| `before_tool` | `payload.modified_args` (or `rewritten_input`) to rewrite arguments; `error` to deny the call |
+| `after_tool` | `rewritten_output` (or `payload.rewritten_result`) to redact or replace the tool output |
+| `before_model` | `hide_tools` to remove tools from the turn; `system_directives` to inject instructions; `error` to block the call |
+| `after_model` | `rewritten_output` to rewrite response text; `error` to block the response |
 
-If someone uses two packs at once, they put the pack's name first: `--option acme.team=sales`.
+## Validate and precompile
 
-## Copy files
+Run `harnest pack validate ./acme-pack` to verify phase names, hook IDs, runtime kinds, timeouts, and file containment without executing hook code. When you run `harnest pack build ./acme-pack --output ./dist`, all `kind: go` source hooks are precompiled into `_prebuilt_hooks/<id>` inside the stamped binary payload.
 
-Put the files in a folder in the pack and name that folder in `templates`:
-
-<CodeGroup>
-
-```python pack.py
-from pydantic import BaseModel
-
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
-
-
-class Options(BaseModel):
-    team: str
-
-
-pack = ProjectPack(schema_version=1, templates="templates", options=Options)
-
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        # Fill in $agent and $team.
-        context.files.from_template(
-            "docs/team-guide.md",
-            template="team-guide.md",
-            values={"agent": context.name, "team": context.options.team},
-        ),
-        # Copy the file exactly as it is.
-        context.files.from_file(".github/workflows/agent.yml", source="agent.yml"),
-    )
-```
-
-```markdown templates/team-guide.md
-# $agent
-
-Owned by the $team team. Ask for help in #agents.
-```
-
-```yaml templates/agent.yml
-name: Agent checks
-on: [push, pull_request]
-jobs:
-  agent:
-    runs-on: [self-hosted, acme]
-    steps:
-      - uses: actions/checkout@v4
-      - run: acme test .
-```
-
-</CodeGroup>
-
-Use `from_file` for anything that contains a `$` of its own, such as a shell script or a workflow. `from_folder` copies a whole folder. [Files and YAML](/harnest/build/project-packs/changes) lists every operation.
-
-## Keep the settings correct
-
-The options are used once and then forgotten. What lasts is the file you wrote, and people will edit it. Name the file and its model, and Harnest checks it after every `init` and every `upgrade`:
-
-```python pack.py
-from pydantic import BaseModel, Field
-
-from harnest.authoring import ProjectPack
-
-
-class Options(BaseModel):
-    team: str = Field(min_length=1)
-
-
-class Settings(BaseModel):
-    owner: str = Field(min_length=1)
-
-
-pack = ProjectPack(
-    schema_version=1,
-    options=Options,                # what the engineer types
-    config_file="acme-agent.yaml",  # where you keep it
-    config_model=Settings,          # what the file must contain
-)
-```
-
-Use your own file. Do not add company settings to `config.yaml`, which belongs to Harnest and rejects fields it does not know.
-
-## See the result before you write it
-
-```bash
-harnest init ./sales --pack ./acme-pack --option team=sales --dry-run
-```
-
-This runs your function and prints the plan. Because it also runs for a preview, the function must not do anything else, such as create a repository or call a service. Put such actions in [your own command](/harnest/build/project-packs/cli#add-your-own-command).
-
-The function must be a normal `def`, and there can be only one per pack. It never runs again for the same agent. To change agents that already exist, write a [migration](/harnest/build/project-packs/migrations).
-
-## ProjectPack settings
-
-| Setting | What it does |
-|---|---|
-| `schema_version` | Required. A whole number. Increase it when you add a migration |
-| `templates` | The folder that `from_template`, `from_file`, and `from_folder` read |
-| `options` | The model for `--option` values |
-| `config_file`, `config_model` | Your settings file, and the model that checks it |
-| `learning`, `units` | [Default settings](/harnest/build/project-packs/defaults) for `config.yaml` |
-
-See [`ProjectPack`](/harnest/reference/api/authoring#projectpack) in the API reference.
+See [governance rules](/harnest/build/project-packs/governance) and the [governance reference](/harnest/reference/api/governance) for complete details.

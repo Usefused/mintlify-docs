@@ -5,38 +5,45 @@ sidebarTitle: "Review feedback"
 description: "Read the votes, and turn bad answers into tests."
 ---
 
-A thumb down tells you that something went wrong. It helps only if someone looks at it, finds the reason, and makes sure that it does not happen again. Harnest has an inbox for this.
+A thumbs-down rating tells you something went wrong. It helps only when someone reviews it, understands why, and prevents the same failure in future releases. Harnest provides a feedback inbox in Studio and over HTTP for this workflow.
 
-## In the playground
+## In Studio
 
-Run `harnest serve .`, rate an answer, and open **Feedback**. You can filter by rating, reason, and date, and mark a vote as reviewed when you have dealt with it.
+Run `harnest serve .`, rate an answer, and open **Feedback**. You can filter by rating, reason, and date, and mark votes as reviewed when you finish investigating them.
 
-For a bad answer, choose **Draft eval**. You write down a question like the one that went wrong, and the answer that would have been right. Harnest adds it to your [evaluations](/harnest/build/evaluations). From then on, each release is checked against it.
-
-Both fields are empty on purpose. The user's own words may be private, and their correction may be wrong. Write an example of your own.
+For a bad answer, click **Draft eval** to turn the failure into a test case in your [evaluations](/harnest/build/evaluations). Write a clean prompt and expected answer of your own rather than copying private user messages verbatim.
 
 ## In production
 
-The playground is not part of a deployed agent. There, the inbox is an API, and you can show it in your own admin tool. First say who may read it. People with this claim can see **all** votes and comments for the agent:
+When deploying a compiled agent without Studio, build your admin view on top of the feedback inbox API. First grant the `harnest:feedback:review` claim in your [authentication hook](/harnest/runtime/authentication-and-credentials) so only authorized reviewers can read all votes and comments:
 
-```python lifecycle/auth.py
-from harnest import lifecycle
-from harnest.auth import AuthenticationError, AuthPrincipal
-from harnest.lib.identity import check_token
+```go lifecycle/auth.go
+package lifecycle
 
+import (
+	"context"
+	"errors"
 
-@lifecycle.authenticate
-async def authenticate(connection, _principal):
-    user = await check_token(connection.headers.get("authorization"))
-    if user is None:
-        raise AuthenticationError()
-    return AuthPrincipal(
-        user_id=user.id,
-        claims={"harnest:feedback:review": "support-lead" in user.roles},
-    )
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+func RegisterAuth(reg *harnest.Registry) {
+	reg.OnAuthenticate(func(ctx context.Context, req harnest.AuthRequest) (*harnest.AuthPrincipal, error) {
+		user, err := checkToken(ctx, req.Header("authorization"))
+		if err != nil {
+			return nil, errors.New("unauthorized")
+		}
+		return &harnest.AuthPrincipal{
+			UserID: user.ID,
+			Claims: map[string]any{
+				"harnest:feedback:review": user.HasRole("support-lead"),
+			},
+		}, nil
+	})
+}
 ```
 
-The claim must be `True` or `False`. `check_token` is your own code.
+The claim value must be a boolean (`true` or `false`).
 
 <CodeGroup>
 
@@ -52,25 +59,19 @@ curl -sS -X PUT https://support.example.com/feedback/inbox/resp_3836bfb2 \
   -d '{"revision": 1, "reviewed": true}'
 ```
 
-```bash May I review?
+```bash Check reviewer access
 curl -sS -o /dev/null -w '%{http_code}\n' -I https://support.example.com/feedback/inbox \
   -H "Authorization: Bearer $TOKEN"
 ```
 
 </CodeGroup>
 
-| Filter | |
+| Filter | Meaning |
 |---|---|
-| `rating` | `positive` or `negative` |
-| `reviewed` | `true` or `false` |
-| `reason` | One of your reason codes |
-| `since`, `until` | When the answer was given, in seconds since 1970 |
-| `limit`, `cursor` | Up to 100 at a time. Send `nextCursor` back as `cursor` |
+| `rating` | `positive` or `negative`. |
+| `reviewed` | `true` or `false`. |
+| `reason` | One of your configured reason codes. |
+| `since`, `until` | Unix timestamp bounds (seconds since epoch). |
+| `limit`, `cursor` | Up to 100 items per page. Pass `nextCursor` back as `cursor`. |
 
-The answer also contains totals: how many answers there were, and how many were rated. They ignore your filters, except for the dates.
-
-`revision` is the version of the vote that you have read. If the user has changed the vote since, you get `412`. Read it again. When a user changes a vote, it becomes open again. When they withdraw it, it disappears.
-
-The last command returns `204` if you may review. Use it to decide whether to show the page.
-
-A reviewer cannot change what the user wrote.
+The response also includes aggregate counts that ignore filters other than the date bounds. Pass the vote's `revision` when marking it reviewed—if the user updated their vote in the meantime, the API returns `412` so you can reload before acknowledging it.

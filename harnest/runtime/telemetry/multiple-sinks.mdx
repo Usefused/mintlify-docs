@@ -5,61 +5,55 @@ sidebarTitle: "Several destinations"
 description: "Use one system for debugging and another for audits."
 ---
 
-Your developers look at traces in one tool. Your compliance team needs the logs in an archive. Environment variables can name only one address, so you write each destination as a function.
+Your engineering team may view traces in one platform while compliance archives logs in another. Environment variables specify a single OTLP endpoint, so you have two ways to deliver telemetry to multiple backends.
 
-<CodeGroup>
+## Option 1: Fan out with an OpenTelemetry Collector (recommended)
 
-```python lifecycle/telemetry.py
-import os
+Point your agent at one [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) using the [single-destination environment variables](/harnest/runtime/telemetry/single-sink), and configure the collector to export to debugging, metrics, and archive backends. You can add or swap destinations without recompiling or restarting agents.
 
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+## Option 2: Register a fan-out `SpanExporter` in Go
 
-from harnest import lifecycle
-from harnest.telemetry import TelemetryExporter
+When you need custom routing or filtering inside the agent binary, implement `harnest.SpanExporter` to forward completed `ExportedSpan` batches to multiple sinks and register it with `harnest.RegisterTelemetryExporter`:
 
+```go lifecycle/telemetry.go
+package lifecycle
 
-@lifecycle.telemetry_exporter
-def developers() -> TelemetryExporter:
-    """Traces and logs for debugging."""
-    url = os.environ["DEBUG_OTLP_URL"]
-    headers = {"Authorization": f"Bearer {os.environ['DEBUG_OTLP_TOKEN']}"}
-    return TelemetryExporter(
-        name="developers",
-        traces=OTLPSpanExporter(endpoint=f"{url}/v1/traces", headers=headers),
-        logs=OTLPLogExporter(endpoint=f"{url}/v1/logs", headers=headers),
-    )
+import (
+	"context"
+	"errors"
 
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-@lifecycle.telemetry_exporter
-def audit_archive() -> TelemetryExporter:
-    """Only logs, kept for audits."""
-    url = os.environ["AUDIT_OTLP_URL"]
-    return TelemetryExporter(
-        name="audit-archive",
-        logs=OTLPLogExporter(endpoint=f"{url}/v1/logs"),
-    )
+type MultiExporter struct {
+	Sinks []harnest.SpanExporter
+}
+
+func (m *MultiExporter) ExportSpans(ctx context.Context, spans []harnest.ExportedSpan) error {
+	var errs []error
+	for _, sink := range m.Sinks {
+		if err := sink.ExportSpans(ctx, spans); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m *MultiExporter) Shutdown(ctx context.Context) error {
+	var errs []error
+	for _, sink := range m.Sinks {
+		if err := sink.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func RegisterMultiTelemetry(reg *harnest.Registry, sinks ...harnest.SpanExporter) {
+	reg.RegisterTelemetryExporter(&MultiExporter{Sinks: sinks})
+}
 ```
 
-```bash Start it
-export DEBUG_OTLP_URL=https://debug.example.com
-export DEBUG_OTLP_TOKEN=your-token
-export AUDIT_OTLP_URL=https://archive.example.com
-harnest serve .
-```
+If one sink returns an error or times out, the remaining sinks still receive the batch. Set `HARNEST_OTEL_ENABLED=false` if you want to disable the environment-configured OTLP exporter while keeping your custom Go exporter active.
 
-</CodeGroup>
-
-Each destination has its own name. It can take traces, logs, or both. If one of them does not answer, the others still work, and so does the agent.
-
-The exporters for OTLP over HTTP are included. If your system needs a different one, add its package to `pyproject.toml` and return it here.
-
-## Together with the environment variables
-
-These functions are *added* to the address in `OTEL_EXPORTER_OTLP_ENDPOINT`. If you set both, everything in it is sent there too. `HARNEST_OTEL_ENABLED=false` turns off only the one from the environment.
-
-## Or let a collector do it
-
-If several agents send to the same places, you may not want this in each project. Run an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/), send everything [there](/harnest/runtime/telemetry/single-sink), and let it pass the data on. You can then add a destination without changing an agent.
-
-See the [telemetry reference](/harnest/reference/api/telemetry#exporter-factory-contract) for the details.
+See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SpanExporter` and `ExportedSpan`.

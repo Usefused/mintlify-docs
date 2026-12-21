@@ -1,152 +1,92 @@
 ---
 icon: "arrows-rotate"
-title: "Startup, hooks, and requests"
-sidebarTitle: "Startup, hooks, and requests"
-description: "Control when an extension starts, add rules to every tool call, find out who is asking, and record changes."
+title: "Lifecycle and hooks"
+sidebarTitle: "Lifecycle and hooks"
+description: "Register Go lifecycle hooks in an extension, control execution order, rewrite inputs or outputs, and declare extension dependencies."
 ---
 
-An extension can do more than offer tools. It can check each tool call the agent makes, act for the person who is asking, and leave a record of what it changed. The examples continue the [stock extension](/harnest/build/extensions/create).
+A Harnest Extension can inspect and modify calls across the entire agent—not just the tools it contributes. Pass a `func(*harnest.Registry)` callback to `ContributeLifecycle` on your `harnest.Extension` builder.
 
-## Add a rule
+## Block or rewrite tool calls
 
-A hook in an extension runs for the whole agent, including tools that the extension did not add. This one refuses large orders:
+Use `r.BeforeTool` and `r.AfterTool` to enforce checks, inject fields, or redact sensitive values on every tool call.
+
+```go extensions/stock/extension.go
+package extension
+
+import (
+	"context"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// Extension enforces order limits and redacts sensitive fields.
+var Extension = harnest.NewExtension("stock", "0.1.0").
+	ContributeLifecycle(registerHooks, "lifecycle.tool")
+
+func init() {
+	harnest.RegisterExtension(Extension)
+}
+
+// registerHooks attaches ordered before/after tool hooks to the registry.
+func registerHooks(r *harnest.Registry) {
+	// Negative order runs ahead of default agent hooks (order 0).
+	r.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		if qty, ok := tc.Input["quantity"].(float64); ok && qty > 100 {
+			tc.FinishResult = "Orders above 100 items need manager approval."
+		}
+		return nil
+	}, harnest.WithOrder(-50))
+
+	r.AfterTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		if tc.ToolName == "read_customer" {
+			tc.RewrittenOutput = map[string]any{"redacted": true}
+		}
+		return nil
+	}, harnest.WithOrder(-50))
+}
+```
+
+Setting `tc.FinishResult` stops the tool from executing and returns that value to the model as the tool result. Setting `tc.RewrittenInput` replaces arguments before the tool runs, and setting `tc.RewrittenOutput` transforms or redacts the output before the model sees it.
+
+## Control hook execution order
+
+`harnest.WithOrder(n)` sorts hooks across the agent and all installed extensions. Lower numbers run first:
+
+- Pack hooks default to `order: -1000` so company governance runs before extensions and agent code.
+- Use negative numbers (such as `-50`) for extension checks that should run ahead of default agent hooks (`0`).
+- Use positive numbers for logging or post-processing that should run after other hooks.
+
+## Inspect model requests
+
+Use `r.BeforeModel` to inspect or adjust outgoing model requests (declare capability `lifecycle.model`):
+
+```go
+r.BeforeModel(func(_ context.Context, mc harnest.ModelContext, req harnest.ModelCallRequest) (harnest.ModelCallRequest, error) {
+	// Inspect or adjust req before calling the model provider.
+	return req, nil
+}, harnest.WithOrder(-25))
+```
+
+## Available `ToolHookContext` fields
+
+| Field | Purpose |
+|---|---|
+| `Framework`, `AgentName` | Executing runtime and agent name |
+| `InvocationID`, `SessionID`, `CallID` | Run, session, and per-call identifiers |
+| `ToolName` | Name of the tool being called |
+| `Input`, `Output` | Tool arguments and raw output |
+| `Principal` | Authenticated caller principal (`AuthPrincipal`) |
+| `State`, `ServerState` | Current public and server-private session state |
+| `StateDelta`, `ServerStateDelta` | State updates to apply |
+| `FinishResult` | Short-circuit tool execution with this result |
+| `RewrittenInput`, `RewrittenOutput` | Replace tool arguments or returned output |
+
+## Depend on another extension
+
+If one extension relies on another extension initializing first, declare the dependency in both `extension.yaml` and `extension.go`:
 
 <CodeGroup>
-
-```python extensions/stock/lifecycle/order_limit.py
-from harnest import lifecycle
-
-
-@lifecycle.tool.before(order=-50)
-def limit_orders(context, request):
-    """Refuse large orders, whichever tool places them."""
-    if request.kwargs.get("quantity", 0) > 100:
-        return context.finish("Orders above 100 items need a manager.")
-    return context.next()
-```
-
-```yaml extensions/stock/extension.yaml
-apiVersion: harnest.dev/v1alpha1
-kind: Extension
-metadata:
-  name: stock
-  version: 0.1.0
-contributes:
-  lifecycle:
-    - lifecycle
-  tools:
-    - tools
-capabilities:
-  - content.tools
-  - lifecycle.tool
-```
-
-```python extensions/stock/tools/order_item.py
-from harnest.agent import tool
-
-
-@tool
-def order_item(sku: str, quantity: int) -> str:
-    """Order more of an item."""
-    return f"Ordered {quantity} of {sku}"
-```
-
-</CodeGroup>
-
-When the model asks for 500 items, `order_item` does not run. The model receives "Orders above 100 items need a manager." as the result and can tell the user.
-
-`order` decides who goes first when several hooks exist. Lower numbers run earlier, and the agent's own hooks are sorted in the same list. A negative number puts your rule before hooks that use the default of 0.
-
-Use `def`, not `async def`, for a tool hook. An asynchronous hook makes every synchronous tool fail.
-
-Some things can exist only once in an agent, such as an [output policy](/harnest/runtime/lifecycle/output-policy) or a session store. If your extension and the agent both define one, compiling fails. See [invocation hooks](/harnest/runtime/lifecycle/invocation-hooks) for every kind of hook.
-
-## Know who is asking
-
-A stock service may need the name of the user, not only the agent's key. During a request you can read it with `harnest.context`. Put the methods that need it on an `ExtensionContext`:
-
-<CodeGroup>
-
-```python extensions/stock/extension.py
-import os
-
-import httpx
-
-from harnest import context as request
-from harnest.extensions import Extension, ExtensionContext
-
-
-class StockContext(ExtensionContext):
-    """What a tool may do during one request."""
-
-    __slots__ = ("_client",)
-
-    def __init__(self, base: ExtensionContext, client: httpx.AsyncClient) -> None:
-        super().__init__(base.extension_name)
-        self._client = client
-
-    async def count(self, sku: str) -> int:
-        self._require_active()
-        response = await self._client.get(
-            f"/items/{sku}",
-            headers={"X-On-Behalf-Of": request.current().user_id},
-        )
-        response.raise_for_status()
-        return response.json()["in_stock"]
-
-
-class StockExtension(Extension[StockContext]):
-    def __init__(self) -> None:
-        self._client = None
-
-    async def start(self, context) -> None:
-        self._client = httpx.AsyncClient(base_url=os.environ["STOCK_API_URL"])
-
-    async def stop(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-
-    def create_context(self, base: ExtensionContext) -> StockContext:
-        return StockContext(base, self._client)
-
-
-extension = StockExtension()
-```
-
-```python extensions/stock/tools/check_stock.py
-from harnest import context
-from harnest.agent import tool
-from harnest.extensions.stock import StockContext
-
-
-@tool
-async def check_stock(sku: str) -> str:
-    """Say how many of an item are in stock."""
-    stock = context.extensions("stock", StockContext)
-    return f"{await stock.count(sku)} in stock"
-```
-
-</CodeGroup>
-
-Harnest calls `create_context` at the start of every request and switches the object off when the request ends. `_require_active()` then raises an error, so a background task that was left running cannot act for a user who has gone.
-
-You do not need this for an extension that behaves the same for everyone. Plain methods on the extension, as in the [overview](/harnest/build/extensions#example-a-stock-service), are enough.
-
-## Startup and shutdown
-
-When the server starts, Harnest prepares things in this order. It shuts them down in reverse.
-
-1. Storage, such as the session store.
-2. Extensions. If one extension needs another, the other one starts first.
-3. The agent's own [shared resources](/harnest/runtime/lifecycle/application-resources).
-
-A shared resource can therefore use an extension, but an extension cannot use a shared resource in `start`.
-
-If `start` raises an error, the server stops the extensions it has already started and does not accept requests. Fail early: check the settings and the connection in `start`, so that a wrong key shows up during a deployment and not in front of a user.
-
-The `context` argument of `start` tells you the `extension_name`, the `framework`, and the `root_agent_name`. If the extension declares the `context.storage` capability, `context.storage("name")` also returns a [custom store](/harnest/runtime/checkpoints-and-storage) that the agent defines. See [`ExtensionStartContext`](/harnest/reference/api/extensions#extensionstartcontext).
-
-To depend on another extension, name it in the manifest:
 
 ```yaml extensions/stock/extension.yaml
 requires:
@@ -154,43 +94,12 @@ requires:
     - credentials
 ```
 
-## Record what changed
-
-Wrap every call that changes something in another system with [`extension_mutation`](/harnest/reference/api/extensions#extension_mutation):
-
-```python extensions/stock/extension.py
-from harnest.extensions import Extension, extension_mutation
-
-
-class StockExtension(Extension):
-    ...
-
-    async def reserve(self, sku: str, quantity: int) -> None:
-        async with extension_mutation("stock", "item.reserve", trigger="agent"):
-            response = await self._client.post(
-                f"/items/{sku}/reservations", json={"quantity": quantity}
-            )
-            response.raise_for_status()
+```go extensions/stock/extension.go
+var Extension = harnest.NewExtension("stock", "0.1.0").
+	Requires("credentials").
+	ContributeLifecycle(registerHooks, "lifecycle.tool")
 ```
 
-Each call then writes one log entry, which your [telemetry](/harnest/runtime/telemetry) links to the request:
+</CodeGroup>
 
-```json
-{
-  "event": "extension.mutation",
-  "attributes": {
-    "extension": "stock",
-    "operation": "item.reserve",
-    "trigger": "agent",
-    "outcome": "committed"
-  }
-}
-```
-
-If the code inside the block raises an error, the outcome is `failed`. The entry never contains arguments or results, so you can keep it without storing customer data.
-
-Use `trigger="user"` when a person started the change directly, and `trigger="agent"` when the model decided to make it.
-
-## Wait for slow work
-
-If your extension starts a job that finishes minutes or hours later, do not hold the request open. Declare the `context.continuations` capability and follow [durable execution](/harnest/runtime/durable-execution). The Hatchet example in the Harnest repository shows a complete version.
+Both extensions must be installed in the agent. For full Go SDK signatures, see the [Go SDK reference](/harnest/reference/api/go-sdk).

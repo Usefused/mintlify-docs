@@ -5,94 +5,94 @@ sidebarTitle: "Go to production"
 description: "What to set up before real users talk to your agent."
 ---
 
-On your laptop, there is one user, a restart does not matter, and nobody is listening on the network. None of that is true in production. This page goes through what you need, in the order in which to do it.
+On your laptop, there is one user, a restart does not matter, and only localhost can reach the port. None of that holds in production. Follow these steps before opening your agent to real users.
 
 ## 1. Know who is asking
 
-Without sign-in, everyone who can reach the server can use the agent, and all of them share one anonymous user, with the same conversations and memories.
+Without authentication, everyone who reaches the server shares a single anonymous user with shared conversations and memories. Register `OnAuthenticate` in Go (or `lifecycle.authenticate` in a unit hook synced via `harnest units sync`):
 
-```python lifecycle/auth.py
-import os
+```go lifecycle/auth.go
+package lifecycle
 
-import jwt
+import (
+	"context"
+	"errors"
+	"strings"
 
-from harnest import lifecycle
-from harnest.auth import AuthenticationError, AuthPrincipal
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-
-@lifecycle.authenticate
-async def authenticate(connection, _principal):
-    token = connection.headers.get("authorization", "").removeprefix("Bearer ")
-    try:
-        claims = jwt.decode(
-            token,
-            os.environ["JWT_PUBLIC_KEY"],
-            algorithms=["RS256"],
-            audience="support-agent",
-        )
-    except jwt.PyJWTError as error:
-        raise AuthenticationError() from error
-    return AuthPrincipal(user_id=claims["sub"], claims={"role": claims.get("role")})
+func RegisterAuth(reg *harnest.Registry) {
+	reg.OnAuthenticate(func(ctx context.Context, req harnest.AuthRequest) (*harnest.AuthPrincipal, error) {
+		raw := strings.TrimPrefix(req.Header("authorization"), "Bearer ")
+		if raw == "" {
+			return nil, errors.New("missing bearer token")
+		}
+		// Replace verifyJWT with your identity provider's verification logic.
+		sub, role, err := verifyJWT(ctx, raw)
+		if err != nil {
+			return nil, err
+		}
+		return &harnest.AuthPrincipal{
+			UserID: sub,
+			Claims: map[string]any{"role": role},
+		}, nil
+	})
+}
 ```
 
-This one checks a JWT from your login service. Add `pyjwt[crypto]` to your `pyproject.toml`. See [authentication](/harnest/runtime/authentication-and-credentials). If some users may do more than others, also [limit permissions](/harnest/runtime/agent-runtime-principals).
+See [authentication and credentials](/harnest/runtime/authentication-and-credentials). To restrict which tools each user can call, also configure [Agent Runtime Principals](/harnest/runtime/agent-runtime-principals).
 
-## 2. Keep conversations
+## 2. Persist conversations and work in progress
 
-Put sessions, unfinished work, and memories [into a database](/harnest/runtime/checkpoints-and-storage#use-one-database-for-everything). Then a restart loses nothing, and you can run more than one server.
+Use built-in SQLite for a single server, or wire an opt-in Go store module (`sdk/go/stores/postgres` or `sdk/go/stores/redis`) plus a `DurabilityStore` for multi-replica deployments. See [memory and storage](/harnest/runtime/checkpoints-and-storage).
 
-Saving alone does not make a run continue after a restart. For that, make the agent [durable](/harnest/runtime/durable-execution).
+## 3. Require approvals for irreversible actions
 
-## 3. Ask before anything that cannot be undone
+Review every tool that charges money, deletes records, or sends external messages. Add [human approvals](/harnest/build/human-in-the-loop) anywhere a mistaken tool call would be costly.
 
-Go through your tools. For each one that spends money, deletes something, or writes to a customer, ask yourself what happens if the model calls it by mistake. Add an [approval](/harnest/build/human-in-the-loop) where the answer is bad.
+## 4. Configure limits and network binding
 
-## 4. Set the limits
+[Configure the server](/harnest/runtime/serving/server-configuration): bind host, port, `allowRemote`, request timeout, concurrency cap, and payload size limit.
 
-[Configure the server](/harnest/runtime/serving/server-configuration): the address, how long an answer may take, and how many requests run at once. Set a [spending limit](/harnest/build/models-and-libraries/token-utilisation) for each conversation, too.
+## 5. Enable observability and evaluations
 
-## 5. See what it does
+Export [traces and logs](/harnest/runtime/telemetry) over OTLP to your observability backend. Run your [evaluations](/harnest/build/evaluations) before each release.
 
-Send [traces and logs](/harnest/runtime/telemetry) to a place where you can search them. Run your [evaluations](/harnest/build/evaluations) before each release, and [score real answers](/harnest/build/evaluations/online-evaluation) after it.
+## 6. Compile and run the native binary
 
-## 6. Build and start
+Harnest compiles your project into a single self-contained native executable:
 
 <CodeGroup>
 
 ```bash Build
-harnest env sync . --frozen
-harnest test .
-harnest compile . --output dist/support-agent
+harnest compile . --output ./dist/agent --format executable
 ```
 
 ```bash Start
 export DATABASE_URL=postgresql://...
 export OPENAI_API_KEY=...
-dist/support-agent/harnest-agent serve
+./dist/agent serve --server-config ./server.yaml
 ```
 
 </CodeGroup>
 
-`--frozen` fails if the lock file does not match the project, so that you test and ship the same packages. The [compiled agent](/harnest/build/compile) has no playground and no trace viewer.
+Pass secrets via environment variables or your platform secret manager—never bake them into the binary. For embedded child-process deployments, launch with `--watch-stdin` (or `HARNEST_WATCH_STDIN=1`) so the agent shuts down cleanly if its parent process exits.
 
-Pass keys as environment variables or from your secret store. They are not part of the compiled agent.
+## What your platform provides
 
-## What Harnest does not do
-
-Your platform has to provide these:
-
-- **HTTPS.** Put a proxy or load balancer in front.
-- **Restarting** the agent when it stops. `GET /healthz` tells you if it is running.
-- **More servers** when there is more to do. They can share the work if they use the same database.
-- **Backups** of the database.
+- **Edge TLS termination** via your load balancer or reverse proxy (or configure `server.tls` directly).
+- **Process supervision and restarts**, monitoring `GET /healthz`.
+- **Horizontal scaling** across replicas sharing the same persistent store.
+- **Database backups and retention.**
 
 ## Where to run it
 
 <CardGroup cols={2}>
   <Card title="Containers and Kubernetes" icon="cubes" href="/harnest/runtime/serving/provisioning">
-    Describe the agent and its database in one file.
+    Notes on running compiled agent images in Docker or Kubernetes.
   </Card>
   <Card title="Hostlier" icon="cloud-arrow-up" href="/harnest/runtime/serving/hostlier">
-    Deploy to a server of your own.
+    Deploy to your own server with managed Redis and TLS.
   </Card>
 </CardGroup>

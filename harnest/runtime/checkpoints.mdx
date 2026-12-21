@@ -2,120 +2,42 @@
 icon: "bookmark"
 title: "Checkpoints"
 sidebarTitle: "Checkpoints"
-description: "What Harnest saves while the agent works, and how to use your own framework's checkpoints."
+description: "What Harnest saves while the agent works, and how runs resume after pauses or restarts."
 ---
 
-A checkpoint is a saved copy of a run that has not finished. With it, the agent can continue after a crash, or after waiting two days for an approval.
+A checkpoint is a saved snapshot of a run that has not finished yet. With checkpoints, an agent can resume after a process crash or after waiting days for a human approval or client tool result.
 
-You normally do not work with checkpoints. You make the agent [durable](/harnest/runtime/durable-execution#choose-what-to-recover), [choose a database](/harnest/runtime/task-storage#choose-a-provider), and Harnest saves and loads them.
-
-Read on if you want to know what is in your database, or if you use [advanced mode](/harnest/runtime/adk-and-langgraph#advanced-mode).
+You usually do not manipulate checkpoints directly. Mark your agent, graph, or unit as [durable](/harnest/runtime/durable-execution#choose-what-to-recover), configure a [durability store](/harnest/runtime/task-storage#choose-a-provider), and Harnest persists and restores checkpoints automatically.
 
 ## What is saved
 
-| | Why |
+| Field | Why Harnest saves it |
 |---|---|
-| Whether the run is working, waiting, done, failed, or cancelled | So that only one server continues it |
-| A snapshot from ADK or LangGraph | To continue at the right place |
-| Results of parallel steps that are done | So that they do not run again |
-| What it is waiting for | To continue when the answer comes |
-| The final answer | So that any server can return it |
+| Run status (`RunStatusRecord`) | Tracks whether the run is active, suspended, completed, failed, or canceled. |
+| Active waits (`WaitRecord`) | Records pending human approvals, client-tool calls, and `continuation_id` metadata. |
+| Durable step journal | Stores completed step results under `(session_id, key)` so retries replay cached results instead of repeating side effects. |
+| Session checkpoint (`SuspendInfo`) | Captures suspend reason, message, payload, and state inside `SessionRecord.Checkpoint`. |
+| Run leases | Prevents two server replicas from resuming the same run simultaneously. |
+| Final response | Lets any replica serve `GET /responses/{id}` after completion. |
 
-A checkpoint is not the conversation. The [session](/harnest/runtime/session-storage) holds the finished messages. The checkpoint holds what happens in between, and is of no use once the run is done.
+A checkpoint is separate from the conversation transcript. The [session](/harnest/runtime/session-storage) holds completed messages, while the checkpoint and journal hold in-flight execution state until the run finishes.
 
-A snapshot contains what the model saw. [Encrypt it](/harnest/runtime/task-storage#protect-stored-values) if you need to. Harnest does not write its contents into logs or traces.
+<Note>
+  Snapshots and journal values may contain tool outputs or model prompts. Wrap sensitive payloads with a [`DurabilityCodec`](/harnest/runtime/task-storage#protect-stored-values) to encrypt them before storage.
+</Note>
 
-## More than one server
+## Checkpoints across multiple replicas
 
-Use the same database for all. If one server stops, another takes over its runs. Two servers never continue the same run at once. See [recover and reconnect](/harnest/runtime/durable-execution/recover-and-reconnect#run-multiple-replicas).
+Point every replica at the same session and durability store. When one server stops mid-run, another replica acquires the run lease and continues from the last saved checkpoint or journal entry. Two replicas never execute the same run at the same time. See [recover and reconnect](/harnest/runtime/durable-execution/recover-and-reconnect#run-multiple-replicas).
 
-## When you switch frameworks
+## Native checkpoints vs. external framework apps
 
-ADK cannot read a snapshot from LangGraph, or the other way round. Let all runs finish before you [switch](/harnest/runtime/adk-and-langgraph#switch-frameworks). Conversations are kept.
+The native Harnest Go runtime stores checkpoints through `harnest.SessionStore` (journal and `SessionRecord.Checkpoint`) and `harnest.DurabilityStore` (`RunStatusRecord`, `WaitRecord`, leases, and `A2ATaskRecord`).
 
-## Configure advanced framework ownership
+If you run an existing ADK or LangGraph application and want Harnest governance around it, wrap your app in-process with `harnest.adk.govern` or `harnest.langgraph.govern` as described in [ADK and LangGraph](/harnest/runtime/adk-and-langgraph). Your ADK or LangGraph app keeps owning its own graph or session checkpointer while Harnest enforces policy, telemetry, and approvals.
 
-If you build the framework's object yourself, you choose who looks after the checkpoints.
+## Good to know
 
-<Tabs>
-  <Tab title="LangGraph">
-    The simple way is to leave it to Harnest. Compile the graph without a checkpointer and use `durable`:
-
-    ```python agent.py
-    from harnest import durable
-    from harnest.lib.graph import builder
-
-    root_agent = durable.Agent.advanced(builder.compile())
-    ```
-
-    If the graph needs a checkpointer of its own, for example because you call it from other code too, take one from the same store:
-
-    <CodeGroup>
-
-    ```python agent.py
-    from harnest import durable
-    from harnest.lib.graph import builder
-    from harnest.lib.state import state
-
-    root_agent = durable.Agent.advanced(
-        builder.compile(checkpointer=state.framework_checkpointer())
-    )
-    ```
-
-    ```python lib/state.py
-    import os
-
-    from harnest.store import PostgresStore
-
-    state = PostgresStore(os.environ["DATABASE_URL"])
-    ```
-
-    ```python lifecycle/storage.py
-    from harnest import lifecycle
-    from harnest.lib.state import state
-
-
-    @lifecycle.storage.sessions
-    @lifecycle.storage.durability
-    def storage():
-        return state
-    ```
-
-    </CodeGroup>
-
-    If you already have one of LangGraph's savers and want to keep it, wrap it in [`LangGraphStore`](/harnest/reference/api/frameworks-langgraph#langgraphstore). Return the wrapper from `@lifecycle.storage.durability`, and use another store for sessions.
-  </Tab>
-  <Tab title="ADK">
-    Leave it to Harnest. Use one of its stores and wrap your agent with `durable`:
-
-    <CodeGroup>
-
-    ```python agent.py
-    from harnest import durable
-    from harnest.lib.support import support
-
-    root_agent = durable.Agent.advanced(support)
-    ```
-
-    ```python lifecycle/storage.py
-    import os
-
-    from harnest import lifecycle
-    from harnest.store import PostgresStore
-
-
-    @lifecycle.storage.sessions
-    @lifecycle.storage.durability
-    def storage():
-        return PostgresStore(os.environ["DATABASE_URL"])
-    ```
-
-    </CodeGroup>
-
-    <Warning>
-      [`ADKStore`](/harnest/reference/api/frameworks-adk#adkstore) is meant for teams that want to keep ADK's own session service. In version 0.4.0, the project compiles with it, but the server does not start: "ADKStore cannot be combined with an injected ADK session service". Use one of Harnest's stores for now.
-    </Warning>
-  </Tab>
-</Tabs>
-
-`LangGraphStore` can do only what LangGraph can do. Waiting for tasks and continuing on another server need one of Harnest's own stores.
+- Built-in in-memory and SQLite backends work out of the box with zero external dependencies.
+- The opt-in Go store modules (`sdk/go/stores/postgres` and `sdk/go/stores/redis`) persist `SessionRecord.Checkpoint` and durable journal entries via `GetJournal` / `PutJournal`.
+- See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SessionRecord`, `SuspendInfo`, `WaitRecord`, `RunStatusRecord`, and `DurabilityStore`.

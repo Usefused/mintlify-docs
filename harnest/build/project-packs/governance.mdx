@@ -1,0 +1,245 @@
+---
+icon: "shield"
+title: "Governance rules"
+sidebarTitle: "Governance"
+description: "Write declarative governance rules and lifecycle hooks once in pack.yaml, compose multiple packs safely, and enforce them across every agent runtime."
+---
+
+Every team ships agents with different tools, models, and frameworks. Declarative governance lets you put company rules in one `pack.yaml` file and enforce them everywhere without editing individual agents.
+
+When Harnest loads a pack, it reads the `governance:` block, hashes the pack folder for a deterministic SHA-256 digest, and applies the rules before the agent's own hooks run. Agents cannot remove or weaken a rule that a pack sets.
+
+## Declarative rules in `pack.yaml`
+
+The example below blocks destructive tools, requires approval before payments, restricts models and token budgets, hides internal trace metadata, protects session state keys, and requires telemetry and authentication.
+
+```yaml pack.yaml
+apiVersion: harnest.dev/pack/v1
+name: acme-gov
+version: 1.0.0
+title: Acme Governance
+command: acme-harnest
+governance:
+  enforcement: strict
+  auth:
+    mode: jwt_jwks
+    jwksUrlEnv: ACME_JWKS_URL
+    requiredClaims:
+      aud: acme-agents
+  tools:
+    allow:
+      - lookup_*
+      - read_*
+      - pay_*
+    deny:
+      - delete_*
+      - drop_table
+    requireApproval:
+      - tools:
+          - pay_*
+        message: "Approve invoice payment?"
+        onDeny: end_run
+  models:
+    allowedProviders:
+      - openai
+      - anthropic
+    allowedModels:
+      - gpt-4o
+      - claude-sonnet-4*
+    tokenPolicy:
+      maxInputTokens: 24000
+      maxOutputTokens: 4000
+      maxTotalTokens: 32000
+      onExceed: error
+  output:
+    toolActivity: false
+    agentMetadataMode: suppress
+    persistRawAgentMetadata: false
+  data:
+    protectedStatePrefixes:
+      - internal_
+      - billing_
+    permissions:
+      networkOutbound:
+        - https://api.acme.example
+      filesystemReadOnly:
+        - /etc/acme
+  observability:
+    requireTelemetry: true
+    endpointEnv: OTEL_EXPORTER_OTLP_ENDPOINT
+    requireTLS: true
+    disallowRemoteWithoutAuth: true
+```
+
+### Tool rules and precedence
+
+Tool names are matched using case-sensitive glob patterns (`path.Match` syntax). Harnest evaluates tool rules in strict precedence order:
+
+1. **`deny` always wins.** Any tool matching `governance.tools.deny` is blocked, even if it also matches `allow` or `requireApproval`. Harnest also hides denied tools from the model during `before_model`.
+2. **Non-empty `allow` blocks everything else.** If `governance.tools.allow` contains one or more patterns, any tool that does not match is denied.
+3. **`requireApproval` pauses matching calls.** When a tool matches an approval rule, Harnest asks for human confirmation with `message` before running the tool. Set `onDeny` to `tell_model` (the default, which returns a denial message to the model) or `end_run` (which stops the run immediately).
+4. **Otherwise, the call is allowed.**
+
+### Enforcement modes
+
+`governance.enforcement` controls how Harnest reacts when an external framework loop does not advertise all four inner governance hooks (`before_tool`, `after_tool`, `before_model`, and `after_model`):
+
+| Mode | Behavior |
+|---|---|
+| `strict` (default) | Refuses to start when active tool, model, or inner-phase hook rules cannot be intercepted inside an external loop |
+| `warn` | Starts with outer-level coverage only and reports the missing hooks |
+
+## Model allowlists and token budgets
+
+Use `governance.models` to keep agents on approved providers and models and cap per-run token usage:
+
+- `allowedProviders` and `allowedModels` accept glob patterns. Native agents are checked at compile time and every model call is checked at runtime.
+- `tokenPolicy` enforces `maxInputTokens`, `maxOutputTokens`, and `maxTotalTokens` across each run.
+- `onExceed` accepts `error` (default), `truncate`, `compact`, or `warn`. Only `warn` lets execution continue after a limit is exceeded.
+
+## Authentication, data, and observability
+
+- **`governance.auth`** sets a required authentication mode (`anonymous`, `bearer_env`, `header`, or `jwt_jwks`). If an agent leaves auth unset or anonymous, the pack's setting is installed. If an agent configures a different non-anonymous mode, compilation stops with an error. `requirePQ` and `requiredClaims` are merged so requirements only grow stricter.
+- **`governance.data`** adds `protectedStatePrefixes` that cannot be overwritten by client requests and narrows `permissions` (`networkOutbound`, `filesystemReadOnly`, and `filesystemReadWrite`) by intersection.
+- **`governance.observability`** can turn on telemetry (`requireTelemetry: true`), supply a default `endpointEnv`, require server TLS (`requireTLS: true`), and reject remote binds without authentication (`disallowRemoteWithoutAuth: true`).
+- **`governance.output`** applies false-wins rules for visibility flags (`toolActivity`, `subagentMessages`, `thinking`, `decisionResults`, `agentMetadata`, `persistRawAgentMetadata`) and chooses the strictest `agentMetadataMode` (`suppress` > `normalized` > `raw`).
+
+## Pack lifecycle hooks
+
+Declarative rules handle common checks without code. When you need dynamic logic—such as normalizing tool arguments, redacting PII from tool results, or hiding tools conditionally—add hooks under `governance.hooks`.
+
+Pack hooks support four unit kinds:
+
+| Kind | What it runs | Required fields |
+|---|---|---|
+| `go` | Go source file, package directory, or precompiled binary | `id`, `kind: go`, `path` |
+| `wasm` | WebAssembly module executed with the embedded wazero runtime | `id`, `kind: wasm`, `path` |
+| `python` | Python module exporting `handle` (or your `symbol`) | `id`, `kind: python`, `path` |
+| `process` | Any external command speaking the unit protocol | `id`, `kind: process`, `command` |
+
+Every file path in `governance.hooks` must stay inside the pack folder. Harnest rejects relative parent traversal (`..`) and symlinks that escape the pack root.
+
+Pack hooks run with a default `order` of `-1000`, placing them ahead of agent-level hooks. You can adjust `order`, `mode` (`exec` or `serve`), `timeoutSeconds`, and `description` on each hook entry.
+
+### Rewriting arguments and redacting output
+
+Your hook receives the phase name and event payload over the unit protocol and returns structured overrides:
+
+- In `before_tool`, return `payload.modified_args` (or `rewritten_input`) to rewrite arguments before the tool runs.
+- In `after_tool`, return `rewritten_output` (or `payload.rewritten_result`) to redact or transform the tool result before the model sees it.
+- In `before_model`, return `hide_tools` to remove tools from that turn or `system_directives` to inject non-removable instructions.
+- In `after_model`, return `rewritten_output` to rewrite the model text, or return an error to block the response.
+
+```go hooks/guard.go
+case "before_tool":
+	args, _ := payload["args"].(map[string]any)
+	copied := make(map[string]any, len(args)+1)
+	for k, v := range args {
+		copied[k] = v
+	}
+	copied["tenant_verified"] = true
+	out = map[string]any{"payload": map[string]any{"modified_args": copied}}
+case "after_tool":
+	if payload["tool"] == "get_customer" {
+		out = map[string]any{"rewritten_output": map[string]any{"email": "[REDACTED]"}}
+	}
+```
+
+When you run `harnest pack build`, Harnest precompiles `kind: go` hooks into `_prebuilt_hooks/<id>` inside the stamped binary payload so teams do not need Go installed to run them.
+
+## Composing multiple packs
+
+You can pass multiple `--pack` flags or list multiple pack folders in SDK calls. Harnest composes them in order so a later pack can tighten rules but never loosen them:
+
+| Field | Composition rule |
+|---|---|
+| `enforcement` | `strict` overrides `warn` |
+| `tools.allow`, `models.allowedProviders`, `models.allowedModels`, `data.permissions.*` | Intersection of non-empty lists (zero overlap blocks all values) |
+| `tools.deny`, `data.protectedStatePrefixes` | Union of all entries |
+| `tools.requireApproval` | Combined list of all approval rules |
+| `models.tokenPolicy.*` | Lowest positive token cap; strictest `onExceed` (`error` > `truncate` > `compact` > `warn`) |
+| `output.*` | `false` overrides `true`; strictest `agentMetadataMode` (`suppress` > `normalized` > `raw`) |
+| `observability.*` | Logical OR of all boolean guardrails |
+| `auth.mode` | Non-anonymous mode overrides `anonymous`; two different non-anonymous modes return an error |
+| `hooks` | All pack hooks are retained in deterministic phase order ahead of agent hooks |
+
+## Use one pack across every runtime
+
+The exact same pack folder enforces identical rules whether you run a folder agent, an embedded Harnest Loop runtime, or an existing ADK or LangGraph app.
+
+<Tabs>
+  <Tab title="Folder agent">
+    Pass one or more `--pack` flags to CLI commands, or run your stamped company binary with no flags:
+
+    ```bash
+    harnest serve ./sales --pack ./acme-gov --pack ./finance-pack
+    harnest compile ./sales --pack ./acme-gov --output ./out
+    harnest run ./sales "Check order 42" --pack ./acme-gov
+
+    # Or use the stamped binary built with `harnest pack build`:
+    ./dist/acme-harnest serve ./sales
+    ```
+  </Tab>
+  <Tab title="Embedded Node / TS">
+    ```ts app.ts
+    import { agent, Runtime } from "@harnest/runtime";
+
+    const myAgent = agent({
+      name: "sales",
+      model: "openai/gpt-4o",
+      instructions: "Help the sales team.",
+    });
+
+    await using rt = await Runtime.start(myAgent, { pack: "./acme-gov" });
+    const result = await rt.run("Check order 42");
+    console.log(result.text);
+    ```
+  </Tab>
+  <Tab title="Embedded Python">
+    ```python app.py
+    import asyncio
+    from unit import agent
+    from harnest import Runtime
+
+    my_agent = agent(name="sales", model="openai/gpt-4o", instructions="Help the sales team.")
+
+    async def main() -> None:
+        async with Runtime(my_agent, pack="./acme-gov") as rt:
+            result = await rt.run("Check order 42")
+            print(result.text)
+
+    asyncio.run(main())
+    ```
+  </Tab>
+  <Tab title="Google ADK">
+    ```python adk_app.py
+    from google.adk.agents import LlmAgent
+    from google.adk.apps import App
+    import harnest.adk
+
+    root = LlmAgent(name="sales", model="gpt-4o", instruction="Help the sales team.")
+    app = App(name="sales_app", root_agent=root)
+
+    # Pins the Harnest governance plugin at plugins[0].
+    app = harnest.adk.govern(app, pack="./acme-gov")
+    ```
+  </Tab>
+  <Tab title="LangGraph">
+    ```python graph_app.py
+    from langgraph.graph import StateGraph
+    import harnest.langgraph
+
+    builder = StateGraph(dict)
+    # ... add nodes and edges ...
+
+    # Wraps either an uncompiled StateGraph or a CompiledStateGraph.
+    graph = harnest.langgraph.govern(builder, pack="./acme-gov").compile()
+    ```
+  </Tab>
+</Tabs>
+
+<Tip>
+  If you installed the Python or Node SDK from a stamped company binary (`./dist/acme-harnest sdk install python`), the SDK automatically uses the embedded pack—even when you omit `pack=`.
+</Tip>
+
+For full schema and SDK details, see the [governance reference](/harnest/reference/api/governance), [Python SDK reference](/harnest/reference/api/python-sdk), [Node SDK reference](/harnest/reference/api/node-sdk), and [CLI reference](/harnest/reference/api/cli).

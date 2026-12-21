@@ -2,76 +2,80 @@
 icon: "filter"
 title: "Choose what clients see"
 sidebarTitle: "Output policy"
-description: "Show or hide tool calls, thinking, and what SubAgents say along the way."
+description: "Show or hide tool calls, thinking, and SubAgent messages in responses."
 ---
 
-While an agent works, a lot happens: it calls tools, asks a SubAgent, and may think out loud. Your internal tool may want to show all of it. Your public chat should not: a tool call can reveal how your systems work, and a tool result can contain more than the user should see.
+While an agent runs, it calls tools, delegates to SubAgents, and may emit reasoning tokens. An internal workbench might show every step, while a customer-facing chat should hide internal tool names and raw provider metadata.
 
-The output policy decides what leaves the server. It changes nothing for the agent itself.
+The output policy controls which execution signals leave the server without changing what the agent itself sees or does.
 
 ## Example
 
-A public chat that shows only the answers:
+Call `harnest.RegisterOutputPolicy` in Go:
 
-```python lifecycle/output.py
-from harnest import lifecycle
-from harnest.output import AgentMetadataMode, OutputPolicy
+<CodeGroup>
 
+```go Public chat
+package lifecycle
 
-@lifecycle.output_policy
-def output_policy() -> OutputPolicy:
-    return OutputPolicy(
-        tool_activity=False,
-        agent_metadata=AgentMetadataMode.SUPPRESS,
-    )
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+func RegisterPublicOutputPolicy(reg *harnest.Registry) {
+	reg.RegisterOutputPolicy(harnest.OutputPolicy{
+		ToolActivity:      false,
+		AgentMetadataMode: harnest.AgentMetadataModeSuppress,
+	})
+}
 ```
 
-An internal tool that shows the work:
+```go Internal workbench
+package lifecycle
 
-```python lifecycle/output.py
-from harnest import lifecycle
-from harnest.output import OutputPolicy
+import "github.com/usefused/harnest/sdk/go/harnest"
 
-
-@lifecycle.output_policy
-def output_policy() -> OutputPolicy:
-    return OutputPolicy(subagent_messages=True, thinking=True)
+func RegisterInternalOutputPolicy(reg *harnest.Registry) {
+	reg.RegisterOutputPolicy(harnest.OutputPolicy{
+		ToolActivity:      true,
+		SubagentMessages:  true,
+		Thinking:          true,
+		AgentMetadataMode: harnest.AgentMetadataModeNormalized,
+	})
+}
 ```
 
-There is one policy for the whole project. It applies to the HTTP API, streams, WebSockets, AG-UI, and the playground.
+</CodeGroup>
 
-## Settings
+One policy applies across the HTTP API, SSE streams, WebSockets, AG-UI, and Studio.
 
-| Setting | Default | What it shows |
+## Fields of `harnest.OutputPolicy`
+
+| Field | Default (`DefaultOutputPolicy()`) | What it exposes |
 |---|---|---|
-| `tool_activity` | On | Which tools are called, with their input and result |
-| `subagent_messages` | Off | What SubAgents say before the final answer. The agent may still change its mind |
-| `thinking` | Off | The model's thinking, if the provider sends it. This does not turn thinking on |
-| `decision_results` | Off | The results of [typed decisions](/harnest/build/models-and-libraries/typed-decisions) made with `context.decisions` |
-| `agent_metadata` | `NORMALIZED` | Model name, provider, and token counts |
+| `ToolActivity` | `true` | Tool calls, arguments, and results. |
+| `SubagentMessages` | `false` | Intermediate messages from SubAgents before the final reply. |
+| `Thinking` | `false` | Model reasoning/thinking deltas when the provider emits them. |
+| `DecisionResults` | `false` | Outputs from typed decisions. |
+| `AgentMetadataMode` | `""` (resolves to `"suppress"`) | Model name, provider metadata, and token usage. |
+| `PersistRawAgentMetadata` | `false` | Saves raw provider metadata alongside durable run records. |
 
-The final answer is always shown. So if the agent copies something secret from a tool into its answer, hiding the tool does not help. Return only what the agent may say.
+The final assistant reply is always returned. If the model copies sensitive data from a tool result into its final text, hiding `ToolActivity` will not conceal it—return only safe data from your tools or redact it in an `AfterTool` hook.
 
-[A2A](/harnest/runtime/a2a) is stricter: it never sends tool inputs and results to the other agent.
+[A2A](/harnest/runtime/a2a) endpoints are stricter and never forward raw tool inputs or outputs to remote agents.
 
-## Model and token information
+## Metadata modes
 
-| `agent_metadata` | Clients get |
+| Constant | Clients receive |
 |---|---|
-| `AgentMetadataMode.NORMALIZED` | Model, provider, why it stopped, and token counts |
-| `AgentMetadataMode.SUPPRESS` | Nothing |
-| `AgentMetadataMode.RAW` | Also everything that the provider sent |
+| `harnest.AgentMetadataModeSuppress` | No model or token metadata. |
+| `harnest.AgentMetadataModeNormalized` | Normalized model name, provider, stop reason, and token counts. |
+| `harnest.AgentMetadataModeRaw` | Full raw metadata emitted by the model provider. |
 
 <Warning>
-  `RAW` can contain internal IDs and parts of the model's thinking. Use it only where every caller may see that.
+  `AgentMetadataModeRaw` can expose internal request IDs and provider reasoning fields. Enable it only for trusted internal clients.
 </Warning>
-
-By default, raw data is sent but not saved with [durable runs](/harnest/runtime/durable-execution). To save it as well, set `persist_raw_agent_metadata=True`.
 
 ## Good to know
 
-- To change or block an answer, use a [hook](/harnest/runtime/lifecycle/invocation-hooks). The policy can only show or hide.
-- Traces are separate. See [telemetry](/harnest/runtime/telemetry).
-- If you open ADK's own routes in advanced mode, the policy does not apply to them.
-
-See [`OutputPolicy`](/harnest/reference/api/output#outputpolicy) for all fields.
+- To modify or block content, use a [lifecycle hook](/harnest/runtime/lifecycle/invocation-hooks). Output policy only filters visibility.
+- Telemetry traces are configured independently. See [telemetry](/harnest/runtime/telemetry).
+- See the [Go SDK reference](/harnest/reference/api/go-sdk) for `OutputPolicy` and `EffectiveAgentMetadataMode`.

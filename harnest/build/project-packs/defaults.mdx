@@ -1,121 +1,66 @@
 ---
 icon: "sliders"
-title: "Set default settings"
+title: "Set default guardrails and limits"
 sidebarTitle: "Default settings"
-description: "Choose company defaults for skill learning and for tools written in other languages."
+description: "Set company-wide defaults and guardrails for authentication, telemetry, token budgets, output visibility, and hook execution."
 ---
 
-Two groups of settings in an agent's `config.yaml` can get their default value from a pack: [skill learning](/harnest/build/agent-skills/learning) and [tools in other languages](/harnest/build/agent-tools/multi-language). You do not need a `pack.py` for this.
+With pure-Go Harnest packs, company defaults and non-relaxable floors live directly inside `governance:` in `pack.yaml`. You do not need a Python script to apply them across agents.
 
-Harnest fills in the value when someone creates or upgrades an agent with your pack, and only if the agent has no value yet. A team's own choice always stays, including `false`.
-
-## Skill learning
+## Common default blocks
 
 ```yaml pack.yaml
 apiVersion: harnest.dev/pack/v1
 name: acme
 version: 1.0.0
 title: Acme agents
-learning:
-  skills: true
+command: acme
+governance:
+  enforcement: strict
+  auth:
+    mode: bearer_env
+    tokenEnv: ACME_API_TOKEN
+  models:
+    allowedProviders:
+      - openai
+      - anthropic
+    tokenPolicy:
+      maxTotalTokens: 32000
+      onExceed: error
+  output:
+    toolActivity: false
+    agentMetadataMode: suppress
+  data:
+    protectedStatePrefixes:
+      - internal_
+  observability:
+    requireTelemetry: true
+    endpointEnv: OTEL_EXPORTER_OTLP_ENDPOINT
+    requireTLS: true
+    disallowRemoteWithoutAuth: true
 ```
 
-To decide more than on or off, write the policy in `pack.py`. It replaces the value in `pack.yaml`:
+## How defaults combine with agent configuration
 
-```python pack.py
-from harnest.authoring import LearningConfig, ProjectPack, SkillPolicy
-
-pack = ProjectPack(
-    schema_version=1,
-    learning=LearningConfig(skills=SkillPolicy(scope="team", minSuccessfulRuns=8)),
-)
-```
-
-Here an agent proposes a skill only after eight successful runs, and shares it with a team. `harnest pack validate` prints the complete policy.
-
-To let the answer depend on a question, set it in the [initializer](/harnest/build/project-packs/hooks) instead:
-
-```python pack.py
-from pydantic import BaseModel
-
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
-
-
-class Options(BaseModel):
-    private: bool = False
-
-
-pack = ProjectPack(schema_version=1, options=Options)
-
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    if not context.options.private:
-        return ChangePlan()
-    return ChangePlan(
-        context.yaml.set(
-            "config.yaml",
-            key=("spec", "learning", "skills"),
-            value={"scope": "user", "minSuccessfulRuns": 8},
-        )
-    )
-```
-
-## Tools in other languages
-
-Harnest finds tools written in Go, JavaScript, and TypeScript by itself. Use `units` only to change how their programs run:
-
-```yaml pack.yaml
-apiVersion: harnest.dev/pack/v1
-name: acme
-version: 1.0.0
-title: Acme agents
-units:
-  go:
-    mode: serve
-  node:
-    maxConcurrency: 4
-```
-
-| Setting | Default | What it does |
+| Setting | When the agent omits it | When the agent sets a different value |
 |---|---|---|
-| `mode` | `exec` for Go, `serve` for Node.js | `exec` starts the program for each call. `serve` starts it once and keeps it running |
-| `timeoutSeconds` | `60` | How long one call may take, from 1 to 3600 seconds |
-| `maxConcurrency` | `8` | How many calls can run at the same time in `serve` mode, from 1 to 256 |
+| `auth.mode` | Pack's auth mode is applied | Compilation stops if the agent sets a different non-anonymous mode |
+| `models.allowedProviders` / `allowedModels` | Pack's allowlist applies | Models outside the allowlist are rejected |
+| `models.tokenPolicy.*` | Pack's cap applies | The lower positive token limit and stricter `onExceed` win |
+| `output.*` | Pack's visibility flags apply | `false` wins over `true`; strictest `agentMetadataMode` (`suppress` > `normalized` > `raw`) wins |
+| `data.protectedStatePrefixes` | Pack's prefixes are protected | Lists are combined |
+| `data.permissions.*` | Pack's allowlists apply | Lists are intersected so agents can only narrow access |
+| `observability.endpointEnv` | Pack's `endpointEnv` is used when telemetry is enabled | Agent's `endpointEnv` is preserved |
+| `observability.requireTelemetry` / `requireTLS` / `disallowRemoteWithoutAuth` | Enabled as required | Compilation stops if the agent violates TLS or remote-auth rules |
 
-Use `node` for both JavaScript and TypeScript.
+## Hook execution defaults
 
-For any other language, tell Harnest how to build and start your program. It must speak the [unit protocol](/harnest/build/unit-protocol):
+For pack hooks declared under `governance.hooks`, you can configure execution defaults per hook entry:
 
-<CodeGroup>
+| Field | Default | Description |
+|---|---|---|
+| `mode` | `exec` | `exec` starts a process per call; `serve` keeps the process running for `go` and `process` hooks |
+| `order` | `-1000` | Runs pack hooks ahead of agent-level hooks |
+| `timeoutSeconds` | Runtime default | Positive integer timeout limit per hook call |
 
-```yaml pack.yaml
-units:
-  java:
-    sourceDir: src/main/java
-    build: ["./gradlew", "shadowJar"]
-    artifact: build/libs/tools.jar
-    command: ["java", "-jar", "{artifact}"]
-    mode: serve
-```
-
-```python pack.py
-from harnest.authoring import ProjectPack
-
-pack = ProjectPack(
-    schema_version=1,
-    units={
-        "java": {
-            "sourceDir": "src/main/java",
-            "build": ["./gradlew", "shadowJar"],
-            "artifact": "build/libs/tools.jar",
-            "command": ["java", "-jar", "{artifact}"],
-            "mode": "serve",
-        },
-    },
-)
-```
-
-</CodeGroup>
-
-The two tabs do the same thing, so use one of them. If both files describe the same language, `pack.py` wins. An agent without a `src/main/java` folder ignores the setting, so it is safe to have in a pack for everyone.
+See [pack.yaml reference](/harnest/build/project-packs/manifest) for every field and [governance rules](/harnest/build/project-packs/governance) for multi-pack composition.

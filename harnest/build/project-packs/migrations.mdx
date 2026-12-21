@@ -1,149 +1,74 @@
 ---
 icon: "arrow-up"
-title: "Update existing agents"
-sidebarTitle: "Update existing agents"
-description: "Change agents that teams already have, without losing their edits."
+title: "Update packs and roll out changes"
+sidebarTitle: "Updates and rollouts"
+description: "Version pack.yaml safely, distribute updated stamped binaries, and roll out governance changes without editing every agent repository."
 ---
 
-You decide that `owner` should be called `team`, and that the guide should mention a new help channel. New agents are easy. But forty agents already exist, and their teams have edited the files.
+When a company rule changes—such as adding a newly deprecated tool to `governance.tools.deny` or tightening `maxTotalTokens`—you do not need to open pull requests across dozens of agent repositories. Update the pack once, bump its version, and ship the new pack or stamped binary.
 
-A migration is a function that makes such a change in an existing agent. Each agent remembers which version of your pack it is on, so it runs only the steps it still needs.
+## Release a new pack version
 
-## Write a migration
+<Steps>
+  <Step title="Edit pack.yaml or hooks">
+    Make the policy change and increment `version` in `pack.yaml` (for example from `1.0.0` to `1.1.0`):
 
-This is version 2 of the pack from [create a pack](/harnest/build/project-packs/create). Four things changed: `version` in `pack.yaml`, `schema_version`, the settings model, and the new function.
+    ```yaml pack.yaml
+    apiVersion: harnest.dev/pack/v1
+    name: acme
+    version: 1.1.0
+    title: Acme agents
+    command: acme
+    governance:
+      enforcement: strict
+      tools:
+        deny:
+          - delete_*
+          - drop_table
+          - legacy_export
+    ```
+  </Step>
 
-<CodeGroup>
+  <Step title="Validate without executing code">
+    ```bash
+    harnest pack validate ./acme-pack
+    ```
 
-```python pack.py
-from pydantic import BaseModel, Field
+    ```text
+    [ok] ./acme-pack (acme 1.1.0)
+    ```
+  </Step>
 
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack, WritePolicy
+  <Step title="Preview impact with warn mode (optional)">
+    When rolling out stricter checks to external loops (ADK or LangGraph apps), you can publish a staging pack with `governance.enforcement: warn` first so teams can verify hook coverage before switching back to `strict`.
+  </Step>
 
+  <Step title="Rebuild and distribute">
+    ```bash
+    harnest pack build ./acme-pack --output ./dist
+    ```
 
-class Options(BaseModel):
-    """What someone types when they create an agent."""
+    Note the printed SHA-256 `Digest`. Publish `dist/acme` to your internal artifact registry or container base image.
+  </Step>
 
-    team: str = Field(min_length=1)
+  <Step title="Verify active version and digest">
+    Check the binary version with `./dist/acme --version`, and inspect the active pack name, version, and SHA-256 digest in the compiled governance summary returned on `/agent` or shown in Harnest Studio.
+  </Step>
+</Steps>
 
+## Non-breaking composition during transitions
 
-class Settings(BaseModel):
-    """What acme-agent.yaml must contain."""
+During a migration from an older pack to a newer one, teams can attach both packs simultaneously (`--pack ./acme-v1 --pack ./acme-v2`). Harnest merges them so:
 
-    team: str = Field(min_length=1)
+- Denylists and `protectedStatePrefixes` are combined.
+- Allowlists (`tools.allow`, `models.allowedModels`, `models.allowedProviders`, and `data.permissions.*`) are intersected.
+- `strict` overrides `warn`.
+- All approval rules and pack hooks remain active.
 
+Once every agent passes validation under the combined rules, remove the older pack.
 
-pack = ProjectPack(
-    schema_version=2,
-    templates="templates",
-    options=Options,
-    config_file="acme-agent.yaml",
-    config_model=Settings,
-)
+## What to know
 
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.yaml.set("acme-agent.yaml", key=("team",), value=context.options.team),
-        context.files.from_template(
-            "docs/team-guide.md",
-            template="team-guide.md",
-            values={"agent": context.name, "team": context.options.team},
-        ),
-    )
-
-
-@pack.migration(from_version=1, to_version=2)
-def rename_owner(context: ProjectContext) -> ChangePlan:
-    team = context.yaml.read("acme-agent.yaml")["owner"]
-    return ChangePlan(
-        context.yaml.rename_key("acme-agent.yaml", source=("owner",), destination=("team",)),
-        context.files.from_template(
-            "docs/team-guide.md",
-            template="team-guide.md",
-            values={"agent": context.name, "team": team},
-            policy=WritePolicy.MANAGED,
-        ),
-    )
-
-
-@pack.command("owner", help="Show which team owns an agent")
-def owner(arguments: list[str]) -> int:
-    from pathlib import Path
-
-    print(Path(arguments[0], "acme-agent.yaml").read_text().strip())
-    return 0
-```
-
-```yaml pack.yaml
-apiVersion: harnest.dev/pack/v1
-name: acme
-version: 1.1.0
-title: Acme agents
-description: Acme's starting point for new agents.
-command: acme
-extensions:
-  - extensions/acme_guard
-skills:
-  - coding-skills/acme-standards
-```
-
-```markdown templates/team-guide.md
-# $agent
-
-Owned by the $team team. Ask for help in #agent-platform.
-```
-
-</CodeGroup>
-
-- `rename_key` keeps the team's own value. It does nothing if `owner` is not there, and stops if `team` already exists.
-- `WritePolicy.MANAGED` replaces the guide only if nobody has edited it.
-- `initialize` changed as well, so that new agents start in the new form. It does not run for existing agents.
-- The migration reads the team from the file, because nobody types `--option` during an upgrade. `context.options` is `None` there.
-
-## Run it
-
-First look at the plan. This changes nothing:
-
-```bash
-harnest upgrade ./sales --pack ./acme-pack
-```
-
-```text
-update: acme-agent.yaml (acme)
-update: docs/team-guide.md (acme)
-update: harnest-packs.lock (harnest)
-Run the same command with --apply to make these changes.
-```
-
-Then apply it, and look at the difference in Git:
-
-```bash
-harnest upgrade ./sales --pack ./acme-pack --apply
-git -C sales diff
-```
-
-Teams with your company command write `acme upgrade ./sales --apply`. Plain `harnest upgrade`, without `--pack`, updates only Harnest's own files.
-
-## When a team has edited a file
-
-If someone added a line to `docs/team-guide.md`, the plan says:
-
-```text
-update: acme-agent.yaml (acme)
-BLOCKED: docs/team-guide.md: local modifications or unowned content; review required
-```
-
-Nothing is applied, not even the part that would work. The team decides what to do: take your new text and add their line again, or keep their version. See [when the plan is blocked](/harnest/build/project-packs/plans-and-recovery#when-the-plan-is-blocked).
-
-## Keep old migrations
-
-Some agents are upgraded every month, and some after a year. An agent on version 1 that meets version 3 of your pack runs `1 → 2` and then `2 → 3`. If a step is missing, the upgrade stops, so keep every migration for as long as an old agent may need it.
-
-Each migration goes up by exactly one version. Your settings file is checked once, after the last step, so it may be incomplete in between.
-
-## What a migration cannot do
-
-- **Go back.** An agent that is newer than the pack is refused with `project schema is newer than the installed pack`.
-- **Add your pack to an agent that never had it.** Upgrading does not adopt a new pack. Create a new agent with the pack and move the code over.
+- **Changes apply on the next compile, serve, or sidecar start.** Running servers keep the pack digest they loaded at startup.
+- **No agent repository edits are required** for declarative `governance:` changes or pack-owned hook updates.
+- **Deterministic digests help auditing.** Two identical pack folders produce the exact same SHA-256 digest regardless of directory timestamps.

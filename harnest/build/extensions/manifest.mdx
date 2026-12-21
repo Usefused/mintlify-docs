@@ -2,12 +2,12 @@
 icon: "file-code"
 title: "extension.yaml reference"
 sidebarTitle: "extension.yaml reference"
-description: "Every field in extension.yaml, every capability, and the rules for pyproject.toml."
+description: "Every field in extension.yaml, runtime settings for Go extensions, and capability tokens."
 ---
 
-`extension.yaml` tells Harnest what an extension is called and what it adds to the agent. Harnest reads it before it runs any of the extension's Python, so a mistake here shows up as a clear error when you compile.
+`extension.yaml` declares an extension's identity, runtime entrypoint, dependencies, contributed folders, and capability tokens. Harnest reads and validates it before compiling your agent, catching missing folders or typos early.
 
-[`harnest extensions init`](/harnest/build/extensions/create) writes the file for you. Use this page to change it.
+[`harnest extensions init`](/harnest/build/extensions/create) generates this file for you.
 
 ## Complete example
 
@@ -21,12 +21,16 @@ metadata:
   name: stock
   version: 1.2.0
 
-# Start this extension after the credentials extension.
+runtime:
+  language: go
+  entrypoint: extension.go
+
+# Load credentials before this extension activates.
 requires:
   extensions:
     - credentials
 
-# Folders whose contents join the agent.
+# Optional folders whose contents join the agent.
 contributes:
   tools:
     - tools
@@ -35,7 +39,7 @@ contributes:
   lifecycle:
     - lifecycle
 
-# What the folders above are allowed to contain.
+# Capability tokens describing what this extension adds or accesses.
 capabilities:
   - content.tools
   - content.skills
@@ -43,107 +47,72 @@ capabilities:
   - policy.output
 ```
 
-```text Matching files
+```text Matching folder layout
 extensions/stock/
   extension.yaml
-  extension.py
-  pyproject.toml
+  extension.go
+  go.mod
+  go.sum
   README.md
   lib/
-    prices.py
   tools/
-    check_stock.py
   skills/
-    read-stock-report/
-      SKILL.md
   lifecycle/
-    order_limit.py
-    output.py
 ```
 
 </CodeGroup>
 
 ## Fields
 
-| Field | Required | What it does |
+| Field | Required | Description |
 |---|---|---|
 | `apiVersion` | Yes | Always `harnest.dev/v1alpha1`. |
 | `kind` | Yes | Always `Extension`. |
-| `metadata.name` | Yes | The name you import: `harnest.extensions.<name>`. It must equal the folder name and be a valid Python name. |
-| `metadata.version` | Yes | A version with three numbers, such as `1.2.0`. If there is a `pyproject.toml`, both versions must be equal. |
-| `requires.extensions` | No | Names of extensions that must start first. They must also be installed in the agent. |
-| `contributes` | No | The folders that join the agent, grouped by kind: `tools`, `skills`, `mcp`, `subagents`, or `lifecycle`. Leave it out if the extension only offers functions to call. |
-| `capabilities` | No | What the extension is allowed to add or read. See below. |
-| `runtime.entrypoint` | No | Always `extension:extension`, so you can leave it out. |
+| `metadata.name` | Yes | Extension identifier. Must match the directory name under `extensions/`. |
+| `metadata.version` | Yes | Semantic version string, such as `1.2.0`. |
+| `runtime.language` | Yes (Go) | Set to `go` for Go Harnest Extensions. |
+| `runtime.entrypoint` | Yes (Go) | Must be `extension.go` when `runtime.language` is `go`. |
+| `requires.extensions` | No | Peer extension names that must be installed and loaded first. |
+| `contributes` | No | Folders to attach, grouped by kind: `tools`, `skills`, `mcp`, `subagents`, or `lifecycle`. |
+| `capabilities` | No | List of capability tokens describing what the extension registers or uses. |
 
-Folder paths are relative to the extension. A folder can be listed once, must exist, and cannot be `lib`. Harnest rejects any other file or folder at the top level of an extension, which catches typing mistakes such as `libs/`.
+Only `README.md`, `extension.yaml`, `extension.go`, `go.mod`, `go.sum`, and the folders `lifecycle`, `lib`, `mcp`, `skills`, `subagents`, and `tools` are permitted at the top level of a Go extension. Manifests cannot exceed 1 MiB and cannot be symbolic links.
 
 ## Capabilities reference
 
-A capability is a permission that the extension asks for. Harnest compares the list with the code and refuses to compile if something is used but not declared:
+### Contributed content
 
-```text
-extension 'stock' must declare capability 'lifecycle.tool' for
-extensions/stock/lifecycle/order_limit.py:4:limit_orders
-```
-
-This makes the list a summary you can trust for what Harnest checks. It is not a security wall: the extension is still Python code in your agent's process, and can do what your agent can do.
-
-### For folders
-
-| Capability | Needed for |
+| Capability | Purpose |
 |---|---|
-| `content.tools` | `contributes.tools` |
-| `content.skills` | `contributes.skills` |
-| `content.mcp` | `contributes.mcp` |
-| `content.subagents` | `contributes.subagents` |
+| `content.tools` | Contributes model-callable tools (`contributes.tools` or `ContributeTools`) |
+| `content.skills` | Contributes Agent Skills (`contributes.skills`) |
+| `content.mcp` | Contributes MCP servers (`contributes.mcp` or `ContributeMCP`) |
+| `content.subagents` | Contributes SubAgents (`contributes.subagents` or `ContributeSubagents`) |
 
-The `lifecycle` folder has no capability of its own. Declare one for each kind of function inside it.
+### Lifecycle hooks
 
-### For hooks
-
-| Capability | Needed for |
+| Capability | Purpose |
 |---|---|
-| `lifecycle.agent` | [`@lifecycle.agent`](/harnest/reference/api/lifecycle#agent) hooks, around a whole request |
-| `lifecycle.model` | [`@lifecycle.model`](/harnest/reference/api/lifecycle#model) hooks, around each model call |
-| `lifecycle.tool` | [`@lifecycle.tool`](/harnest/reference/api/lifecycle#tool) hooks, around each tool call |
-| `lifecycle.mcp` | [`@lifecycle.mcp`](/harnest/reference/api/lifecycle#mcp) hooks, around each call to an MCP server |
-| `lifecycle.http` | [`@lifecycle.http`](/harnest/reference/api/lifecycle#http) hooks, and authentication |
-| `lifecycle.session` | [`@lifecycle.session.created`](/harnest/reference/api/lifecycle#session-created) |
-| `lifecycle.skills` | [Skill sources](/harnest/build/agent-skills/sources) |
+| `lifecycle.agent` | Agent invocation hooks (`before_invoke`, `after_invoke`, `on_error`); default for `ContributeLifecycle` |
+| `lifecycle.model` | Model hooks (`before_model`, `after_model`, `on_model_error`) |
+| `lifecycle.tool` | Tool hooks (`before_tool`, `after_tool`, `on_tool_error`) |
+| `lifecycle.mcp` | MCP call hooks (`before_mcp`, `after_mcp`, `on_mcp_error`) |
+| `lifecycle.http` | HTTP request hooks and authentication |
+| `lifecycle.session` | Session creation and listing hooks |
+| `lifecycle.skills` | Skill source providers |
 
-### For storage, rules, and connections
+### Storage, policies, and context
 
-| Capability | Needed for |
+| Capability | Purpose |
 |---|---|
-| `storage.sessions`, `storage.assets`, `storage.memory`, `storage.custom` | The matching [`@lifecycle.storage`](/harnest/runtime/checkpoints-and-storage) function |
-| `storage.durability`, `storage.durability_codec` | [Durable execution](/harnest/runtime/durable-execution) storage, and the function that encrypts it |
-| `policy.output` | [`@lifecycle.output_policy`](/harnest/runtime/lifecycle/output-policy) |
-| `http.routes` | [Your own HTTP endpoints](/harnest/runtime/custom-http-endpoints) |
-| `framework.extension` | [ADK plugins or LangChain middleware](/harnest/runtime/lifecycle/framework-extensions) |
-| `telemetry.exporter` | [`@lifecycle.telemetry_exporter`](/harnest/runtime/telemetry) |
-| `context.resources` | [`@lifecycle.resource`](/harnest/runtime/lifecycle/application-resources) and `@context.provider` |
-| `context.credentials` | [`@lifecycle.credential_provider`](/harnest/runtime/authentication-and-credentials) |
+| `storage.sessions`, `storage.assets`, `storage.memory`, `storage.custom` | Custom storage backends |
+| `storage.durability`, `storage.durability_codec` | Durable execution storage and codecs |
+| `policy.output` | Output visibility policy |
+| `http.routes` | Custom HTTP endpoints |
+| `telemetry.exporter` | Telemetry exporter hooks |
+| `context.resources` | Application resources |
+| `context.credentials` | Credential providers |
+| `context.storage`, `context.continuations` | Startup storage access and durable continuations |
+| `sandbox.provider`, `framework.extension` | Sandbox providers and framework extensions |
 
-### For starting up and waiting
-
-| Capability | What it gives the extension |
-|---|---|
-| `context.storage` | `context.storage("name")` in [`start`](/harnest/build/extensions/lifecycle#startup-and-shutdown) |
-| `context.continuations` | `context.continuations`, to wait for [work that outlives the request](/harnest/runtime/durable-execution) |
-
-Harnest also accepts `sandbox.provider`, `context.session`, `context.assets`, `context.skills`, and `context.mcp`. These do not unlock anything and Harnest does not check them. Declare them to tell readers what your extension uses.
-
-## Rules for pyproject.toml
-
-You can leave this file out if the extension needs no extra Python packages. If it is there:
-
-| Field | Rule |
-|---|---|
-| `project.name` | `harnest-extension-` and the extension name, with hyphens in place of underscores. `stock_service` becomes `harnest-extension-stock-service`. |
-| `project.version` | The same as `metadata.version`. |
-| `project.dependencies` | A plain list. `dynamic = ["dependencies"]` is rejected. |
-| Packages you cannot list | `harnest`, `google-adk`, `langgraph`, `langchain`, `langchain-litellm`, `langchain-mcp-adapters`. Harnest installs the right versions. |
-| `[tool.uv] package = false` | Keep it, unless you [publish to PyPI](/harnest/build/extensions/create#share-it). |
-
-`extension.yaml` and `pyproject.toml` can each be up to 1 MiB, and cannot be symbolic links.
+For Go builder methods matching these capabilities, see the [Go SDK reference](/harnest/reference/api/go-sdk).

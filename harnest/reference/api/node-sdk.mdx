@@ -1,0 +1,181 @@
+---
+title: "Node and TypeScript SDK reference"
+sidebarTitle: "Node / TS SDK"
+description: "Complete API reference for @harnest/unit including s.* schema builders, tool/task/cron/hook, agent/graph/model/lifecycle, Ctx, Runtime, and SidecarClient."
+icon: "code"
+---
+
+The zero-dependency Node/TypeScript SDK (`@harnest/unit`) installs offline with `harnest sdk install node`. It supports authoring standalone unit files under `tools/`, `tasks/`, `cron/`, and `hooks/` with inferred TypeScript input types, defining full native Harnest apps (`agent`, `graph`, `model`, `lifecycle`), and embedding the Go loop runtime via `Runtime` and `SidecarClient`.
+
+## Schema builders (`s.*`)
+
+Every builder returns a `Field<T, Optional>` backed by standard JSON Schema. Fields are required unless you call `.optional()`.
+
+| Builder | TypeScript type | Notes |
+| --- | --- | --- |
+| `s.string(description?)` | `Field<string>` | Chain `.optional()`, `.describe(text)`, `.min(n)`, `.max(n)`. |
+| `s.number(description?)` | `Field<number>` | JSON number with optional `min`/`max` bounds. |
+| `s.integer(description?)` | `Field<number>` | JSON integer with optional `min`/`max` bounds. |
+| `s.boolean(description?)` | `Field<boolean>` | JSON boolean. |
+| `s.enum(values, description?)` | `Field<Values[number]>` | Literal union from a `const` tuple of strings or numbers. |
+| `s.array(items, description?)` | `Field<ValueOf<Item>[]>` | Array whose item schema is another `Field`. |
+| `s.object(shape, description?)` | `ObjectField<S>` | Nested object preserving property inference. |
+| `s.schema<T>(jsonSchema)` | `Field<T>` | Escape hatch for raw JSON Schema objects. |
+
+Helpers: `isField(value)` type guard and `Infer<S>` utility type.
+
+## Unit builders (`tool`, `task`, `cron`, `hook`)
+
+| Function | Options |
+| --- | --- |
+| `tool(options)` | `name?`, `description`, `input` (`s.*` shape, `ObjectField`, or raw `JSONSchema`), `run(ctx, input)`, `onResume?(ctx, decision: Resumption<State>)`, `approval?`, `onDeny?: "tell_model" \| "end_run"`, `clientTool?: boolean`, `permission?: string`, `privateInput?: boolean`, `approvalTimeoutSeconds?: number`, `clientToolTimeoutSeconds?: number`, `durable?: boolean`, `timeoutSeconds?: number`. |
+| `task(options)` | `name?`, `description`, `input`, `run(ctx, input)`, `queue?` (default `"default"`), `maxRetries?` (`0..100`, default `3`), `durable?`, `timeoutSeconds?`. |
+| `cron(options)` | `description`, `schedule` (5-column UTC cron expression), `run(ctx)`, `queue?`, `maxRetries?`, `durable?`, `timeoutSeconds?`. |
+| `hook(options)` | `name?`, `description`, `input`, `run(ctx, input)`, `durable?`, `timeoutSeconds?`. Private host-invoked hook (never exposed to the model). |
+
+<Note>
+  There is no standalone `clientTool()` builder function. Declare a client-hosted tool by setting `clientTool: true` on `tool({ ... })`, or invoke one dynamically from inside another unit with `ctx.clientTool(name, input)`.
+</Note>
+
+Unit helpers and errors:
+
+- `run(units, options?)` — serves units over protocol v1 (called by Harnest's generated entry module). `options.appDescription` optionally answers `describe.app`.
+- `isUnit(value)` — type guard returning `true` for values created by `tool()`, `task()`, `cron()`, or `hook()`.
+- `RetryableError` and `retryable(error)` — marks transient errors with `retryable: true`.
+- `HostError` — thrown when a reverse host callback fails (`kind`, `op`).
+- `Credential` and `REDACTED_CREDENTIAL_VALUE` (`"[REDACTED]"`) — `reveal()` returns the raw secret; `toString()` and `toJSON()` return `"[REDACTED]"`.
+
+## App authoring (`model`, `agent`, `graph`, `lifecycle`)
+
+Constants: `START = "START"`, `END = "END"`, `LIFECYCLE_PHASES`. Helpers: `isAppRoot(value)`, `buildAppDescription(explicitRoot?)`, `resetAppRegistry()`, `buildNodeAppWorker`.
+
+### `model(options?)`
+
+```ts
+const defaultModel = model({
+  name: "default",
+  provider: "openai_compatible",
+  model: "gpt-4o",
+  apiStyle: "chat_completions",
+  baseUrlEnv: "OPENAI_BASE_URL",
+  apiKeyEnv: "OPENAI_API_KEY",
+  modelEnv: "OPENAI_MODEL",
+  temperature: 0.2,
+  maxOutputTokens: 1024,
+});
+```
+
+Returns a `ModelDefinition` with `readonly name` and `toIR()`.
+
+### `agent(options)`
+
+```ts
+const support = agent({
+  name: "support",
+  instructions: "Answer order questions.",
+  model: defaultModel,
+  tools: { lookup_order: lookupOrder }, // accepts array or { name: unit } map
+  subagents: [],
+  mcpServers: [],
+  skills: [],
+  sandboxes: [],
+  permissions: [],
+  hooks: {},
+  maxSteps: 10,
+  outputSchema: undefined,
+});
+```
+
+Returns an `AgentDefinition` with `readonly name`, `readonly description?`, and `toIR()`.
+
+### `graph(options)`
+
+Creates a `GraphDefinition` (`name`, `description?`, `maxConcurrency?`, `outputSchema?`) with chainable methods:
+
+- `addAgent(nodeId, target: string | AgentDefinition)`
+- `addUnit(nodeId, target: InlineToolRef)`
+- `addJoin(nodeId)`
+- `addEdge(source, target, route?)`
+- `toIR()`
+
+### `lifecycle`
+
+Register app-wide hooks via `lifecycle.on(phase, configOrFn)` for any of the 27 canonical phases, or use camelCase convenience registrars: `beforeModel`, `afterModel`, `beforeTool`, `afterTool`, `beforeInvoke`, `afterInvoke`, `authenticate`, `onEvent`, `onError`, `beforeMcp`, `afterMcp`, `beforeHttp`, `afterHttp`, `sessionCreated`, `onlineEval`.
+
+`configOrFn` accepts either `(ctx, request) => result` or `{ name?, description?, order?, timeoutSeconds?, run }`.
+
+## Execution context (`Ctx`)
+
+Every `run` and `onResume` handler receives `ctx: Ctx`.
+
+| Property / method | Type / behavior |
+| --- | --- |
+| `invocationId`, `callId`, `sessionId`, `idempotencyKey` | Read-only correlation IDs. |
+| `framework`, `agentName`, `parentAgentName`, `depth`, `isRoot` | Executing agent metadata (`depth: 0`, `isRoot: true` for root). |
+| `metadata` | Shallow copy of host invocation metadata. |
+| `principal` | Authenticated caller ID or `null`. |
+| `signal` | `AbortSignal` aborted when the call deadline expires; pass to `fetch()`. |
+| `log(level, message)` | Writes a log line (`"debug" \| "info" \| "warning" \| "error"`). |
+| `deferTask(task, input?)` | Queues a background task after this call succeeds. |
+| `requestApproval(message, state?)` | Returns a `Suspension` to pause a tool until a human responds. |
+| `tools.call<Result>(name, input?)` | Calls any Go, Python, or JS tool through Harnest (approvals still apply). |
+| `sandboxes[name].run(code, options?)` | Runs code inside a named sandbox (`SandboxResult`). |
+| `storage(name)` | Dynamic proxy calling methods on a custom store. |
+| `state` | `namespace(prefix)`, `get(key?)`, `set(key, value)`, `update(updates)`, `delete(key)`, `serverGet(key)`, `serverSet(key, value)`, `serverDelete(key)`, `serverSnapshot()`. |
+| `journal` | `get(key)`, `put(key, value)`. |
+| `credentials` | `get(name, { scopes? })`, `resolve(name, { scopes? }) -> Promise<Credential>`. |
+| `assets` | `put(filename, mimeType, data)`, `get(assetId)`, `stat(assetId)`, `delete(assetId)`, `url(assetId, ttlSeconds?)`. |
+| `ui.emit(event)` | Emits a bounded custom UI event (`<= 64 KiB`). |
+| `skills` | `list()`, `load(id, version?)`, `loadResource(id, path)`, `recordOutcome(successful)`, `propose(name, reason?)`. |
+| `memory` | `search(scope, prefix?, limit?)`, `store(scope, key, value)`. |
+| `mcp(server)` | `call(tool, args?)`, `readResource(uri)`, `getPrompt(name, args?)`. |
+| `resource<Result>(name)` | Fetches an invocation-scoped resource. |
+| `clientTool<Result>(name, input?)` | Invokes a client-hosted tool via `client_tool.request`. |
+
+## Embedded `Runtime`
+
+`Runtime` runs an `agent()` or `graph()` inside `harnest sidecar` while keeping JS/TS closures live in memory.
+
+```ts
+import { agent, Runtime, s, tool } from "@harnest/unit";
+
+const lookupOrder = tool({
+  name: "lookup_order",
+  description: "Look up an order status.",
+  input: { order_id: s.string("Order ID") },
+  async run(_ctx, { order_id }) {
+    return { id: order_id, status: "shipped" };
+  },
+});
+
+const support = agent({
+  name: "support",
+  instructions: "Answer order questions.",
+  tools: [lookupOrder],
+});
+
+await using rt = await Runtime.start(support);
+const res = await rt.run("Where is order A-100?", { sessionId: "s1" });
+console.log(res.status, res.text);
+```
+
+| Member | Signature / behavior |
+| --- | --- |
+| `constructor(appRoot, options?: SidecarOptions)` | Creates an unstarted runtime (`options`: `pack?`, `binary?`, `cwd?`, `env?`). |
+| `static start(appRoot, options?)` | Constructs and initializes a `Runtime`. |
+| `client` | Underlying `SidecarClient`. |
+| `start()` | Spawns the sidecar and sends `loop.init`. |
+| `run(input, options?: EmbeddedRunOptions)` | Executes `loop.run` (`sessionId?`, `runId?`, `onEvent?`) and resolves `EmbeddedRunResult` (`status`, `text?`, `output?`, `state_delta?`, `suspend?`, `error_code?`, `error_message?`, `metadata?`). |
+| `stream(input, options?: EmbeddedRunOptions)` | Async generator yielding `StreamEventFrame` objects followed by `{ type: "turn.done", data }`. |
+| `resume(continuationId, options?: EmbeddedResumeOptions)` | Resumes a suspended turn (`reason?`, `approved?`, `state?`, `payload?`, `onEvent?`). |
+| `close()` / `[Symbol.asyncDispose]()` | Shuts down the sidecar subprocess cleanly. |
+
+## `SidecarClient`, `SidecarError`, and `resolveSidecarBinary`
+
+Constants: `PROTOCOL_VERSION = 1`.
+
+| Symbol | Details |
+| --- | --- |
+| `SidecarClient` | `constructor(options?: SidecarOptions & { onCall? })`, `setCallHandler(fn)`, `start()`, `request(op, params?, { onEvent? })`, `hello()`, `close()`. |
+| `SidecarError` | Thrown on RPC error or unexpected exit. Properties: `code: string`, `detail: string`, `name: "SidecarError"`. |
+| `resolveSidecarBinary(explicit?)` | Searches in order: explicit arg → `HARNEST_BINARY` env → stamped `_sidecar_binary.js` → `@harnest/engine-<platform>-<arch>` package → `PATH`. |

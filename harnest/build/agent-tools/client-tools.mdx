@@ -2,37 +2,55 @@
 icon: "display"
 title: "Run tools in the client"
 sidebarTitle: "Client tools"
-description: "Let the user's browser, desktop, or phone do part of the work."
+description: "Let the user's browser, desktop, or phone execute a tool on the client side."
 ---
 
-Your server cannot open a tab in the user's browser, read a file on their laptop, or use their phone's camera. A client tool lets the agent ask the connected app to do it.
+Your server cannot open a tab in the user's browser, read a local file, or access a phone camera. A client tool lets the agent pause and ask the connected client application to execute that step and return the result.
 
-You declare the tool in Python so the model knows it exists. The function body never runs. When the model calls it, Harnest pauses the agent and sends the request to your app. Your app does the work and returns the result, and the agent continues.
+You declare the tool's name, description, and input schema in your agent. When the model calls it, Harnest pauses the turn and emits a `client_tool` action. Your client performs the work, submits the output, and the agent continues.
 
-## Declare the tool and answer it
+## Declare and handle a client tool
 
 <CodeGroup>
 
-```python tools/browser_open.py
-from harnest.agent import client_tool
-from harnest.models.browser import Page
+```go agent.go
+type BrowserOpenInput struct {
+	URL string `json:"url" desc:"Absolute HTTPS URL to open in the user's browser."`
+}
 
-@client_tool(timeout_seconds=120)
-def browser_open(url: str) -> Page:
-    """Open a page in the user's browser and return its title and text."""
-    ...
+browserOpen := harnest.ClientTool[BrowserOpenInput](
+	"browser_open",
+	"Open a page in the user's browser and return its title and visible text.",
+).ClientToolTimeout(120)
 ```
 
-```python models/browser.py
-from pydantic import BaseModel
+```go tools/browser_open.go
+package tools
 
-class Page(BaseModel):
-    title: str
-    text: str
+import "github.com/usefused/harnest/sdk/go/unit"
+
+type BrowserOpenInput struct {
+	URL string `json:"url" desc:"Absolute HTTPS URL to open in the user's browser."`
+}
+
+// Open a page in the user's browser and return its title and visible text.
+var BrowserOpen = unit.ClientTool[BrowserOpenInput]().ClientToolTimeout(120)
+```
+
+```typescript tools/browser_open.ts
+import { tool, s } from "@harnest/unit";
+
+export default tool({
+  description: "Open a page in the user's browser and return its title and visible text.",
+  clientTool: true,
+  input: {
+    url: s.string().describe("Absolute HTTPS URL to open in the user's browser."),
+  },
+  timeoutSeconds: 120,
+});
 ```
 
 ```js Your app
-// Runs in the browser. Sends one message and handles client tools.
 async function ask(input, sessionId) {
   let response = await post("/responses", { input, sessionId });
 
@@ -46,7 +64,7 @@ async function ask(input, sessionId) {
 
 async function runLocally(action) {
   if (action.name === "browser_open") {
-    const page = await openPage(action.arguments.url); // your code
+    const page = await openPage(action.arguments.url);
     return { title: page.title, text: page.text };
   }
   throw new Error(`Unknown tool: ${action.name}`);
@@ -63,7 +81,7 @@ async function post(path, body) {
 }
 ```
 
-```json What your app receives
+```json Response payload
 {
   "id": "resp_a1b66c68",
   "sessionId": "851eaf97",
@@ -80,26 +98,20 @@ async function post(path, body) {
 
 </CodeGroup>
 
-Return a Pydantic model, as this example does. Harnest then checks the client's result before the model sees it, so a faulty client cannot send unexpected data. A plain `dict` return type is not checked.
-
-The client has five minutes to answer unless you set `timeout_seconds`.
+Use `.WithOutputSchema(schema)` in Go if you want Harnest to validate the client's submitted payload before handing it back to the model. By default, clients have five minutes to respond unless you override `ClientToolTimeout(seconds)` or `timeoutSeconds`.
 
 ## Keep the client safe
 
-The request comes from a model, so your app should treat it like any other untrusted input. Check the URL, the path, or the command before acting on it. Harnest does not control what happens on the device.
+Arguments come from a model, so treat them as untrusted input in your client application. Validate URLs, file paths, and commands before acting on them.
 
-Add `permission="browser.open"` to the decorator to decide which requests may use the tool. It is checked when the request has an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals).
+Chain `.Permission("browser.open")` when only authorized [Agent Runtime Principals](/harnest/runtime/agent-runtime-principals) should invoke the client tool. Chain `.Approval("Open {url}?")` when the user should confirm before their client runs the action.
 
-## Ask first
+## Transport mapping
 
-Add `@require_human_approval` to a client tool when the user should agree before their device does something. The approval comes first, then the request to run the tool.
-
-## How each transport sends the request
-
-| Transport | The request arrives as | Send the result to |
+| Transport | Request arrives as | Submit result via |
 |---|---|---|
 | JSON | `status: "requires_action"` | `POST /client-tools/{id}` |
 | SSE | `client_tool.requested` event | `POST /client-tools/{id}` |
-| WebSocket | `client_tool.requested` frame | A `client_tool.result` frame |
+| WebSocket | `client_tool.requested` frame | `client_tool.result` frame |
 
-See [Respond from your app](/harnest/runtime/serving/approvals-and-client-tools#submit-a-client-tool-result) for the exact requests. If you use AG-UI, your frontend tools work without this code. See [AG-UI interactions](/harnest/runtime/ag-ui/interactions).
+See [Respond from your app](/harnest/runtime/serving/approvals-and-client-tools#submit-a-client-tool-result) for payload details, or [AG-UI interactions](/harnest/runtime/ag-ui/interactions) when using frontend tools with AG-UI.

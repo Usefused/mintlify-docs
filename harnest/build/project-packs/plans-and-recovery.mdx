@@ -1,92 +1,55 @@
 ---
 icon: "clock-rotate-left"
-title: "Review and recover"
-sidebarTitle: "Review and recover"
-description: "Understand why an upgrade is blocked, and restore an agent if something goes wrong."
+title: "Validate, inspect, and recover"
+sidebarTitle: "Inspect and recover"
+description: "Diagnose pack validation errors, governance startup checks, digest mismatches, and cache issues."
 ---
 
-`acme init` and `acme upgrade` either make all their changes or none. This page is for the times when they refuse, and for the rare time when they are interrupted.
+Harnest checks `pack.yaml` manifests, hook paths, and runtime governance coverage early so misconfigurations stop before an agent answers live traffic.
 
-## Read a plan
+## Validate packs before rollout
 
-```text
-Project plan: /work/sales
-  update: acme-agent.yaml (acme)
-  update: docs/team-guide.md (acme)
-  update: harnest-packs.lock (harnest)
+Run `harnest pack validate` on one or more pack directories at once:
+
+```bash
+harnest pack validate ./acme-pack ./finance-pack
 ```
 
-Each line is one file, and the name in brackets is who wants to change it: a pack, or Harnest itself.
+Validation checks:
 
-Harnest makes the plan in a temporary copy of the agent. First it updates its own files, then it runs the packs in the order you gave them, then it checks each pack's settings file. Your real files are not touched until you apply.
+- Required identity fields: `apiVersion: harnest.dev/pack/v1`, `name`, and `version`.
+- Supported `governance.enforcement` values (`strict` or `warn`).
+- Supported `governance.auth.mode` values (`anonymous`, `bearer_env`, `header`, `jwt_jwks`).
+- Valid `path.Match` glob patterns across tool and model rules.
+- Non-empty `tools` and valid `onDeny` (`tell_model` or `end_run`) on every `requireApproval` entry.
+- Positive bounds and valid `onExceed` (`error`, `truncate`, `compact`, `warn`) on `tokenPolicy`.
+- Valid hook phase names, hook IDs (`^[a-zA-Z][a-zA-Z0-9_-]{0,62}$`), runtime kinds (`go`, `wasm`, `python`, `process`), and positive `timeoutSeconds`.
+- File path containment inside the pack root (no `..` traversal or escaping symlinks).
 
-## When the plan is blocked
+## Common errors and fixes
 
-A line that starts with `BLOCKED` stops everything. The message says which file and why.
+| Error message | What caused it | How to fix it |
+|---|---|---|
+| `requires apiVersion harnest.dev/pack/v1, name, and version` | Missing or misspelled top-level identity field | Check `apiVersion`, `name`, and `version` in `pack.yaml` |
+| `governance.enforcement: unsupported value` | Used a mode other than `strict` or `warn` | Change `enforcement` to `strict` or `warn` |
+| `path ... escapes pack root` | A hook `path` used `..`, an absolute path, or a symlink pointing outside the pack | Move or copy the hook file inside the pack folder and use a relative path |
+| `conflicting auth modes` | Two composed packs—or a pack and an agent—require different non-anonymous auth modes | Align `auth.mode` across the pack and agent |
+| `pack governance requires server TLS configuration` | `observability.requireTLS: true` is active without server TLS configured | Configure TLS on the server before deploying |
+| `pack governance forbids allowRemote without non-anonymous auth` | `observability.disallowRemoteWithoutAuth: true` is active with remote binding and anonymous auth | Enable non-anonymous authentication or disable remote binding |
+| `external loop missing required governance hooks ... under strict enforcement` | An external framework loop does not advertise all four inner hooks (`before_tool`, `after_tool`, `before_model`, `after_model`) | Use `harnest.adk.govern` / `harnest.langgraph.govern`, implement all four bridge hooks, or temporarily set `enforcement: warn` |
 
-| Message | What to do |
-|---|---|
-| `local modifications or unowned content` | The team edited a file that the pack wants to replace. Copy the pack's new text into the file by hand, or agree with the pack's owner to leave the file alone in this migration |
-| `validation failed (team: missing)` | The settings file is not complete. Add the value, or pass it with `--option` |
-| `overlapping changes owned by …` | Two packs want to write the same thing. One of them must stop |
-| `project schema is newer than the installed pack` | You have an old `acme` command. Install the newest one |
-| A pack is missing | The agent was made with a pack that you did not name. Add it with `--pack`, or use the company command |
-| A migration step is missing | The pack no longer has a step that this agent needs. Use a version of the pack that still has it |
-| The plan is out of date | A file changed after the plan was made. Run the command again |
+## Reset the stamped binary extraction cache
 
-## Undo an upgrade
+A stamped binary extracts its embedded payload into the user cache directory and indexes it by content digest. If a container filesystem is read-only or you want to clear stale cached payloads:
 
-The easiest way back is Git. Commit before you upgrade, and `git checkout .` restores everything.
-
-Without Git, look in `.harnest/project-backups/`. Harnest saves the old version of every file that it changes, and prints the folder:
-
-```text
-Applied. Backup: /work/sales/.harnest/project-backups/dfa61b46c35e4ca2ae592ffd9deebf15
+```bash
+export HARNEST_PACK_CACHE=/tmp/harnest-pack-cache
+rm -rf "$HARNEST_PACK_CACHE"
+./dist/acme serve ./sales
 ```
 
-`source/` in that folder has the old files, and `plan.json` lists what was done.
+## Roll back a pack release
 
-<Warning>
-  Backups contain whatever was in the files, including anything private. Do not share the folder, and do not commit `.harnest/`.
-</Warning>
+Because stamped binaries are immutable and content-digested, rolling back is replacing the binary with the previous build artifact (or pointing `--pack` at the previous Git tag of your pack folder). Confirm the rollback by checking `./dist/acme --version` or the active digest in `/agent`.
 
-If writing a file fails, Harnest puts the old files back by itself. If the computer loses power halfway, do this:
-
-1. Make sure that no `acme` or `harnest` command is still running.
-2. Copy the files from `source/` in the newest backup back to the agent. Use `plan.json` to find files that were created, and delete them.
-3. Delete `.harnest/project-apply.lock`, if it is there.
-4. Run the upgrade again.
-
-## Files to commit
-
-| File | What it records |
-|---|---|
-| `harnest.lock` | Which version of Harnest's file layout the agent has |
-| `harnest-packs.lock` | Which packs it uses, which version of each, and a fingerprint of what they wrote |
-
-Commit both. Without `harnest-packs.lock`, Harnest cannot tell the team's edits from the pack's text. It does not contain the values that people typed for `--option`.
-
-## Make a plan from Python
-
-To build your own tool, for example one that upgrades many repositories, use the same planner. The `harnest` command must be installed, because the planner calls it.
-
-```python upgrade_all.py
-from pathlib import Path
-
-from harnest.authoring import ProjectPlanner, apply_project_plan, load_pack
-
-acme = load_pack("./acme-pack")
-planner = ProjectPlanner(packs=[acme.project])
-
-for agent in Path("agents").iterdir():
-    plan = planner.plan_upgrade(agent)
-    if plan.blockers:
-        print(agent.name, "needs a person:", plan.blockers)
-        continue
-    backup = apply_project_plan(plan)
-    print(agent.name, "updated" if backup else "already up to date")
-```
-
-`planner.plan_init("billing", options={"acme": {"team": "billing"}})` plans a new agent. `acme.project` is `None` if the pack has no `pack.py`.
-
-Apply the `plan` object that you reviewed. If a file changes in the meantime, `apply_project_plan` refuses it, and you make a new plan. See [`ProjectPlan`](/harnest/reference/api/authoring#projectplan) for everything it contains.
+See the [governance reference](/harnest/reference/api/governance) and [CLI reference](/harnest/reference/api/cli) for full error and flag documentation.

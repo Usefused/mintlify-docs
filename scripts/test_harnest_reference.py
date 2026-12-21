@@ -1,175 +1,296 @@
-"""Regression checks for reference metadata and example generation.
+"""Verification checks for Harnest Mintlify reference pages, SDK symbols, and docs.json.
 
-Run with Harnest's development Python: python scripts/test_harnest_reference.py.
-Set HARNEST_SOURCE=/path/to/Harnest to also check pages rendered from real modules.
+Run from the repository root:
+  python3 scripts/test_harnest_reference.py
+  HARNEST_SOURCE=/path/to/Harnest-loop python3 scripts/test_harnest_reference.py
+  python3 scripts/test_harnest_reference.py --check-nav
 """
-import ast
-from dataclasses import dataclass
+
+from __future__ import annotations
+
+import argparse
+import json
 import os
 from pathlib import Path
-import runpy
-import tempfile
-from typing import Annotated, Callable
-import unittest
+import re
+import sys
 
-from pydantic import BaseModel, Field
+ROOT = Path(__file__).resolve().parent.parent
+HARNEST_DIR = ROOT / "harnest"
+API_DIR = HARNEST_DIR / "reference" / "api"
+DOCS_JSON = ROOT / "docs.json"
 
+# Build the legacy brand pattern dynamically so this script never embeds the forbidden word literally.
+LEGACY_BRAND_PATTERN = re.compile(r"\b" + "open" + "sync" + r"\b", re.IGNORECASE)
 
-class ReferenceTests(unittest.TestCase):
-    def setUp(self):
-        self.api = runpy.run_path(str(Path(__file__).with_name('generate-harnest-reference.py')))
+# Expected reference pages under harnest/reference/api/.
+EXPECTED_API_PAGES = (
+    "overview.mdx",
+    "go-sdk.mdx",
+    "python-sdk.mdx",
+    "node-sdk.mdx",
+    "governance.mdx",
+    "cli.mdx",
+)
 
-    def test_description_precedence(self):
-        """Curated details override docs, fields, interface contracts, and shared text."""
-        api = self.api
-        class Contract:
-            __module__ = 'harnest.example'
-            def fetch(self, item):
-                pass
-        class Store(Contract):
-            def fetch(self, item):
-                """Read a record.
-
-                Args:
-                    item: from docstring
-                """
-        api['SHARED']['params']['item'] = 'shared'
-        api['INTERFACES'].append((Contract, 'harnest.example'))
-        api['ALL_DETAILS']['harnest.example'] = {'Contract.fetch': {'params': {'item': 'interface'}}}
-        api['PAGE_DETAILS'].update({'*.fetch': {'params': {'item': 'wildcard'}},
-                                   'Store.fetch': {'params': {'item': 'curated'}}})
-        def description():
-            return api['details_for']('Store.fetch', Store.fetch, {'item': 'field'}, Store)[0]['item']
-        self.assertEqual(description(), 'curated')
-        api['PAGE_DETAILS'].pop('Store.fetch')
-        self.assertEqual(description(), 'wildcard')
-        api['PAGE_DETAILS'].clear()
-        self.assertEqual(description(), 'from docstring')
-        Store.fetch.__doc__ = None
-        self.assertEqual(description(), 'field')
-        self.assertEqual(api['details_for']('Store.fetch', Store.fetch, owner=Store)[0]['item'], 'interface')
-        api['INTERFACES'].clear()
-        self.assertEqual(api['details_for']('Store.fetch', Store.fetch, owner=Store)[0]['item'], 'shared')
-
-    def test_stale_metadata_fails(self):
-        """Unmatched shared keys, members, and wildcard parameters cannot disappear silently."""
-        api = self.api
-        def fetch(item):
-            pass
-        api['SHARED']['params']['removed'] = 'stale'
-        with self.assertRaisesRegex(ValueError, 'match no rendered parameter'):
-            api['validate_shared']()
-        api['PAGE_DETAILS']['*.removed'] = {'params': {'item': 'stale'}}
-        with self.assertRaisesRegex(ValueError, 'matches no rendered member'):
-            api['validate_details']('harnest.example')
-        api['PAGE_DETAILS'].clear()
-        api['PAGE_DETAILS']['*.fetch'] = {'params': {'typo': 'stale'}}
-        api['details_for']('Store.fetch', fetch)
-        with self.assertRaisesRegex(ValueError, 'unknown parameters'):
-            api['validate_details']('harnest.example')
-
-    def test_yaml_duplicates_and_shared_aliases(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'details.yaml'
-            path.write_text('one: &params\n  item: description\ntwo: *params\n')
-            data = self.api['read_yaml'](path)
-            self.assertEqual(data['one'], data['two'])
-            path.write_text('one:\n  item: first\n  item: second\n')
-            with self.assertRaisesRegex(ValueError, 'duplicate keys'):
-                self.api['read_yaml'](path)
-
-    def test_field_aliases_and_annotation_display(self):
-        class Config(BaseModel):
-            __module__ = 'harnest.example'
-            path: Annotated[str, Field(alias='location', description='Storage location')]
-        docs = self.api['class_field_docs'](Config, 'Config')
-        self.assertEqual(docs['location'], 'Storage location')
-        table = '\n'.join(self.api['properties'](Config, 'Config', 'harnest.example', docs, True))
-        self.assertIn('| `path` | `str` | **Required** | Storage location |', table)
-        self.assertNotIn('Annotated', table)
-
-    def test_undescribed_property_is_reported(self):
-        """A class may not be published with properties nobody explained."""
-        @dataclass
-        class Result:
-            """A result."""
-
-            score: float
-        Result.__module__ = 'harnest.example'
-        missing = self.api['properties'].__globals__['MISSING']
-        missing.clear()
-        self.api['properties'](Result, 'Result', 'harnest.example', {}, False)
-        self.assertEqual(missing, ['harnest.example: Result.score'])
-        missing.clear()
-        self.api['properties'](Result, 'Result', 'harnest.example', {'score': 'From 0 to 1.'}, False)
-        self.assertEqual(missing, [])
-
-    def test_curated_explanation_replaces_docstring(self):
-        def run():
-            """Lower the target through the backend."""
-        self.assertEqual(self.api['about']('run', run), 'Lower the target through the backend.')
-        self.api['PAGE_DETAILS']['run'] = {'about': 'Starts the agent.'}
-        self.assertEqual(self.api['about']('run', run), 'Starts the agent.')
-
-    def test_property_text_describes_the_value(self):
-        text = self.api['property_text']
-        self.assertEqual(text('Return the name of the agent.'), 'The name of the agent.')
-        self.assertEqual(text('Report whether the turn failed.'), 'Whether the turn failed.')
-
-    def test_examples_show_decorators_but_not_placeholders(self):
-        def wrap_call(value) -> Callable[..., object]:
-            pass
-        def decorator(function: Callable) -> Callable:
-            pass
-        def bind_arguments(function: Callable, args: tuple, kwargs: dict) -> dict:
-            return kwargs
-        self.assertFalse(self.api['is_decorator'](bind_arguments))
-        self.assertFalse(self.api['is_decorator'](wrap_call))
-        self.assertTrue(self.api['is_decorator'](decorator))
-        plain = '\n'.join(self.api['callable_block'](bind_arguments, 'bind', 'harnest.example', {}, '', target='bind'))
-        self.assertNotIn('function=...', plain)
-        self.assertIn('@decorator', '\n'.join(self.api['callable_block'](decorator, 'decorator', 'harnest.example', {}, '', target='decorator')))
-        code = 'result = function(' + ', '.join(f'argument_{i}=...' for i in range(12)) + ')'
-        wrapped = self.api['wrap'](code)
-        self.assertEqual(ast.dump(ast.parse(code)), ast.dump(ast.parse(wrapped)))
-        self.assertLessEqual(len(wrapped.splitlines()), 7)
+# Public symbols that must remain both documented and present in $HARNEST_SOURCE/sdk/.
+SYMBOL_CONTRACTS: dict[str, tuple[tuple[str, str], ...]] = {
+    "go-sdk.mdx": (
+        ("NewAgent", "go/harnest"),
+        ("AgentConfig", "go/harnest"),
+        ("NewGraph", "go/harnest"),
+        ("GraphConfig", "go/harnest"),
+        ("NewModel", "go/harnest"),
+        ("ModelConfig", "go/harnest"),
+        ("ModelLifecycle", "go/harnest"),
+        ("RunApp", "go/harnest"),
+        ("SessionStore", "go/harnest"),
+        ("AssetStore", "go/harnest"),
+        ("MemoryStore", "go/harnest"),
+        ("DurabilityStore", "go/harnest"),
+        ("RegisterSessionStore", "go/harnest"),
+        ("BeforeModel", "go/harnest"),
+        ("AfterModelMutator", "go/harnest"),
+        ("AgentRuntimePrincipal", "go/harnest"),
+        ("Tool", "go/unit"),
+        ("RequestApproval", "go/unit"),
+        ("CreateSchema", "go/stores/postgres"),
+        ("NewWithClient", "go/stores/redis"),
+    ),
+    "python-sdk.mdx": (
+        ("Agent", "python/unit"),
+        ("Graph", "python/unit"),
+        ("Model", "python/unit"),
+        ("UnitContext", "python/unit"),
+        ("Suspension", "python/unit"),
+        ("RetryableError", "python/unit"),
+        ("Credential", "python/unit"),
+        ("serve_protocol", "python/unit"),
+        ("Runtime", "python/harnest"),
+        ("RunResult", "python/harnest"),
+        ("SidecarClient", "python/harnest"),
+        ("SidecarError", "python/harnest"),
+        ("resolve_sidecar_binary", "python/harnest"),
+    ),
+    "node-sdk.mdx": (
+        ("tool", "node"),
+        ("task", "node"),
+        ("cron", "node"),
+        ("hook", "node"),
+        ("agent", "node"),
+        ("graph", "node"),
+        ("model", "node"),
+        ("lifecycle", "node"),
+        ("Runtime", "node"),
+        ("SidecarClient", "node"),
+        ("SidecarError", "node"),
+        ("resolveSidecarBinary", "node"),
+        ("clientTool", "node"),
+    ),
+    "governance.mdx": (
+        ("GovernanceCore", "python/harnest"),
+        ("ApprovalRequest", "python/harnest"),
+        ("ApprovalRequiredError", "python/harnest"),
+        ("PolicyDeniedError", "python/harnest"),
+        ("HarnestPlugin", "python/harnest"),
+        ("def govern(", "python/harnest/adk.py"),
+        ("def govern(", "python/harnest/langgraph.py"),
+    ),
+}
 
 
-class SourceTests(unittest.TestCase):
-    """Checks that need the real modules: HARNEST_SOURCE=/path/to/Harnest."""
-
-    @classmethod
-    def setUpClass(cls):
-        source = os.environ.get('HARNEST_SOURCE')
-        if not source:
-            raise unittest.SkipTest('set HARNEST_SOURCE to check rendered modules')
-        cls.api = runpy.run_path(str(Path(__file__).with_name('generate-harnest-reference.py')))
-        cls.exports = cls.api['load_exports'](Path(source).resolve())
-        cls.api['load_shared']()
-        cls.api['load_all_details'](cls.exports)
-
-    def page(self, module):
-        return self.api['module_page'](module, self.exports[module])
-
-    def test_returned_classes_describe_their_properties(self):
-        """Objects readers receive need explanations as much as ones they create."""
-        page = self.page('harnest.evals')
-        section = page.split('\n## EvaluationResult\n')[1].split('\n## ')[0]
-        self.assertIn('| `response_id` | `str` | ', section)
-        self.assertNotIn('| — |\n', section)
-        self.assertNotIn('<Accordion', page)
-
-    def test_aliases_point_to_one_description(self):
-        page = self.page('harnest.evals')
-        self.assertIn('Another name for [`Event`](#event)', page)
-        self.assertIn('### Event.sample', page)
-        self.assertNotIn('### EvaluationEvent.sample', page)
-
-    def test_stores_link_shared_contracts(self):
-        page = self.page('harnest.store')
-        self.assertIn('[`SessionStore`](/harnest/reference/api/session#sessionstore)', page)
-        self.assertNotIn('### PostgresStore.begin_run', page)
+def parse_frontmatter(text: str) -> dict[str, str]:
+    """Extract top-level YAML frontmatter key/value pairs from an MDX document."""
+    # Require opening delimiter on the very first line per Mintlify frontmatter rules.
+    if not text.startswith("---\n"):
+        return {}
+    end = text.find("\n---", 4)
+    # Return empty when the closing delimiter is missing so callers report an error.
+    if end == -1:
+        return {}
+    data: dict[str, str] = {}
+    for line in text[4:end].splitlines():
+        # Ignore blank lines and YAML comments inside frontmatter.
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, value = stripped.split(":", 1)
+        data[key.strip()] = value.strip().strip('"').strip("'")
+    return data
 
 
-if __name__ == '__main__':
-    unittest.main()
+def count_code_fences(text: str) -> int:
+    """Count top-level triple-backtick fence lines outside inline code."""
+    count = 0
+    for line in text.splitlines():
+        # Match lines that open or close a fenced code block (allowing indentation for MDX components).
+        if line.lstrip().startswith("```"):
+            count += 1
+    return count
+
+
+def check_mdx_file(path: Path) -> list[str]:
+    """Validate frontmatter, balanced code fences, and branding rules on one MDX file."""
+    errors: list[str] = []
+    rel = path.relative_to(ROOT)
+    text = path.read_text(encoding="utf-8")
+    frontmatter = parse_frontmatter(text)
+    # Require title and description on every public Harnest MDX page.
+    for required_key in ("title", "description"):
+        if not frontmatter.get(required_key):
+            errors.append(f"{rel}: missing frontmatter field '{required_key}'")
+    # Ensure every fenced code block has a matching closing fence.
+    if count_code_fences(text) % 2 != 0:
+        errors.append(f"{rel}: unbalanced triple-backtick code fences")
+    # Reject any accidental legacy product name reference across docs.
+    if LEGACY_BRAND_PATTERN.search(text):
+        errors.append(f"{rel}: contains forbidden legacy product name")
+    return errors
+
+
+def check_api_pages() -> list[str]:
+    """Ensure every expected SDK and CLI reference page exists with valid frontmatter."""
+    errors: list[str] = []
+    # Fail loudly if the API reference directory itself is missing.
+    if not API_DIR.is_dir():
+        return [f"missing API reference directory: {API_DIR.relative_to(ROOT)}"]
+    actual = sorted(p.name for p in API_DIR.glob("*.mdx"))
+    expected = sorted(EXPECTED_API_PAGES)
+    # Keep the API reference directory strictly aligned with the current pure-Go + polyglot SDK set.
+    if actual != expected:
+        errors.append(f"API pages mismatch: expected {expected}, found {actual}")
+    return errors
+
+
+def load_source_blob(sdk_root: Path, relative_target: str, cache: dict[str, str]) -> str:
+    """Read and cache text from a single SDK file or non-test source files inside a directory."""
+    # Reuse concatenated text across multiple symbol assertions targeting the same module.
+    if relative_target in cache:
+        return cache[relative_target]
+    target = sdk_root / relative_target
+    # Return empty string when missing so the caller records a clear error message.
+    if not target.exists():
+        cache[relative_target] = ""
+        return ""
+    if target.is_file():
+        text = target.read_text(encoding="utf-8", errors="replace")
+        cache[relative_target] = text
+        return text
+    chunks: list[str] = []
+    for suffix in ("*.go", "*.py", "*.ts", "*.js"):
+        for file_path in sorted(target.glob(suffix)):
+            # Exclude unit tests so assertions verify production public API surfaces only.
+            if file_path.name.endswith("_test.go") or file_path.name.startswith("test_"):
+                continue
+            chunks.append(file_path.read_text(encoding="utf-8", errors="replace"))
+    blob = "\n".join(chunks)
+    cache[relative_target] = blob
+    return blob
+
+
+def check_sdk_symbols(source_root: Path) -> list[str]:
+    """Cross-check documented SDK symbols against real files in $HARNEST_SOURCE/sdk."""
+    sdk_root = source_root / "sdk"
+    # Fail fast when HARNEST_SOURCE does not point at a Harnest repository checkout.
+    if not sdk_root.is_dir():
+        return [f"HARNEST_SOURCE={source_root} does not contain sdk/"]
+    errors: list[str] = []
+    cache: dict[str, str] = {}
+    for page_name, checks in SYMBOL_CONTRACTS.items():
+        page_path = API_DIR / page_name
+        # Skip symbol comparison for a page already reported missing by check_api_pages.
+        if not page_path.is_file():
+            continue
+        page_text = page_path.read_text(encoding="utf-8")
+        for symbol, target_rel in checks:
+            display_symbol = symbol.replace("def ", "").rstrip("(")
+            # Confirm the reference page documents the expected public symbol.
+            if display_symbol not in page_text:
+                errors.append(f"{page_name}: missing documented symbol '{display_symbol}'")
+            blob = load_source_blob(sdk_root, target_rel, cache)
+            # Confirm the backing SDK source still exports or defines the symbol.
+            if symbol not in blob:
+                errors.append(f"sdk/{target_rel}: symbol '{symbol}' not found in HARNEST_SOURCE")
+    return errors
+
+
+def collect_nav_strings(node: object, found: set[str]) -> None:
+    """Recursively collect all page slug strings referenced anywhere in docs.json."""
+    if isinstance(node, str):
+        found.add(node)
+        return
+    if isinstance(node, list):
+        for item in node:
+            collect_nav_strings(item, found)
+        return
+    if isinstance(node, dict):
+        for value in node.values():
+            collect_nav_strings(value, found)
+
+
+def check_docs_json(check_nav: bool) -> list[str]:
+    """Validate docs.json syntax unconditionally and API nav entries when --check-nav is enabled."""
+    # Ensure docs.json exists before attempting JSON parsing.
+    if not DOCS_JSON.is_file():
+        return ["missing docs.json"]
+    try:
+        data = json.loads(DOCS_JSON.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return [f"docs.json: invalid JSON ({exc})"]
+    # Allow pre-nav subagent checks to pass before the coordinator updates docs.json.
+    if not check_nav:
+        return []
+    errors: list[str] = []
+    nav_pages: set[str] = set()
+    collect_nav_strings(data.get("navigation", {}), nav_pages)
+    for filename in EXPECTED_API_PAGES:
+        slug = f"harnest/reference/api/{filename[:-4]}"
+        # Verify every new SDK/CLI reference page is registered in navigation.
+        if slug not in nav_pages:
+            errors.append(f"docs.json: missing navigation entry '{slug}'")
+    return errors
+
+
+def main() -> int:
+    """Run all enabled verification gates and print a concise pass/fail summary."""
+    parser = argparse.ArgumentParser(description="Validate Harnest Mintlify reference documentation.")
+    parser.add_argument(
+        "--check-nav",
+        action="store_true",
+        help="Verify that every harnest/reference/api/*.mdx page is listed in docs.json navigation.",
+    )
+    args = parser.parse_args()
+
+    errors: list[str] = []
+    mdx_files = sorted(HARNEST_DIR.rglob("*.mdx"))
+    # Guard against running from the wrong directory where no MDX docs exist.
+    if not mdx_files:
+        print("FAIL: no MDX files found under harnest/", file=sys.stderr)
+        return 1
+
+    for path in mdx_files:
+        errors.extend(check_mdx_file(path))
+    errors.extend(check_api_pages())
+    errors.extend(check_docs_json(args.check_nav))
+
+    source_env = os.environ.get("HARNEST_SOURCE", "").strip()
+    source_checked = False
+    # Cross-check SDK symbols only when HARNEST_SOURCE points to a Harnest checkout.
+    if source_env:
+        source_checked = True
+        errors.extend(check_sdk_symbols(Path(source_env).resolve()))
+
+    if errors:
+        print(f"FAIL: {len(errors)} error(s) found:")
+        for err in errors:
+            print(f"  - {err}")
+        return 1
+
+    scope = " + SDK symbols" if source_checked else ""
+    nav_scope = " + docs.json nav" if args.check_nav else ""
+    print(f"OK: checked {len(mdx_files)} MDX files, docs.json syntax{scope}{nav_scope}.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

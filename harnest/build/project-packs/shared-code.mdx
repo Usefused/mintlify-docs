@@ -1,167 +1,64 @@
 ---
 icon: "cubes"
-title: "Share libraries and files"
-sidebarTitle: "Libraries and files"
-description: "Give every agent an approved Python library, or copy starter code that teams can edit."
+title: "Share code, hooks, and assets"
+sidebarTitle: "Shared code and assets"
+description: "Reuse Go extensions, polyglot hook modules, WASM assets, and shared templates across teams without Python wheel bundling."
 ---
 
-There are two ways to share Python code through a pack. The difference is who owns it afterwards.
+Pure-Go Harnest packs distribute shared behavior as self-contained folders and stamped Go binaries—no Python wheel building or per-repo launcher scripts required.
 
-| | A library | Copied files |
+Choose the right sharing mechanism based on who owns the code after rollout:
+
+| Goal | Use | Can teams edit it? |
 |---|---|---|
-| The code is | Installed, like any package | In the agent's own `lib/` or `models/` folder |
-| Teams can edit it | No | Yes |
-| A new pack version | Replaces it at the next compile | Updates it only with a [migration](/harnest/build/project-packs/migrations) |
-| Good for | Sign-in, audit, clients for internal systems | Examples, and starting points |
+| Enforce shared argument checks, redaction, or model directives | [Pack hooks](/harnest/build/project-packs/hooks) (`go`, `wasm`, `python`, `process`) | No. Bundled and enforced by the pack |
+| Share reusable tools, MCP servers, SubAgents, and stateful clients | [Go Harnest Extensions](/harnest/build/extensions) | Installed into `extensions/` and tracked in Git |
+| Share Agent Skills and MCP configs across coding tools | [Agent Plugins](/harnest/build/agent-plugins) | Tracked in the agent repository |
+| Embed company pack resources or metadata | `resources:` in `pack.yaml` | Read-only in the stamped binary payload |
 
-## Give every agent a library
+## Precompiled Go hooks
 
-List it under `packages` in `pack.yaml`. You can mix three kinds:
-
-<CodeGroup>
+For shared enforcement logic written in Go, place the source or package directory inside the pack (for example `hooks/guard.go`) and reference it in `governance.hooks`:
 
 ```yaml pack.yaml
 apiVersion: harnest.dev/pack/v1
 name: acme
 version: 1.0.0
-title: Acme agents
-packages:
-  - acme-sdk==2.1.0                              # from your package index
-  - sdks/acme-auth                               # a Python project inside the pack
-  - vendor/acme_internal-1.0.0-py3-none-any.whl  # a wheel that you already built
+command: acme
+governance:
+  hooks:
+    before_tool:
+      - id: guard_bt
+        kind: go
+        path: hooks/guard.go
 ```
 
-```toml sdks/acme-auth/pyproject.toml
-[project]
-name = "acme-auth"
-version = "1.0.0"
+When you run `harnest pack build ./acme-pack --output ./dist`, Harnest precompiles the hook into `_prebuilt_hooks/guard_bt` inside the stamped binary payload. Teams get the compiled binary automatically with no Go toolchain required.
 
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+## Portable WebAssembly hooks
+
+To share policy code compiled from Rust, Go (TinyGo), or C without platform-specific binaries, compile to `.wasm` and use `kind: wasm`:
+
+```yaml pack.yaml
+governance:
+  hooks:
+    after_tool:
+      - id: redact_pii
+        kind: wasm
+        path: hooks/redact.wasm
 ```
 
-```python sdks/acme-auth/acme_auth/__init__.py
-def current_team() -> str:
-    return "sales"
+Harnest executes `.wasm` modules with its embedded wazero runtime.
+
+## Python hooks and SDK reuse
+
+When you already maintain Python compliance or redaction logic, reference the module with `kind: python` and `path: hooks/redact.py` (exporting `handle` or your chosen `symbol`). The pack stages the module and invokes it through the embedded stdlib unit runner on host Python.
+
+To give Python or Node teams an offline SDK preconfigured with your stamped binary and embedded pack, run:
+
+```bash
+./dist/acme sdk install python
+./dist/acme sdk install node
 ```
 
-</CodeGroup>
-
-Agents built with your command can write `import acme_auth`. A team must not list the same package in its own `pyproject.toml`. If it does, the build stops with an error, so everyone uses the approved version.
-
-`harnest pack build` builds the folders into wheels and puts all wheels inside the command. Packages from an index are downloaded when an agent is built.
-
-You cannot list `harnest` or the agent frameworks here, or a package by web address.
-
-## Copy files that teams can edit
-
-Put the files in `templates/` and copy them when an agent is created:
-
-<CodeGroup>
-
-```python pack.py
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack, WritePolicy
-
-pack = ProjectPack(schema_version=1, templates="templates")
-
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.files.from_folder("lib", policy=WritePolicy.MANAGED),
-        context.files.from_folder("models"),
-    )
-```
-
-```python templates/lib/acme_client.py
-import httpx
-
-
-async def fetch_ticket(ticket_id: str) -> dict:
-    async with httpx.AsyncClient(base_url="https://tickets.acme.example") as client:
-        response = await client.get(f"/tickets/{ticket_id}")
-        return response.raise_for_status().json()
-```
-
-```python templates/models/ticket.py
-from pydantic import BaseModel
-
-
-class Ticket(BaseModel):
-    id: str
-    title: str
-```
-
-```python In the agent: tools/lookup_ticket.py
-from harnest.agent import tool
-from harnest.lib.acme_client import fetch_ticket
-from harnest.models.ticket import Ticket
-
-
-@tool
-async def lookup_ticket(ticket_id: str) -> Ticket:
-    """Find a support ticket."""
-    return Ticket(**await fetch_ticket(ticket_id))
-```
-
-</CodeGroup>
-
-`from_folder("lib")` copies `templates/lib/` to the agent's `lib/`. The two [write policies](/harnest/build/project-packs/changes#choose-who-owns-a-file) say what may happen later. `MANAGED` lets a future migration update files that the team has not touched. The default leaves the files to the team.
-
-## Add an agent plugin to new agents
-
-An [agent plugin](/harnest/build/agent-plugins) is a folder of files, so you can copy it in the same way. Put it in `templates/agent-plugins/warehouse/` and add this to the plan:
-
-```python pack.py
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack, WritePolicy
-
-pack = ProjectPack(schema_version=1, templates="templates")
-
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.files.from_folder("agent-plugins/warehouse", policy=WritePolicy.MANAGED),
-    )
-```
-
-## Turn on optional dependencies
-
-An agent can list optional groups of packages in its `pyproject.toml`. They are installed only if someone asks for them. `harnest-compile.yaml` is how an agent asks:
-
-<CodeGroup>
-
-```python pack.py
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
-
-pack = ProjectPack(schema_version=1)
-
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.yaml.set("harnest-compile.yaml", key=("version",), value=1),
-        context.yaml.set("harnest-compile.yaml", key=("extras",), value=["crm"]),
-    )
-```
-
-```toml In the agent: pyproject.toml
-[project]
-name = "sales"
-dependencies = ["httpx>=0.28"]
-
-[project.optional-dependencies]
-crm = ["salesforce-sdk>=1.4"]
-billing = ["stripe>=10"]
-```
-
-```yaml Result: harnest-compile.yaml
-version: 1
-extras:
-  - crm
-```
-
-</CodeGroup>
-
-This agent gets the `crm` packages and not `billing`. The team can change the list later. Compiling fails if the agent has no group with that name, so use this together with a template that defines the groups. See [select dependencies](/harnest/build/compile#select-compilation-dependencies).
+See [build and share your command](/harnest/build/project-packs/cli) for details on stamped binaries and [governance rules](/harnest/build/project-packs/governance) for runtime usage examples.

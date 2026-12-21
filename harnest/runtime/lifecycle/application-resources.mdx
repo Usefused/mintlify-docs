@@ -2,95 +2,99 @@
 icon: "boxes-stacked"
 title: "Share a connection between tools"
 sidebarTitle: "Shared resources"
-description: "Open a client once when the server starts, use it everywhere, and close it at the end."
+description: "Open a client once when the server starts, reuse it across requests, and close it cleanly at shutdown."
 ---
 
-Say that four tools call your catalog service. If each one opens a new connection for every call, the agent is slow, and the service may refuse you when many users are active. Open one client when the server starts, and let all tools use it.
-
-In Harnest, this is called a resource.
+If four tools each open a new HTTP or database client on every call, latency climbs and upstream services can throttle you. Instead, register the client once as a managed resource so Harnest initializes it before accepting traffic and closes it gracefully on shutdown.
 
 ## Example
 
-<CodeGroup>
+Implement `harnest.ManagedResource` (`Start(ctx)` and `Close(ctx)`) and register it with `harnest.RegisterResource(name, res)`:
 
-```python lifecycle/catalog.py
-import os
+```go lifecycle/catalog.go
+package lifecycle
 
-import httpx
+import (
+	"context"
+	"net/http"
+	"os"
+	"time"
 
-from harnest import context, lifecycle
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
+type CatalogResource struct {
+	BaseURL string
+	Client  *http.Client
+}
 
-@lifecycle.resource
-@context.provider("catalog")
-async def catalog():
-    client = httpx.AsyncClient(
-        base_url=os.environ.get("CATALOG_URL", "https://catalog.example.com"),
-        timeout=10,
-    )
-    try:
-        yield client
-    finally:
-        await client.aclose()
+func (c *CatalogResource) Start(_ context.Context) error {
+	if c.BaseURL == "" {
+		c.BaseURL = "https://catalog.example.com"
+	}
+	c.Client = &http.Client{Timeout: 10 * time.Second}
+	return nil
+}
+
+func (c *CatalogResource) Close(_ context.Context) error {
+	if c.Client != nil {
+		c.Client.CloseIdleConnections()
+	}
+	return nil
+}
+
+func RegisterCatalog(reg *harnest.Registry) *CatalogResource {
+	res := &CatalogResource{BaseURL: os.Getenv("CATALOG_URL")}
+	reg.RegisterResource("catalog", res)
+	return res
+}
 ```
 
-```python tools/search_catalog.py
-import httpx
+Harnest starts registered resources in registration order before serving requests. If `Start` returns an error, startup stops immediately so misconfigurations surface early. On shutdown, Harnest closes resources gracefully. Re-registering the same name replaces the resource in place without altering startup order.
 
-from harnest import context
-from harnest.agent import tool
+## Reading resources from tools
+
+Polyglot tools can fetch named invocation-scoped dependencies through `ctx.resource(name)`:
+
+<CodeGroup>
+
+```typescript tools/lookup.ts
+import { s, tool } from "@harnest/unit";
+
+export default tool({
+  description: "Read configuration from a named runtime resource.",
+  input: {
+    query: s.string(),
+  },
+  async run(ctx, { query }) {
+    const catalog = await ctx.resource<{ baseUrl: string }>("catalog");
+    return { baseUrl: catalog.baseUrl, query };
+  },
+});
+```
+
+```python tools/lookup.py
+from unit import UnitContext, tool
 
 
-@tool
-async def search_catalog(query: str) -> list[dict]:
-    """Search the product catalog."""
-    client = context.resource("catalog", httpx.AsyncClient)
-    response = await client.get("/products", params={"q": query})
-    response.raise_for_status()
-    return response.json()
+@tool(description="Read configuration from a named runtime resource.")
+async def lookup(ctx: UnitContext, query: str) -> dict:
+    catalog = await ctx.resource("catalog")
+    return {"baseUrl": catalog.get("baseUrl"), "query": query}
 ```
 
 </CodeGroup>
 
-What comes before `yield` runs once, when the server starts. What comes after runs when it stops. If the first part fails, the server does not start, so you notice at once.
-
-Passing the class to `context.resource` is optional. It gives you completion in your editor, and an error if the object has the wrong type.
-
-## Two decorators, two meanings
-
-| You write | The object is created | Tools can get it |
-|---|---|---|
-| `@lifecycle.resource` and `@context.provider("name")` | Once, for the whole server | Yes |
-| Only `@context.provider("name")` | For each request | Yes |
-| Only `@lifecycle.resource` | Once | No. For something that only has to run, such as a background refresh |
-
-An object for each request is useful when it depends on the user:
-
-```python lifecycle/customer.py
-from harnest import context
-
-
-@context.provider("customer")
-async def customer():
-    return {"id": context.user_id, "country": "GB"}
-```
-
-It uses `return`. `yield`, with a part that cleans up, works only together with `@lifecycle.resource`.
-
-`harnest add context customer` creates a file like this one.
-
 ## Rules
 
-- Each name can exist only once in the project. SubAgents use the same resources.
-- `context.resource` works only during a request, not when a file is imported.
-- Harnest starts resources by `order`, and stops them in reverse. Set it if one needs another: `@lifecycle.resource(order=10)`.
-- Do not share tokens of a user this way. A shared object is the same for everyone. Use [credentials](/harnest/runtime/authentication-and-credentials).
+- Do not store per-user bearer tokens inside a shared resource—shared resources serve every caller. Use [credentials](/harnest/runtime/authentication-and-credentials) instead.
+- If your resource exposes domain database queries (like orders or tickets), wrap it as a [custom store](/harnest/runtime/session-storage#register-a-domain-repository) so tools in any language can call methods via `ctx.storage(name)`.
 
-## Is it a resource?
+## Resource or something else
 
-| You need | Use |
+| Need | Use |
 |---|---|
-| A client or connection for your own code | A resource |
-| Something that the model can call | A [tool](/harnest/build/agent-tools) |
-| A database with your business data | A [custom store](/harnest/runtime/session-storage#register-a-domain-repository). It is like a resource, with a class |
-| A place for conversations | [Session storage](/harnest/runtime/session-storage) |
+| A shared client or background pool | `harnest.RegisterResource` |
+| A callable capability for the model | An [Agent Tool](/harnest/build/agent-tools) |
+| A domain database queried by tools | A [custom store](/harnest/runtime/session-storage#register-a-domain-repository) |
+| Conversation storage | [Session storage](/harnest/runtime/session-storage) |

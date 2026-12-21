@@ -2,124 +2,97 @@
 icon: "route"
 title: "Add your own HTTP routes"
 sidebarTitle: "Add your own routes"
-description: "Give your product its own endpoints that use the agent."
+description: "Mount custom endpoints on the same server that hosts your agent."
 ---
 
-The built-in API is for chat. Your product may want something else: a button that summarizes a ticket, or an address that another service calls when an order is late. You can add FastAPI routes to the same server. They use the agent with the same users, sessions, and hooks as the chat.
+The built-in API covers conversations, sessions, approvals, and streaming. Your application may also need custom endpoints—for example, a webhook receiver or a button that summarizes a support ticket. Register custom routes directly on the Harnest Go HTTP server so they share your lifecycle hooks, authentication, and server limits.
 
 ## Example
 
+Mount any `http.Handler` with `harnest.RegisterHTTPRoute(pattern, handler)`:
+
+```go lifecycle/routes.go
+package lifecycle
+
+import (
+	"encoding/json"
+	"net/http"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+func RegisterTicketRoutes(reg *harnest.Registry) {
+	reg.RegisterHTTPRoute("POST /tickets/{ticket_id}/summary", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ticketID := r.PathValue("ticket_id")
+		// Load your domain record and invoke your agent or helper logic here.
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ticket_id": ticketID,
+			"summary":   "Parcel delayed in transit for ten days.",
+		})
+	}))
+}
+```
+
+Test it against the local dev server (`harnest serve . --reload`):
+
+```bash
+curl -X POST http://127.0.0.1:1907/tickets/T-1/summary
+```
+
+Route patterns follow Go's standard `http.ServeMux` syntax, including HTTP method prefixes (`GET`, `POST`) and path parameters (`{ticket_id}`).
+
+## Intercept requests with HTTP lifecycle hooks
+
+Use `HTTPScope`, `BeforeHTTP`, `AfterHTTP`, and `OnHTTPError` in Go (or `lifecycle.beforeHttp` / `lifecycle.afterHttp` in `@harnest/unit`) to inspect headers, add response headers, rewrite paths, or short-circuit requests:
+
 <CodeGroup>
 
-```python lifecycle/routes.py
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+```go lifecycle/http_hooks.go
+package lifecycle
 
-from harnest import lifecycle
-from harnest.http import AgentInvoker
-from harnest.lib.tickets import load_ticket
+import (
+	"context"
+	"net/http"
 
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-class Summary(BaseModel):
-    ticket_id: str
-    summary: str
-
-
-@lifecycle.http_routes
-def ticket_routes(agent: AgentInvoker) -> APIRouter:
-    router = APIRouter(prefix="/tickets")
-
-    @router.post("/{ticket_id}/summary")
-    async def summarize(ticket_id: str, request: Request) -> Summary:
-        """Summarize a ticket."""
-        ticket = await load_ticket(ticket_id)
-        if ticket is None:
-            raise HTTPException(404, "There is no such ticket.")
-        response = await agent.invoke(
-            connection=request,
-            input=f"Summarize this ticket in two sentences:\n\n{ticket}",
-        )
-        return Summary(ticket_id=ticket_id, summary=response.output_text)
-
-    return router
+func RegisterHTTPHooks(reg *harnest.Registry) {
+	reg.BeforeHTTP(func(_ context.Context, hc *harnest.HTTPHookContext) error {
+		if hc.Path == "/health-custom" {
+			hc.Finish(http.StatusOK, map[string]any{"status": "ok"})
+			return nil
+		}
+		hc.SetHeader("X-Harnest-App", "support")
+		return nil
+	})
+}
 ```
 
-```python lib/tickets.py
-async def load_ticket(ticket_id: str) -> str | None:
-    """Load the text of a ticket."""
-    return {"T-1": "My parcel has not arrived. I have waited for ten days."}.get(ticket_id)
-```
+```typescript hooks/http.ts
+import { lifecycle } from "@harnest/unit";
 
-```bash Call it
-curl -X POST http://127.0.0.1:8080/tickets/T-1/summary
+export default lifecycle.beforeHttp({
+  description: "Attach a custom response header to HTTP requests.",
+  async run(_ctx, _request) {
+    return {
+      headers: { "X-Harnest-App": "support" },
+    };
+  },
+});
 ```
 
 </CodeGroup>
 
-Harnest calls `ticket_routes` once, when the server starts, and adds the routes. `agent` is how you talk to your agent. The routes also appear in `/openapi.json` and `/docs`.
+On `HTTPHookContext` in Go, `hc.Header(name)` performs a case-insensitive lookup, `hc.SetHeader(name, value)` sets an outbound response header, `hc.RewriteRequest(method, path)` updates the method or rooted path before dispatch, and `hc.Finish(statusCode, body)` stops processing with a custom status and response payload.
 
-If you have set up [sign-in](/harnest/runtime/authentication-and-credentials), your routes need it too. You do not add anything.
+## List conversations by your own domain objects
 
-## Always pass the request
-
-`connection=request` tells Harnest who is asking. There is no way to pass a user ID, and that is on purpose: if a caller could name the user, they could read someone else's conversations.
-
-To know the user in your own code:
-
-```python
-from harnest.auth import principal_for
-
-user_id = principal_for(request).user_id
-```
-
-## Continue a conversation
-
-Each `invoke` without a session starts a new conversation. To continue one, pass its ID. Harnest checks that it belongs to the user.
-
-```python
-response = await agent.invoke(
-    connection=request,
-    input=body.message,
-    session_id=body.session_id,
-)
-return {"sessionId": response.session_id, "answer": response.output_text}
-```
-
-With an [input contract](/harnest/build/data-models-and-shared-libraries), `input` can be a dictionary, and `response.result` is the typed answer.
-
-## The agent may not be finished
-
-If a tool needs an approval or runs in the browser, you do not get an answer yet. Check this if your agent has such tools:
-
-```python
-if response.status == "requires_action":
-    return {"status": response.status, "requiredAction": response.required_action}
-```
-
-Your app shows the question and sends the answer to the [built-in endpoints](/harnest/runtime/serving/approvals-and-client-tools). To return everything as the built-in API would, use `response.as_dict()`.
-
-## Limit what the agent may do
-
-If you use [permissions](/harnest/runtime/agent-runtime-principals), pass them here. The function that you wrote for the built-in routes is not called for your own:
-
-```python
-response = await agent.invoke(
-    connection=request,
-    input="Summarize ticket T-1.",
-    agent_principal=AgentRuntimePrincipal.create(permissions={"tickets.read"}),
-)
-```
-
-This route can only ever read. If you leave it out, the agent has all its tools, or the request is refused if the server has `agentPrincipal: required`.
-
-## Show a list of conversations your way
-
-`GET /sessions` lists a user's conversations. It does not know about your projects, inboxes, or websites. If you want "all conversations of this project", keep a small table of your own with the user, the project, and the session ID, and add a route that reads it.
-
-Do not load one page of `/sessions` and filter it. The matching conversations may be on a later page.
+`GET /sessions` lists a user's conversations. It does not know about your workspace, project, or inbox hierarchy. Maintain a lightweight mapping table linking `(user_id, project_id, session_id)` and expose a custom route to query it rather than fetching one page of `/sessions` and filtering in memory.
 
 ## Limits
 
-- Only in the root of the project. SubAgents have no routes.
-- You cannot use an address that Harnest has already, such as `/responses`, `/sessions`, `/approvals`, `/agent`, or `/healthz`. Compiling fails if you try.
-- `agent.invoke` returns the complete answer. To show an answer while it is being written, use the [streaming API](/harnest/runtime/serving/neutral-api).
+- Register custom routes on the root application registry, not inside SubAgents.
+- Do not shadow built-in Harnest routes such as `/responses`, `/sessions`, `/approvals`, `/agent`, or `/healthz`.
+- Compiled executables (`harnest compile . --output ./dist/agent --format executable`) serve custom Go routes on the same configured port and TLS listener.

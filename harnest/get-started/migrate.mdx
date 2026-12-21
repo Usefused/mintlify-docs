@@ -1,89 +1,107 @@
 ---
-title: "Bring an existing agent"
-sidebarTitle: "Bring an existing agent"
+title: "Migrate an existing agent"
+sidebarTitle: "Migrate"
 icon: "arrow-right-arrow-left"
-description: "Put an agent written with ADK or LangGraph into a Harnest project."
+description: "Move from legacy agent.py, ADK, or LangGraph setups to the pure-Go Harnest Loop, Embedded Runtime, or in-app governance."
 ---
 
-You already have an agent in ADK or LangGraph. You do not need to write it again. There are two ways to bring it, and you can start with the first and move to the second over time.
+Previously, Harnest managed Python virtual environments, required `agent.py` and `pyproject.toml`, and wrapped ADK or LangGraph apps inside `--framework adk|langgraph` and `Agent.advanced`. Those wrapped modes (`--framework adk|langgraph`, `Agent.advanced`, `harnest wrap`, `harnest env sync`, and `harnest-runtime.lock`) are retired.
 
-| | Wrap it | Rebuild it |
+Choose the path that matches your team:
+
+| Goal | Best path | What you keep |
 |---|---|---|
-| What you do | Hand your agent object to Harnest | Put the instructions and tools into Harnest's folders |
-| Work | Minutes | Depends on the size. Simple agents take an hour |
-| You get | Server, sessions, sign-in, approvals, traces, playground | Also skills, MCP, SubAgents, hooks for models and tools, and the choice of framework |
-| Good for | Agents with their own graph, plugins, or middleware | Agents with a prompt and some tools |
+| Keep running an existing Python Google ADK or LangGraph app | [In-app governance](/harnest/runtime/adk-and-langgraph) (`harnest.adk.govern` / `harnest.langgraph.govern`) | Your runner, virtualenv, graph, plugins, and callbacks |
+| Run a Harnest agent inside an existing Node/TypeScript or Python service | [Embedded Agents](/harnest/build/embedded-agents) (`Runtime`) | Your application process, closures, and host libraries |
+| Run a standalone folder agent on the pure-Go Harnest Loop | [Standalone folder project](/harnest/get-started/initialize) | Folder-based tools, skills, schedules, Studio, and single-binary compilation |
 
-## Wrap it
+## Option 1: Keep your ADK or LangGraph app and add governance
+
+You do not need to move your Python app into a Harnest folder or remove ADK/LangGraph from your dependencies. Install the offline Harnest Python SDK into your existing environment and call `govern(...)` on your app object.
 
 <Steps>
-  <Step title="Create a project in advanced mode">
-    <CodeGroup>
-
-    ```bash ADK
-    harnest init support-agent --framework adk --mode advanced
-    cd support-agent
+  <Step title="Install the Python SDK offline">
+    ```bash
+    harnest sdk install python
     ```
 
-    ```bash LangGraph
-    harnest init support-agent --framework langgraph --mode advanced
-    cd support-agent
-    ```
-
-    </CodeGroup>
+    This extracts the pure-source `harnest` and `unit` packages and stamps the path to your installed `harnest` binary automatically.
   </Step>
-  <Step title="Copy your code to lib/">
-    Put your files in `lib/`, and change their imports from `my_agent.tools` to `harnest.lib.tools`. Add the packages that you use to `pyproject.toml`, but **not** ADK or LangGraph. Harnest brings them.
-  </Step>
-  <Step title="Hand over the agent">
+  <Step title="Attach Pack governance in code">
     <CodeGroup>
 
-    ```python ADK
-    # agent.py
-    from harnest.agent import Agent
-    from harnest.lib.my_agent import my_agent
+    ```python Google ADK
+    from google.adk.apps import App
+    from harnest.adk import govern
 
-    root_agent = Agent.advanced(my_agent)
+    app = App(name="customer_service", root_agent=my_llm_agent, plugins=[MyAuditPlugin()])
+    govern(app, pack="./company-pack")
     ```
 
     ```python LangGraph
-    # agent.py
-    from harnest.agent import Agent
-    from harnest.lib.my_graph import builder
+    from harnest.langgraph import govern
 
-    root_agent = Agent.advanced(builder.compile())
+    graph = govern(builder, pack="./company-pack").compile(checkpointer=checkpointer)
     ```
 
     </CodeGroup>
-
-    For ADK, this can be an agent or an `App`. For LangGraph, it is a compiled graph. Compile it *without* a checkpointer. Harnest takes care of [saving](/harnest/runtime/checkpoints#configure-advanced-framework-ownership).
   </Step>
-  <Step title="Try it">
+  <Step title="Remove legacy wrapper files">
+    Delete any legacy `agent.py` that only called `Agent.advanced(...)`, remove `spec.framework` from `config.yaml`, and keep running your app with your own Python entrypoint or server.
+  </Step>
+</Steps>
+
+See [Govern ADK and LangGraph apps](/harnest/runtime/adk-and-langgraph) for approval handling, `before_model` directives, and tool output redaction.
+
+## Option 2: Embed the Harnest Loop in Node/TypeScript or Python
+
+If your app owns the HTTP server and you want the native Go Harnest Loop with in-process host tool closures, install the offline SDK and use `Runtime`:
+
+<CodeGroup>
+
+```bash Install Node SDK
+harnest sdk install node
+```
+
+```bash Install Python SDK
+harnest sdk install python
+```
+
+</CodeGroup>
+
+Move your existing functions into `tool(...)` (Node/TypeScript) or `@tool` (Python), create your `agent(...)` / `Agent(...)`, and start `Runtime`. Pass `pack` when you want declarative governance, or omit it for pack-free embedded execution. See [Embedded Agents](/harnest/build/embedded-agents).
+
+## Option 3: Convert a legacy folder project to pure-Go Harnest Loop
+
+If you previously maintained a managed folder project with `agent.py`, `pyproject.toml`, and `harnest-runtime.lock`:
+
+<Steps>
+  <Step title="Update config.yaml">
+    Remove `spec.framework` and `spec.runtime` (and any `pyproject.toml` dependency reference) from `config.yaml`. Keep `apiVersion`, `kind: Agent`, `metadata`, `spec.interfaces`, and `spec.environment`.
+  </Step>
+  <Step title="Replace agent.py">
+    For a zero-code agent, delete `agent.py` and keep your system prompt in `instructions.md`. If you want typed code-first authoring in Go, run `harnest init --lang go` in a scratch folder to copy `go.mod` and `agent.go` (`package main` with `var RootAgent = harnest.NewAgent(...)`), and set `spec.entrypoint: agent:RootAgent`.
+  </Step>
+  <Step title="Migrate tools, tasks, cron, and hooks">
+    Replace Python imports from `harnest.agent`, `harnest.task`, `harnest.cron`, and `harnest.lifecycle` with the stdlib-only `unit` module (`from unit import tool, task, cron, hook, lifecycle`). You can also rewrite performance-critical units in Go (`github.com/usefused/harnest/sdk/go/unit`), TypeScript (`@harnest/unit`), or WASM.
+  </Step>
+  <Step title="Remove Python runtime artifacts">
+    Delete `pyproject.toml`, `harnest-runtime.lock`, and `.venv/` if nothing else in the folder uses them. Run `harnest units sync` if you added Go or TypeScript units.
+  </Step>
+  <Step title="Verify with Harnest">
     ```bash
     harnest test .
-    harnest serve .
+    harnest serve . --reload
     ```
   </Step>
 </Steps>
 
-Harnest sends the user's message to a LangGraph graph as `{"messages": [...]}`. If your graph has other fields, [translate them](/harnest/runtime/adk-and-langgraph#advanced-mode) with `input_adapter` and `output_adapter`.
+## What changed from legacy projects
 
-In this mode, your own code connects the tools. Files in `tools/`, `skills/`, `mcp/`, `subagents/`, `sandbox/`, and `agent-plugins/` are not used. `lifecycle/`, `tasks/`, `cron/`, and `tests/` work as usual.
-
-## Rebuild it
-
-Create a normal project with `harnest init support-agent`, and move one thing at a time:
-
-| In your agent | In Harnest |
+| Previously | Now |
 |---|---|
-| The system prompt | `instructions.md` |
-| Each tool function | Its own file in [`tools/`](/harnest/build/agent-tools/server-tools), with `@tool` |
-| MCP servers | [`mcp/`](/harnest/build/mcp-client) |
-| Other agents | [`subagents/`](/harnest/build/subagents) |
-| A LangGraph `StateGraph`, or an ADK workflow | A [`Graph`](/harnest/build/agents/graphs) |
-| ADK callbacks, LangGraph middleware | [Hooks](/harnest/runtime/lifecycle/invocation-hooks), or [keep them](/harnest/runtime/lifecycle/framework-extensions) |
-| A checkpointer or session service | [Storage](/harnest/runtime/checkpoints-and-storage) |
-
-Run `harnest test .` after each step.
-
-If one part is hard to move, keep it as it is and [wrap only that part](/harnest/build/subagents/framework-behavior#use-an-agent-you-already-have).
+| `spec.framework.name: adk \| langgraph` | Standalone folder agents run on the pure-Go Harnest Loop with no `spec.framework` |
+| `Agent.advanced(...)` and `harnest wrap` | `harnest.adk.govern(...)` and `harnest.langgraph.govern(...)` inside your existing app |
+| `harnest env sync` and `harnest-runtime.lock` | No Python venvs or lock sync; Python units use stdlib-only `unit` on host `python3` |
+| `from harnest.agent import tool` in folder tools | `from unit import tool` (Python), `@harnest/unit` (TypeScript), or `github.com/usefused/harnest/sdk/go/unit` (Go) |
+| `harnest/reference/api/agent` and `model` | [API reference overview](/harnest/reference/api/overview), [Go SDK](/harnest/reference/api/go-sdk), [Python SDK](/harnest/reference/api/python-sdk), [Node SDK](/harnest/reference/api/node-sdk) |

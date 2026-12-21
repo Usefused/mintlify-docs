@@ -2,48 +2,43 @@
 icon: "user-secret"
 title: "Ask for private input"
 sidebarTitle: "Private input"
-description: "Collect a password or token without showing it to the model."
+description: "Collect a password, one-time code, or API token without exposing it to the model."
 ---
 
-Sometimes a tool needs a secret only the user has, such as a password, a one-time code, or an API token. If the user types it into the chat, the model sees it and it stays in the history. Private input avoids that. Your app shows a separate form, and Harnest hands the value straight to your Python code.
+Sometimes a tool needs a secret only the user has, such as a password, an OTP code, or a personal API token. If the user pastes it into chat, the model sees it and it enters conversation history. Private input avoids that: your app renders a dedicated form and submits the secret directly to the tool handler.
 
-The model only sees the `response` you write in advance, such as "connected".
+The model receives only the canned response message you configure in advance (for example, `"connected"`).
 
-## Collect a token
+## Declare private input in Go
 
-<CodeGroup>
+Use `harnest.PrivateInput[In](name, description)` (or chain `.PrivateInput()` and `.PrivateInputResponse(msg)` on a `*harnest.ToolDef`):
 
-```python tools/connect.py
-from pydantic import BaseModel
-from harnest.agent import client_input
-from harnest.lib.accounts import connect_account
+```go agent.go
+type ConnectionInput struct {
+	Service string `json:"service" desc:"Name of the external service to connect."`
+	Token   string `json:"token" desc:"Secret API token supplied directly by the user."`
+}
 
-class ConnectionInput(BaseModel):
-    token: str
-
-@client_input(
-    input_schema=ConnectionInput,
-    response={"status": "connected"},
-    permission="accounts.connect",
-)
-async def connect(private: ConnectionInput, service: str) -> None:
-    """Connect the requested service using credentials supplied by the client."""
-    await connect_account(service, private.token)
+connect := harnest.PrivateInput[ConnectionInput](
+	"connect",
+	"Connect the requested service using credentials supplied privately by the user.",
+).
+	PrivateInputResponse("connected").
+	Permission("accounts.connect").
+	OnResume(func(ctx *unit.Ctx, res unit.Resumption) (any, error) {
+		// Handle the secret without logging it or writing it to history.
+		return map[string]string{"status": "connected"}, nil
+	})
 ```
 
-```python lib/accounts.py
-async def connect_account(service: str, token: str) -> None:
-    """Replace this with your own integration. Do not log the token."""
-```
+## Security and lifecycle guarantees
 
-</CodeGroup>
+- Private input is delivered directly to the handler and is excluded from model prompts, chat history, checkpoints, and telemetry.
+- Your client application and handler remain responsible for not logging, caching, or echoing the secret value.
+- Private input cannot be combined with durable restart recovery because secrets are kept out of checkpoint storage.
 
-The handler's first parameter receives the private Pydantic value and is hidden from the model. Other parameters, such as `service`, are public arguments sent to the client.
+## Transport behavior
 
-Private input is delivered once to an async server handler and is not staged into history, checkpoints, or telemetry. It cannot be used inside durable tools. See the [client_input contract](/harnest/reference/api/agent#private-client-input-contract) for handler, response, timeout, and failure rules.
+Private input prompts reuse the same JSON, SSE, and WebSocket action channels as [client tools](/harnest/build/agent-tools/client-tools), with `privateInput: true` and `inputSchema` attached to `requiredAction`. On AG-UI, they appear as an explicit [`private_input` interrupt](/harnest/runtime/ag-ui/interactions#ask-for-something-private).
 
-Successful handlers return the authored `response` to the model; failures do not. Do not stack [`@tool`](/harnest/reference/api/agent#tool) or `@client_tool` on `@client_input`.
-
-Your handler and client remain responsible for their own logging, storage, and outbound calls. Keep private input out of prompts, public state, chat history, and telemetry. Delivery is process-local: it offers neither secure memory erasure nor restart recovery.
-
-Private prompts use the same JSON, SSE, and WebSocket transport as client tools, with `privateInput: true` and `inputSchema` on the requested action. AG-UI uses an explicit [`private_input` interrupt](/harnest/runtime/ag-ui/interactions#ask-for-something-private), rather than the automatic frontend tool-result loop.
+See the [Go SDK reference](/harnest/reference/api/go-sdk) for the full `ToolDef` contract.

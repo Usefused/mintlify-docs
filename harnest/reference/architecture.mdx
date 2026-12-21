@@ -2,74 +2,93 @@
 icon: "diagram-project"
 title: "Architecture"
 sidebarTitle: "Architecture"
-description: "What happens between your files and an answer."
+description: "How Harnest compiles your agent files into agent-ir.json and runs them with goruntime, polyglot units, and SidecarProtocol v1."
 ---
 
-You do not need this page to build an agent. Read it if you want to know what Harnest does with your files, or if you need to explain it to someone else.
+You do not need this page to build an agent. Read it if you want to understand how the pure-Go Harnest compiler turns your folder into a running agent, how polyglot units talk to the host runtime, or how embedded apps communicate over `SidecarProtocol v1`.
 
-## From files to a server
+## From files to a running server
 
 ```mermaid
 flowchart LR
-  A[Your files] --> B[Check]
-  B --> C[Build for ADK<br/>or LangGraph]
-  C --> D[Compiled agent]
-  D --> E[Server]
-  E --> F[Your app]
+  A["Agent folder or SDK code"] --> B["Go compiler"]
+  B --> C["agent-ir.json"]
+  C --> D["goruntime"]
+  D --> E["HTTP / SSE / WS / A2A / AG-UI"]
+  D <--> F["Polyglot units (Go, JS/TS, Python, WASM)"]
 ```
 
-1. **Check.** Harnest reads the folders and looks at what is in them. A wrong name, a missing description, or a setting that does not exist stops it here, and not in front of a user.
-2. **Build.** It turns your agent, tools, and SubAgents into objects of ADK or LangGraph.
-3. **Compiled agent.** The result is a folder or a file with your code, the generated parts, and a list of versions. `harnest serve` does this too, in `.harnest/`.
-4. **Server.** It answers HTTP requests in the same way for both frameworks.
+1. **Discover and validate.** The Go compiler reads `config.yaml`, `instructions.md`, `agent-card.yaml`, declarative specs (`mcp/`, `sandbox/`, `skills/`, `agent-plugins/`, `extensions/`), and any Go, TypeScript/JavaScript, Python, or WebAssembly unit files. Unknown fields, invalid names, or broken schemas stop the build before anything runs.
+2. **Emit `agent-ir.json`.** Every authoring style — zero-code YAML/Markdown, Go SDK (`sdk/go/harnest`), Python SDK (`sdk/python/unit`), or Node SDK (`@harnest/unit`) — compiles into the same canonical `harnest.dev/ir/v1` intermediate representation (`agent-ir.json`).
+3. **Package.** `harnest compile` writes a standalone artifact directory (or a single self-contained binary with `--format executable`). `harnest serve` and `harnest run` run the same compile step automatically.
+4. **Execute in `goruntime`.** The native Go runtime runs the agent loop, workflow graphs, session and durability state, approvals, background tasks, cron schedules, authentication, pack governance, and HTTP/SSE/WebSocket/A2A/AG-UI endpoints in one process.
 
 ## What happens with a message
 
 ```mermaid
 sequenceDiagram
   participant App as Your app
-  participant S as Server
-  participant A as Agent
-  participant T as Tool
+  participant S as goruntime HTTP server
+  participant P as Governance & lifecycle hooks
+  participant A as Agent or graph loop
+  participant U as Unit worker or in-process tool
   App->>S: POST /responses
-  S->>S: Who is this? Load the conversation
-  S->>A: Message
-  A->>T: Call, after hooks and approval
-  T-->>A: Result
-  A-->>S: Answer
-  S->>S: Save the conversation
-  S-->>App: Answer
+  S->>P: Authenticate, http_scope, before_http
+  S->>A: Load session and start turn
+  A->>P: before_model
+  A->>U: Call tool after before_tool and approval rules
+  U-->>A: Result (or SuspendInfo)
+  A->>P: after_tool and after_model
+  A-->>S: Answer or requires_action
+  S->>S: Save session, journal, and response status
+  S-->>App: JSON, SSE, or WebSocket frames
 ```
 
-Only one answer at a time is written for each conversation. Two messages at once cannot mix up its history.
+Only one active turn writes to a given conversation at a time, so concurrent requests cannot corrupt session history.
+
+## Polyglot units and `SidecarProtocol v1`
+
+Harnest separates the core runtime from user-supplied code with two small, versioned NDJSON protocols over `stdin`/`stdout`:
+
+| Protocol | Direction | Used for |
+| --- | --- | --- |
+| Unit protocol v1 | `goruntime` → unit worker (with reverse host callbacks) | Running `tool`, `task`, `cron`, and `hook` units written in Go, JavaScript/TypeScript, Python (stdlib-only), or WASM. Workers support `describe`, `describe.app`, `invoke`, and `resume`, and can call back into the host for tools, state, journal, memory, assets, credentials, skills, MCP, sandboxes, custom stores, tasks, UI events, client tools, and inline approvals. |
+| `SidecarProtocol v1` | Host SDK (`Runtime` or `govern()`) ↔ `harnest sidecar` | Embedding the native Go loop runtime inside a Python or Node process while keeping user closures live in memory (`loop.init`, `loop.run`, `loop.resume`, `loop.cancel`), or enforcing Fused Pack governance inside Google ADK and LangGraph apps (`policy.before_tool`, `policy.after_tool`, `policy.before_model`, `policy.after_model`, `policy.before_invoke`, `policy.after_invoke`, `pack.tool_call`). |
+
+Because `SidecarProtocol v1` uses isolated `stdin`/`stdout` pipes with JSON-lines envelopes (`v: 1`), logging to `stderr` never corrupts protocol framing. See the [Governance and SidecarProtocol reference](/harnest/reference/api/governance) for every RPC frame and envelope field.
 
 ## Who does what
 
-| | Does |
-|---|---|
-| **You** | Instructions, tools, rules, and the choice of model and storage |
-| **Harnest** | Finding your files, building, sessions, sign-in, approvals, background work, traces, and the API |
-| **ADK or LangGraph** | The loop between the model and the tools |
-| **Your platform** | HTTPS, restarting, scaling, and running the database |
+| Layer | Responsibility |
+| --- | --- |
+| **You** | Instructions, tools, tasks, cron jobs, lifecycle hooks, model choices, and storage backends. |
+| **Harnest (`goruntime`)** | Compilation to `agent-ir.json`, loop and graph execution, sessions, durability, authentication, pack governance, approvals, background work, telemetry, and protocol endpoints. |
+| **Polyglot SDKs** | Authoring units and apps in Go (`sdk/go/harnest`, `sdk/go/unit`), Python (`sdk/python/harnest`, `sdk/python/unit`), or TypeScript/JavaScript (`@harnest/unit`), plus in-app ADK/LangGraph governance. |
+| **Your platform** | TLS termination (or configuring `server.tls`), process restarts, horizontal scaling, and managed databases such as PostgreSQL or Redis. |
 
-In [advanced mode](/harnest/runtime/adk-and-langgraph#advanced-mode), you also do what is in the third row, and part of the second.
+## Safe defaults
 
-## What is safe by default
+| Default | Why it matters |
+| --- | --- |
+| Loopback bind (`127.0.0.1:1907`) | The server refuses remote binds unless you set `server.http.allowRemote: true` or pass `--allow-remote`. |
+| Strict config validation | Unknown fields, bad types, and out-of-range values fail during compilation instead of silently disabling safeguards. |
+| Non-relaxable pack governance | Policies in `pack.yaml` compose with intersection/union rules and run ahead of agent hooks (`order: -1000` by default). |
+| Redacted secrets and credentials | `Credential` wrappers in Go, Python, and Node always format and serialize as `[REDACTED]`; only `reveal()` returns the raw value. |
+| Bounded requests and events | Request bodies default to 1 MiB, asset uploads to 10 MiB, and custom UI events to 64 KiB. |
+| Scoped approvals and ownership | Every session, asset, wait, and response belongs to one authenticated user ID. Missing and cross-user IDs both return `404`. |
 
-| | Why |
-|---|---|
-| The server listens only on your own computer | Nobody reaches it by accident |
-| Settings that do not exist are errors | A typing mistake does not switch off something important |
-| Logs and traces do not contain messages, tool data, or keys | They are often visible to more people than the conversations |
-| Requests, pages, and answers have a maximum size | One caller cannot use up the server |
-| Each approval is for one action of one user | A "yes" cannot be used again for something else |
-| Every read and write includes the user | Nobody can open another person's conversation |
+## Files Harnest creates
 
-## Files that Harnest writes
+| Path | Purpose |
+| --- | --- |
+| `agent-ir.json` | Compiled `harnest.dev/ir/v1` document emitted into the `--output` directory by `harnest compile`. |
+| `.harnest/sdk/` | Version-matched unit SDK libraries written by `harnest units sync`. |
+| `.harnest/learning/skills.json` | Default local store for learned skill candidates reviewed with `harnest skills learning`. |
+| `dist/` | Default output directory for branded CLI binaries stamped with `harnest pack build`. |
 
-| | |
-|---|---|
-| `.harnest/` | Installed packages and compiled agents. You can delete it at any time, except `.harnest/provisioner/` if you use [deployments](/harnest/runtime/serving/provisioning) |
-| `*.lock` | Exact versions. [Commit them](/harnest/build/project-configuration#lock-files) |
+## Related references
 
-The compiled agent contains a manifest with the framework, the versions, and a checksum of your files. If they do not match what is installed, it does not start.
+- [SDK and CLI reference overview](/harnest/reference/api/overview)
+- [Governance and SidecarProtocol v1](/harnest/reference/api/governance)
+- [HTTP API reference](/harnest/reference/http-api)
+- [Server configuration reference](/harnest/reference/server-configuration)

@@ -2,123 +2,102 @@
 icon: "diagram-project"
 title: "Graphs"
 sidebarTitle: "Graphs"
-description: "Control the order of work with nodes and edges."
+description: "Control execution order deterministically with nodes, routed edges, and parallel joins."
 ---
 
-Use a graph when your code should decide what happens next. An agent chooses its own path, which is flexible but not predictable. A graph always follows the edges you draw. That makes it a good fit for processes with fixed steps, such as "clean the request, send it to the right specialist, then finish".
+Use a graph when your code should decide what happens next. A standard agent chooses its own path, which is flexible but less predictable. A graph always follows the directed edges you declare, making it ideal for workflows like "classify the request, dispatch to the right specialist, then finish".
 
 A graph has two parts:
 
-- **Nodes** do the work. A node can be a Python function, an agent, or another graph.
-- **Edges** say which node runs next. An edge can have a `route`, so it is followed only when the previous node picks that route.
+- **Nodes** perform work. A node can be an `*harnest.Agent`, a tool unit, or a `harnest.JoinNode()` barrier.
+- **Edges** connect nodes (`harnest.Edge(source, target, route...)`). Add a route value to follow an edge only when the previous node selects that route.
 
-The same graph runs on ADK and LangGraph.
+`harnest.START` and `harnest.END` mark the entry and exit points of the graph.
 
-## Route a request
+## Route a request to specialists
 
-This graph sends order questions to a specialist and everything else to a general agent.
+This graph routes incoming questions between an order specialist and a general support agent:
 
-<CodeGroup>
+```go agent.go
+package main
 
-```python agent.py
-from harnest.graph import START, Edge, Event, Graph
-
-def classify(request: str) -> Event:
-    """Choose a route without calling a model."""
-    route = "order" if "order" in request.lower() else "general"
-    return Event(output=request, route=route)
-
-root_agent = Graph(
-    name="support_flow",
-    nodes={
-        "classify": classify,
-        "orders": "order_specialist",
-        "general": "general_support",
-    },
-    edges=(
-        Edge(START, "classify"),
-        Edge("classify", "orders", route="order"),
-        Edge("classify", "general", route="general"),
-    ),
+import (
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
+
+func main() {
+	orders := harnest.SubAgent(harnest.AgentConfig{
+		Name:        "order_specialist",
+		Model:       harnest.FromOpenAIEnvironment(),
+		Instruction: "Answer questions about orders. Ask for the order ID if it is missing.",
+	})
+
+	general := harnest.SubAgent(harnest.AgentConfig{
+		Name:        "general_support",
+		Model:       harnest.FromOpenAIEnvironment(),
+		Instruction: "Answer general questions about the shop in two or three sentences.",
+	})
+
+	classifier := harnest.SubAgent(harnest.AgentConfig{
+		Name:        "classifier",
+		Model:       harnest.FromOpenAIEnvironment(),
+		Instruction: "Respond with route 'order' for order questions or 'general' otherwise.",
+	})
+
+	root := harnest.NewGraph(harnest.GraphConfig{
+		Name:        "support_flow",
+		Description: "Routes order questions to a specialist and everything else to general support.",
+		Nodes: map[string]any{
+			"classify": classifier,
+			"orders":   orders,
+			"general":  general,
+		},
+		Edges: []harnest.GraphEdge{
+			harnest.Edge(harnest.START, "classify"),
+			harnest.Edge("classify", "orders", "order"),
+			harnest.Edge("classify", "general", "general"),
+			harnest.Edge("orders", harnest.END),
+			harnest.Edge("general", harnest.END),
+		},
+	})
+
+	_ = harnest.RunApp(root, nil)
+}
 ```
 
-```python subagents/order_specialist.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
+Use `harnest.EdgeWithRoute(from, to, routeValue)` when a route value is a boolean, number, or slice instead of a string.
 
-order_specialist = Agent(
-    name="order_specialist",
-    model=LiteLLMModel.from_openai_environment(),
-    instruction="Answer questions about orders. Ask for the order ID if it is missing.",
-)
+## Wait for parallel branches
+
+When multiple unrouted edges leave the same node, the branches run concurrently (bounded by `GraphConfig.MaxConcurrency`). Add `harnest.JoinNode()` to wait for all incoming branches before continuing:
+
+```go agent.go
+root := harnest.NewGraph(harnest.GraphConfig{
+	Name:           "product_check",
+	MaxConcurrency: 4,
+	Nodes: map[string]any{
+		"prices": pricesAgent,
+		"stock":  stockAgent,
+		"both":   harnest.JoinNode(),
+		"finish": summaryAgent,
+	},
+	Edges: []harnest.GraphEdge{
+		harnest.Edge(harnest.START, "prices"),
+		harnest.Edge(harnest.START, "stock"),
+		harnest.Edge("prices", "both"),
+		harnest.Edge("stock", "both"),
+		harnest.Edge("both", "finish"),
+		harnest.Edge("finish", harnest.END),
+	},
+})
 ```
 
-```python subagents/general_support.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
+## Catch mistakes before running
 
-general_support = Agent(
-    name="general_support",
-    model=LiteLLMModel.from_openai_environment(),
-    instruction="Answer general questions about the shop in two or three sentences.",
-)
-```
+Harnest validates graphs when compiling your project. It rejects edges pointing to unknown nodes, duplicate transitions, and unreachable nodes. Run `harnest test .` to catch layout or graph errors before serving.
 
-</CodeGroup>
+To make a graph resume after restarts or failures, wrap it with `harnest.NewDurableGraph(graph, cfg)`. See [Durable execution](/harnest/runtime/durable-execution#choose-what-to-recover) and the [Go SDK reference](/harnest/reference/api/go-sdk).
 
-`"order_specialist"` is a string because it names a [SubAgent](/harnest/build/subagents) in the `subagents/` folder. You can also pass an `Agent` object directly.
-
-## Return more than a value
-
-A function node can return a plain value, which becomes the input of the next node. Return an [`Event`](/harnest/reference/api/graph#event) when you need more:
-
-| Field | What it does |
-|---|---|
-| `output` | Passes a value to the next node |
-| `route` | Chooses which edge to follow |
-| `message` | Sends text to the user |
-| `state_delta` | Saves values that later nodes can read |
-
-See [node event fields](/harnest/reference/api/graph#node-event-fields) for the exact rules.
-
-## Wait for parallel work
-
-When several edges leave a node without routes, the branches run in parallel. Add a [`Join`](/harnest/reference/api/graph#join) to wait for all of them before you continue.
-
-Save each branch's result with `state_delta`, then read them all from the state. Add a second parameter called `context` to a function to receive it.
-
-```python agent.py
-from harnest.graph import START, Edge, Event, Graph, GraphContext, Join
-
-def prices(request: str) -> Event:
-    return Event(state_delta={"prices": "Prices checked"})
-
-def stock(request: str) -> Event:
-    return Event(state_delta={"stock": "Stock checked"})
-
-def finish(_, context: GraphContext) -> Event:
-    return Event(message=f"{context.state['prices']}. {context.state['stock']}.")
-
-root_agent = Graph(
-    name="product_check",
-    nodes={"prices": prices, "stock": stock, "both": Join(), "finish": finish},
-    edges=(
-        Edge(START, "prices"),
-        Edge(START, "stock"),
-        Edge("prices", "both"),
-        Edge("stock", "both"),
-        Edge("both", "finish"),
-    ),
-)
-```
-
-<Warning>
-  Do not rely on the value a node receives after a `Join`. ADK passes a dictionary with the output of every branch. LangGraph passes the output of only one branch. State works the same on both.
-</Warning>
-
-## Catch mistakes early
-
-Harnest checks the graph when it compiles the project. It rejects edges to nodes that do not exist, duplicate edges, and nodes nothing leads to. Run `harnest test .` to see these errors before you serve the agent.
-
-To make a graph continue from the same node after a crash, replace `Graph` with [`durable.Graph`](/harnest/runtime/durable-execution#choose-what-to-recover).
+<Note>
+  If you already maintain a Python LangGraph workflow and want Harnest governance around it, see [ADK and LangGraph governance](/harnest/runtime/adk-and-langgraph).
+</Note>

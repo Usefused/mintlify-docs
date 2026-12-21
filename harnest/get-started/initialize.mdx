@@ -2,12 +2,12 @@
 title: "Create your first agent"
 sidebarTitle: "Create an agent"
 icon: "seedling"
-description: "Make an agent, connect a model, give it a tool, and talk to it. About ten minutes."
+description: "Scaffold a standalone agent, connect a model, add a polyglot tool, and chat with it in minutes."
 ---
 
-You will build a small support agent for a shop. It can look up an order. At the end, you can chat with it in your browser.
+You will build a small support agent for a shop that can look up an order. At the end, you will talk to it in your browser and run tests against it.
 
-You need [Harnest](/harnest/get-started/install) and an API key for a model. Any provider with an OpenAI-compatible API works.
+You need [Harnest](/harnest/get-started/install) and an API key for any provider with an OpenAI-compatible API.
 
 <Steps>
   <Step title="Create the project">
@@ -16,19 +16,39 @@ You need [Harnest](/harnest/get-started/install) and an API key for a model. Any
     cd support-agent
     ```
 
-    This makes a folder with a working agent. It uses Google ADK underneath. If you prefer LangGraph, add `--framework langgraph`. You can [change it later](/harnest/runtime/adk-and-langgraph), so do not think about it for long.
+    This creates a zero-code agent folder with `config.yaml`, `instructions.md`, `agent-card.yaml`, `harnest.lock`, and `.gitignore`. There is no Python virtualenv to install and no lockfile download to wait for.
+
+    If you prefer to author the root agent in Go, add `--lang go`. That also scaffolds `go.mod` (`github.com/usefused/harnest/sdk/go`) and `agent.go` exporting `RootAgent`.
+
+    ```go agent.go
+    package main
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+        Name:  "support_agent",
+        Model: harnest.FromOpenAIEnvironment(),
+    })
+    ```
   </Step>
   <Step title="Connect a model">
     In `config.yaml`, replace the two values under `environment`:
 
     ```yaml config.yaml
+    apiVersion: harnest.dev/v1alpha1
+    kind: Agent
+    metadata:
+      name: support-agent
+      displayName: Support Agent
     spec:
+      interfaces:
+        cli: true
       environment:
         OPENAI_MODEL: gpt-5-mini
         OPENAI_BASE_URL: https://api.openai.com/v1
     ```
 
-    Set your key in the terminal. It does not belong in the file, because the file is part of your project.
+    Set your API key in the terminal so you never commit secrets to source control:
 
     ```bash
     export OPENAI_API_KEY=your-key
@@ -48,10 +68,12 @@ You need [Harnest](/harnest/get-started/install) and an API key for a model. Any
     ```
   </Step>
   <Step title="Give it a tool">
-    A tool is a Python function that the agent can call. Create this file:
+    Add a file under `tools/` in Python, TypeScript, or Go. Harnest discovers it automatically.
+
+    <CodeGroup>
 
     ```python tools/find_order.py
-    from harnest.agent import tool
+    from unit import tool
 
 
     @tool
@@ -64,30 +86,65 @@ You need [Harnest](/harnest/get-started/install) and an API key for a model. Any
         return orders.get(order_id, "There is no order with this number.")
     ```
 
-    The text in quotes under the first line tells the model when to use the tool. In a real agent, this function would ask your order system.
+    ```ts tools/find_order.ts
+    import { tool, s } from "@harnest/unit";
+
+    const orders: Record<string, string> = {
+      "A-100": "delivered on Monday",
+      "A-101": "on its way, arrives tomorrow",
+    };
+
+    export default tool({
+      description: "Find an order by its number, for example A-100.",
+      input: { order_id: s.string("Order number, for example A-100") },
+      async run(_ctx, { order_id }) {
+        return orders[order_id] ?? "There is no order with this number.";
+      },
+    });
+    ```
+
+    ```go tools/find_order.go
+    package main
+
+    import "github.com/usefused/harnest/sdk/go/unit"
+
+    type FindOrderInput struct {
+        OrderID string `json:"order_id" doc:"Order number, for example A-100"`
+    }
+
+    func main() {
+        orders := map[string]string{
+            "A-100": "delivered on Monday",
+            "A-101": "on its way, arrives tomorrow",
+        }
+        unit.Run("find_order", unit.Tool(func(_ *unit.Ctx, in FindOrderInput) (any, error) {
+            if status, ok := orders[in.OrderID]; ok {
+                return status, nil
+            }
+            return "There is no order with this number.", nil
+        }))
+    }
+    ```
+
+    </CodeGroup>
+
+    Python tools use the stdlib-only `unit` SDK on your host `python3`, with zero virtualenvs or wheels required. After adding or editing Go or TypeScript units, run `harnest units sync` to sync unit manifests and dependencies.
   </Step>
   <Step title="Talk to it">
     ```bash
     harnest serve . --reload
     ```
 
-    The first start takes a minute, because Harnest installs the packages. Then open [http://127.0.0.1:1907](http://127.0.0.1:1907) and ask: *Where is my order A-101?*
+    Open [http://127.0.0.1:1907](http://127.0.0.1:1907) and ask: *Where is my order A-101?*
 
-    You see the answer, and that the agent called `find_order` to get it.
-
-    Leave the server running. Change `instructions.md`, for example to "Answer in French", save it, and ask again.
+    You see the answer and the `find_order` tool call. Leave the server running, edit `instructions.md` to say "Answer in French", save, and ask again.
   </Step>
-  <Step title="Test the tool">
-    ```python tests/unit/test_find_order.py
-    def test_finds_an_order(tools):
-        assert tools["find_order"]("A-101") == "on its way, arrives tomorrow"
-    ```
-
+  <Step title="Test the project">
     ```bash
     harnest test .
     ```
 
-    This checks the project and your tool, without calling the model.
+    This validates the project configuration and runs unit tests without calling a model. Add `--smoke` to include live smoke tests or `--evals` to run evaluation sets under `tests/evals/`.
   </Step>
 </Steps>
 
@@ -95,30 +152,29 @@ You need [Harnest](/harnest/get-started/install) and an API key for a model. Any
 
 ```text
 support-agent/
-├── agent.py               The agent and its model
-├── instructions.md        What it should do
-├── tools/find_order.py    What it can do
-├── lifecycle/storage.py   Where conversations are kept. For now, in memory
-├── tests/unit/            Your test
-├── config.yaml            Settings
-└── ...                    Empty folders with a short note on what they are for
+├── config.yaml            Model environment, interfaces, and metadata
+├── instructions.md        What the agent should do
+├── agent-card.yaml        Public A2A 1.0 agent card
+├── harnest.lock           Project schema version
+├── .gitignore             Ignores local caches and build output
+└── tools/find_order.py    Your tool (or .ts / .go / .wasm)
 ```
 
-`--minimal` creates the project without the empty folders. `--example` adds an example to each of them, switched off until you rename it.
+If you used `--lang go`, the folder also includes `go.mod` and `agent.go`.
 
 ## Where to go next
 
 <CardGroup cols={2}>
-  <Card title="Connect a real system" icon="wrench" href="/harnest/build/agent-tools/server-tools">
-    Tools that call your services and handle errors.
+  <Card title="Embed in your app" icon="cube" href="/harnest/build/embedded-agents">
+    Run Harnest `Runtime` directly inside Node/TypeScript or Python apps.
+  </Card>
+  <Card title="Govern ADK or LangGraph" icon="shield-check" href="/harnest/runtime/adk-and-langgraph">
+    Attach Pack policies to existing Python agent apps.
   </Card>
   <Card title="Ask before refunding" icon="user-check" href="/harnest/build/human-in-the-loop">
-    Let a person approve risky actions.
+    Let a person approve risky tool calls.
   </Card>
-  <Card title="Keep conversations" icon="database" href="/harnest/runtime/checkpoints-and-storage">
-    Use a database, so that a restart loses nothing.
-  </Card>
-  <Card title="Use it in your app" icon="code" href="/harnest/runtime/serving/neutral-api">
-    Call the agent over HTTP.
+  <Card title="Compile to one binary" icon="box" href="/harnest/build/compile">
+    Build a standalone executable for production.
   </Card>
 </CardGroup>

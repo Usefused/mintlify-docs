@@ -1,122 +1,157 @@
 ---
-icon: "arrows-rotate"
-title: "ADK and LangGraph"
+icon: "shield-check"
+title: "Govern Google ADK and LangGraph apps"
 sidebarTitle: "ADK and LangGraph"
-description: "Which framework to choose, what changes if you switch, and when to use the framework directly."
+description: "Keep running your existing Google ADK or LangGraph Python app and enforce Harnest Pack governance, approvals, model policies, and redaction in place."
 ---
 
-ADK (from Google) and LangGraph (from LangChain) are frameworks that run the loop between a model and its tools. Harnest uses one of them underneath, and gives you the same project on top of both.
+If your team already runs a Python app built on Google ADK or LangGraph, you do not need to rewrite it or hand it over to a wrapper CLI. You keep your existing Python entrypoint, virtual environment, runners, plugins, and callbacks. Harnest attaches Pack governance directly inside your app through `harnest.adk.govern` and `harnest.langgraph.govern`.
 
-If you have no preference, take either one. You can change your mind later.
+When you call `govern(...)`, Harnest enforces rules from one or more [Packs](/harnest/studio/packs) (`pack.yaml` `governance:` policies, Pack-owned `hooks/`, and Pack-contributed `tools/` and `skills/`). The installed `harnest` binary is located automatically—you never need to start a separate daemon or run `harnest sidecar` manually.
 
-```yaml config.yaml
-spec:
-  entrypoint: agent:root_agent
-  framework:
-    name: adk          # or langgraph
-    mode: managed      # or advanced
+## Install the Python SDK offline
+
+Install the pure-source `harnest` SDK into the same Python environment that runs your ADK or LangGraph app:
+
+```bash
+harnest sdk install python
 ```
 
-## What is different
+Core `harnest` has zero third-party dependencies. The `harnest.adk` and `harnest.langgraph` submodules load `google-adk` or `langgraph` lazily only when you import them.
 
-Tools, skills, instructions, MCP, storage, sign-in, approvals, hooks, and the HTTP API are the same on both. These are not:
+## Govern a Google ADK app
 
-| | ADK | LangGraph |
-|---|---|---|
-| SubAgents in a folder | The main agent finds them | You connect them in a [graph](/harnest/build/agents/graphs) |
-| After parallel steps meet in a `Join` | The next step gets the output of all branches | The next step gets the output of one. Save the others in state |
-| Durable tools | Run again from the start after a wait | Run again from the start after a wait |
-| Extra building blocks | ADK plugins, ADK evaluations | LangGraph middleware |
+Pass your ADK `App`, `Runner`, or `BaseAgent` / `LlmAgent` to `harnest.adk.govern(...)`.
 
-## Managed mode
+```python app.py
+from google.adk.apps import App
+from google.adk.runners import Runner
+from harnest.adk import govern
 
-This is the normal way, and what all pages in these docs show. You write `Agent` or `Graph`, put files in folders, and Harnest builds the ADK or LangGraph objects.
+app = App(
+    name="customer_service",
+    root_agent=my_llm_agent,
+    plugins=[MyAuditPlugin()],
+)
 
-## Advanced mode
+# Pins HarnestPlugin at plugins[0] ahead of all user plugins and callbacks.
+govern(app, pack="./company-pack")
+```
 
-Use this if you already have an agent written for ADK or LangGraph, or need something that Harnest does not offer. You build the framework's object yourself and hand it to Harnest:
+What `harnest.adk.govern` does:
+
+- **Pins `HarnestPlugin` at `plugins[0]`** ahead of every user `BasePlugin` and `LlmAgent` callback, so Pack policies cannot be bypassed or reordered by later `register_plugin()` calls on a `Runner`.
+- **Promotes a bare agent** into a governed `App` if you pass a `BaseAgent` or `LlmAgent` directly.
+- **Applies `before_model` policy replies**, including `model_override`, `hide_tools` (removing declarations from the request while keeping lookup intact so hallucinated calls still hit denial checks), and `system_directives`.
+- **Redacts tool results in place** for dict payloads in `after_tool_callback` and returns `None`, so your own plugins and `LlmAgent` `after_tool_callbacks` still run—and only ever see the redacted dict.
+- **Exposes Pack-contributed tools** automatically on the first model call (set `expose_pack_tools=False` to opt out).
+- **Unwraps control exceptions** (`ApprovalRequiredError` and `PolicyDeniedError`) cleanly from ADK `PluginManager` exception chains on `Runner.run_async`.
+
+## Govern a LangGraph app
+
+Pass an uncompiled `StateGraph` builder or an already-compiled graph to `harnest.langgraph.govern(...)`.
 
 <CodeGroup>
 
-```python LangGraph
-from typing import TypedDict
+```python Before compile
+from harnest.langgraph import govern
 
-from harnest.agent import Agent
-from langgraph.graph import END, START, StateGraph
-
-
-class State(TypedDict):
-    question: str
-    answer: str
-
-
-def answer(state: State) -> dict:
-    return {"answer": f"You asked: {state['question']}"}
-
-
-builder = StateGraph(State)
-builder.add_node("answer", answer)
-builder.add_edge(START, "answer")
-builder.add_edge("answer", END)
-
-root_agent = Agent.advanced(
-    builder.compile(),
-    input_adapter=lambda text, state: {"question": text},
-    output_adapter=lambda state: state["answer"],
-)
+graph = govern(builder, pack="./company-pack").compile(checkpointer=checkpointer)
+result = await graph.ainvoke({"messages": [("user", "Refund order ORD-42")]}, config=config)
 ```
 
-```python ADK
-from google.adk.agents import LlmAgent
+```python Already compiled
+from harnest.langgraph import govern
 
-from harnest.agent import Agent
-
-root_agent = Agent.advanced(
-    LlmAgent(
-        name="support",
-        model="gemini-flash-latest",
-        instruction="You help customers of a shop.",
-    )
-)
+graph = govern(compiled_graph, pack="./company-pack")
+result = await graph.ainvoke({"messages": [("user", "Refund order ORD-42")]}, config=config)
 ```
 
 </CodeGroup>
 
-You still get the server, sessions, sign-in, approvals, traces, and the hooks around a request. You give up the rest: Harnest does not add the tools, skills, and SubAgents from your folders, and does not see model calls that you make yourself.
+What `harnest.langgraph.govern` does:
 
-To see what would change for an existing project, without changing anything:
+- **Wraps `ToolNode` tools** idempotently so Pack `deny`, `requireApproval`, `modified_args`, and `rewritten_result` rules run around every tool execution.
+- **Injects an `AsyncCallbackHandler`** ahead of existing callbacks on `ainvoke`, `astream`, and `astream_events` to enforce `before_model` / `after_model` policies and cover non-`ToolNode` tool calls without overwriting your callbacks.
+- **Uses `langgraph.types.interrupt()` automatically** when a `requireApproval` rule triggers inside a checkpointed run, so you can resume through LangGraph's standard interrupt flow.
+- **Falls back to `approval_handler` or `ApprovalRequiredError`** outside checkpointed runs.
 
-```bash
-harnest mode advanced . --check
+## Define Pack governance rules (`pack.yaml`)
+
+Packs declare policies in a `governance:` block inside `pack.yaml`. When you pass a list of packs (`pack=["./base-pack", "./team-pack"]`), rules combine so stricter policies always win (`deny` > `requireApproval` > `allow`). See [Pack governance rules](/harnest/build/project-packs/governance) for every field.
+
+```yaml company-pack/pack.yaml
+apiVersion: harnest.dev/pack/v1
+name: company-pack
+version: 1.0.0
+title: Company governance
+governance:
+  enforcement: strict  # or warn
+  models:
+    allowedModels:
+      - gpt-5-mini
+      - gpt-5
+  tools:
+    deny:
+      - drop_database
+      - export_raw_secrets
+    requireApproval:
+      - tools:
+          - refund_order
+        message: "Approve refund for this order?"
+        onDeny: tell_model  # or end_run
 ```
 
-You can also keep managed mode and wrap only one [SubAgent](/harnest/build/subagents/framework-behavior#use-an-agent-you-already-have). That is often enough.
+Pack `hooks/` (`before_model`, `after_model`, `before_tool`, `after_tool`) run alongside these declarative rules and can return `modified_args`, `rewritten_result`, `rewritten_output`, `model_override`, `hide_tools`, or `system_directives`.
 
-## Switch frameworks
+## Handle approvals and denials
 
-<Steps>
-  <Step title="Finish what is running">
-    Conversations survive a switch. Runs in progress, for example one that waits for an approval, do not. Let them finish first.
-  </Step>
-  <Step title="Change the name">
-    Set `spec.framework.name` in `config.yaml`. Do not add ADK or LangGraph to `pyproject.toml`. Harnest installs the version it was tested with.
-  </Step>
-  <Step title="Run the tests">
-    ```bash
-    harnest env sync .
-    harnest test .
-    ```
+When a Pack rule requires approval or denies a call, both adapters share the same types from `harnest`:
 
-    Compiling tells you about SubAgents that are no longer connected. Then look at your graphs with a `Join`, and at [framework extensions](/harnest/runtime/lifecycle/framework-extensions), which belong to one framework.
-  </Step>
-</Steps>
+| Scenario | Behavior |
+|---|---|
+| `decision == "deny"` with `onDeny: tell_model` | Returns `{"error": reason, "denied_by_policy": True}` to the model so it can explain the refusal |
+| `decision == "deny"` with `onDeny: end_run` | Raises `PolicyDeniedError` |
+| `decision == "require_approval"` with `approval_handler` | Calls your sync or async `approval_handler(req: ApprovalRequest) -> bool` |
+| `decision == "require_approval"` in checkpointed LangGraph | Calls `langgraph.types.interrupt(...)` with `tool`, `args`, `prompt`, and `call_id` |
+| `decision == "require_approval"` without a handler or interrupt | Raises `ApprovalRequiredError` carrying `request` and `continuation_id` |
 
-## Versions
+```python Interactive approval handler
+from harnest import ApprovalRequest
+from harnest.adk import govern
 
-Each release of Harnest is tested with certain versions of ADK and LangGraph, and installs one of them. `harnest.lock` records it. To get a newer one, [upgrade Harnest](/harnest/get-started/upgrade).
 
-## Good to know
+async def ask_reviewer(req: ApprovalRequest) -> bool:
+    return await approval_service.confirm(tool=req.tool, prompt=req.prompt, args=req.args)
 
-- To use a different framework than these two, see [framework plugins](/harnest/runtime/framework-plugins).
-- In advanced mode, `model.build()` turns a Harnest model into the framework's model object, so that you can use the same [model settings](/harnest/build/models-and-libraries/configure-a-model).
-- To continue advanced agents after a restart, see [checkpoints](/harnest/runtime/checkpoints#configure-advanced-framework-ownership).
+
+govern(app, pack="./company-pack", approval_handler=ask_reviewer)
+```
+
+## Parameters for `govern()`
+
+Both `harnest.adk.govern` and `harnest.langgraph.govern` accept the same keyword options:
+
+| Parameter | Description |
+|---|---|
+| `pack` | Path string, `Path`, or list of Pack paths supplying `governance:` rules, hooks, tools, and skills |
+| `approval_handler` | Optional sync or async callable receiving `ApprovalRequest` and returning `bool` |
+| `expose_pack_tools` | Attach Pack-contributed tools to ADK agents on the first model call (default `True`) |
+| `binary` | Optional override path to the `harnest` binary |
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Governance reference" icon="book" href="/harnest/reference/api/governance">
+    Complete schema for `pack.yaml` `governance:`, `ApprovalRequest`, and policy hook responses.
+  </Card>
+  <Card title="Python SDK reference" icon="python" href="/harnest/reference/api/python-sdk">
+    Full signatures for `harnest.adk`, `harnest.langgraph`, and `Runtime`.
+  </Card>
+  <Card title="Embedded Agents" icon="cube" href="/harnest/build/embedded-agents">
+    Run new agents directly on the native Go Harnest Loop from Node/TS or Python.
+  </Card>
+  <Card title="Migrate legacy projects" icon="arrow-right-arrow-left" href="/harnest/get-started/migrate">
+    Move existing wrapped projects to in-app governance or the pure-Go Harnest Loop.
+  </Card>
+</CardGroup>

@@ -7,226 +7,201 @@ description: "Let agents, tools, and tasks continue after a crash, a long wait, 
 
 Normally, work lives in the memory of one server process. If the process stops halfway through, the work is gone. The user has to ask again, and any step that already ran, such as charging a card, may run twice.
 
-Durable work is saved as it happens. If the process stops, another one picks the work up from the last saved point. This also makes long waits possible: an agent can wait three days for a customer to confirm, without using memory or a worker.
+Durable work is saved as it happens. If the process stops, another replica picks the work up from the last saved point. This also makes long waits possible: an agent can wait days for an external confirmation or human approval without holding a worker or open connection.
 
 ## When you need it
 
 | Situation | Without it | With it |
 |---|---|---|
 | You deploy while an agent is working | The run is lost | It continues on the new version |
-| A tool charged a card, then the server crashed | The retry may charge again | The saved result is used |
-| The agent waits for an approval overnight | A restart loses the question | The question is still open in the morning |
-| A report has five slow steps and the fourth fails | All five run again | The retry starts at the fourth |
+| A tool charged a card, then the server crashed | A retry may charge again | The saved journal result is replayed |
+| The agent waits for an approval overnight | A restart loses the question | The wait stays open in storage |
+| A workflow has five slow steps and the fourth fails | All five run again | The retry skips completed steps |
 
-If a run takes a few seconds and has no side effects, you do not need this. Ordinary `Agent`, `@tool`, and `@task` are simpler.
+If a run finishes in a few seconds and has no side effects, you do not need durability. Standard agents, tools, and tasks are simpler.
 
 ## See it work
 
-This tool creates an account, waits up to three days for the customer to verify it, then sends a welcome message.
+In Go, wrap an agent with `harnest.NewDurableAgent` (or a graph with `harnest.NewDurableGraph`), record side-effecting steps with `harnest.DurableStep`, and pause for external events with `harnest.WaitForSignal`:
 
 <CodeGroup>
 
-```python tools/onboard.py
-from datetime import timedelta
+```go main.go
+package main
 
-from harnest import durable
-from harnest.lib.accounts import create_account, send_welcome
+import (
+	"context"
+	"log"
+	"os"
+	"time"
 
-@durable.tool
-async def onboard(email: str) -> dict:
-    """Open an account for a new customer and wait until they verify it."""
-    account = await durable.step("create", create_account, email)
-    await durable.wait_for_signal("verified", timeout=timedelta(days=3))
-    await durable.step("welcome", send_welcome, account["id"])
-    return {"account": account["id"], "status": "active"}
-```
-
-```python lib/accounts.py
-async def create_account(email: str) -> dict:
-    """Replace this with your own account service."""
-    return {"id": "acct_1", "email": email}
-
-async def send_welcome(account_id: str) -> None:
-    """Replace this with your email service."""
-```
-
-```python agent.py
-from harnest import durable
-from harnest.model import LiteLLMModel
-
-root_agent = durable.Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
+	"github.com/usefused/harnest/sdk/go/harnest"
+	"github.com/usefused/harnest/sdk/go/stores/postgres"
 )
+
+func main() {
+	ctx := context.Background()
+	store, err := postgres.New(ctx, postgres.Config{
+		DSN:          os.Getenv("DATABASE_URL"),
+		TablePrefix:  "support_",
+		CreateSchema: true,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer store.Close(ctx)
+
+	harnest.RegisterSessionStore(store)
+
+	agent := harnest.NewAgent(harnest.AgentConfig{
+		Name: "support",
+	})
+	_ = harnest.NewDurableAgent(agent, harnest.DurableConfig{
+		LeaseTTL:        30 * time.Second,
+		CheckpointEvery: 1,
+	})
+}
 ```
 
-```python lifecycle/storage.py
-import os
+```go lifecycle/onboard.go
+package lifecycle
 
-from harnest import lifecycle
-from harnest.store import PostgresStore
+import (
+	"context"
+	"time"
 
-@lifecycle.storage.sessions
-@lifecycle.storage.durability
-def storage():
-    """Keep conversations and unfinished work in one database."""
-    return PostgresStore(os.environ["DATABASE_URL"])
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+func OnboardCustomer(
+	ctx context.Context,
+	sessions harnest.SessionStore,
+	durability harnest.LeasedDurabilityStore,
+	sessionID string,
+	runID string,
+	email string,
+) (map[string]any, error) {
+	accountID, err := harnest.DurableStep(ctx, sessions, sessionID, "create_account", func(ctx context.Context) (string, error) {
+		return createAccount(ctx, email)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Poll the durability store until the external verification signal arrives.
+	if _, err := harnest.WaitForSignal(ctx, durability, runID, "verified", 250*time.Millisecond); err != nil {
+		return nil, err
+	}
+
+	if _, err := harnest.DurableStep(ctx, sessions, sessionID, "send_welcome", func(ctx context.Context) (bool, error) {
+		return true, sendWelcome(ctx, accountID)
+	}); err != nil {
+		return nil, err
+	}
+	return map[string]any{"account": accountID, "status": "active"}, nil
+}
 ```
 
 ```bash Send the signal
-curl -sS "https://agent.example.com/responses/RESPONSE_ID/signals/verified?sessionId=SESSION_ID" \
+curl -X POST "http://127.0.0.1:1907/responses/$RESPONSE_ID/signals/verified?sessionId=$SESSION_ID" \
   -H 'Content-Type: application/json' \
   -d '{"payload": {"verified": true}}'
 ```
 
 </CodeGroup>
 
-What each part does:
+In this example:
 
-- **`durable.step`** runs a function once and saves the result. If the tool starts again, the account is not created twice.
-- **`durable.wait_for_signal`** pauses the tool. Nothing runs while it waits. Your verification service sends the signal when the customer is done.
-- **`durable.Agent`** saves the conversation in progress, so the agent itself can continue after the tool finishes.
-- **`lifecycle/storage.py`** decides where all of this is saved.
+- **`harnest.DurableStep`** executes the callback once per `(sessionID, key)` and persists the result in `SessionStore`. On replay, it returns the cached value instead of calling `createAccount` twice.
+- **`harnest.WaitForSignal`** waits for a signal stored in a `LeasedDurabilityStore` without losing state across restarts.
+- **`harnest.NewDurableAgent`** attaches `DurableConfig` defaults (`LeaseTTL` defaults to 30 seconds) so run state and checkpoints stay leased.
 
-## Two things to switch on
+## Mark durable units across languages
 
-Durability has two separate parts, and you usually need both:
-
-1. **Mark the work.** Use the `durable` version of an agent, graph, tool, task, or schedule. Anything you do not mark stays ordinary.
-2. **Choose storage.** Without a storage file, durable work is kept in memory. Steps and waits still work, but a restart loses them. See [Enable restart recovery](#enable-restart-recovery).
-
-## Choose what to recover
+Tool, task, cron, and hook units in TypeScript, Python, and Go opt into durability individually:
 
 <Tabs>
-  <Tab title="Agent">
-    ```python agent.py
-    from harnest import durable
-    from harnest.model import LiteLLMModel
+  <Tab title="TypeScript (@harnest/unit)">
+    ```typescript tools/verify.ts
+    import { s, tool } from "@harnest/unit";
 
-    root_agent = durable.Agent(
-        name="support",
-        model=LiteLLMModel("openai/your-model"),
-    )
+    export default tool({
+      description: "Verify a customer account durably using the session journal.",
+      durable: true,
+      timeoutSeconds: 60,
+      input: {
+        email: s.string().describe("Customer email address."),
+      },
+      async run(ctx, { email }) {
+        const cached = await ctx.journal.get<{ accountId: string }>("create_account");
+        if (cached?.accountId) {
+          return cached;
+        }
+        const created = { accountId: `acct_${email}` };
+        await ctx.journal.put("create_account", created);
+        return created;
+      },
+    });
     ```
-
-    For a native framework entrypoint, wrap the existing object with [`durable.Agent.advanced(target)`](/harnest/runtime/checkpoints#configure-advanced-framework-ownership).
   </Tab>
-  <Tab title="Graph">
-    ```python agent.py
-    from harnest import durable
-    from harnest.graph import START, Edge, Event
-
-    def format_report(value):
-        return Event(message=f"Research findings\n{value}")
-
-    root_agent = durable.Graph(
-        name="report",
-        nodes={"format": format_report},
-        edges=[Edge(START, "format")],
-    )
-    ```
-
-    Keep node paths and declaration names stable while runs are active.
-  </Tab>
-  <Tab title="Tool">
+  <Tab title="Python (unit)">
     ```python tools/verify.py
-    from harnest import durable
+    from unit import UnitContext, tool
 
-    @durable.tool
-    async def verify() -> dict:
-        """Wait for the account verification result."""
-        result = await durable.wait_for_signal("verified", timeout=300)
-        return {"verification": result}
+
+    @tool(
+        description="Verify a customer account durably using the session journal.",
+        durable=True,
+        timeout_seconds=60,
+    )
+    async def verify(ctx: UnitContext, email: str) -> dict:
+        cached = await ctx.journal.get("create_account")
+        if cached:
+            return cached
+        created = {"accountId": f"acct_{email}"}
+        await ctx.journal.put("create_account", created)
+        return created
     ```
-
-    Recovery requires a tool the application can load at startup. Harnest reuses its call ID and JSON arguments. Resolve credentials inside the call.
   </Tab>
-  <Tab title="Task">
-    ```python tasks/report.py
-    from harnest import durable
-
-    @durable.task(queue="reports")
-    async def report(account_id: str) -> dict:
-        """Wait for the report from the export service."""
-        result = await durable.wait_for_signal("ready", timeout=600)
-        return {"account_id": account_id, "report": result}
+  <Tab title="Go (unit)">
+    ```go tools/verify.go
+    // Declare durable tasks, tools, or hooks with .Durable() on unit.Tool, unit.Task, or unit.Hook.
+    unit.Hook(func(ctx *unit.Ctx, in map[string]any) (any, error) {
+        return map[string]any{"ok": true}, nil
+    }).Description("Inspect durable state before execution").Durable()
     ```
-
-    Queue the job with [`.defer()`](/harnest/build/queued-tasks#example). Direct calls run inline. A waiting job releases its worker slot and keeps its retry budget.
-  </Tab>
-  <Tab title="Schedule">
-    ```python cron/daily_report.py
-    from harnest import durable
-    from harnest.lib.reports import publish
-
-    @durable.cron("0 9 * * 1-5")
-    async def daily_report() -> None:
-        """Publish the weekday report at 09:00 UTC."""
-        await durable.step("publish", publish)
-    ```
-
-    Harnest tracks the next occurrence and replays each job independently. Omit the expression for [user-created schedules](/harnest/build/dynamic-schedules).
   </Tab>
 </Tabs>
 
-Ordinary tasks and schedules stay local even inside a durable run. A storage factory alone leaves all declarations unchanged.
-
-## Recover only a child
-
-```python agent.py
-from harnest import durable
-from harnest.graph import START, Edge, Event, Graph
-from harnest.model import LiteLLMModel
-
-researcher = durable.Agent(
-    name="researcher",
-    model=LiteLLMModel("openai/your-model"),
-    instruction="Find three sources and summarize them.",
-)
-
-def format_report(value):
-    return Event(message=f"Research findings\n{value}")
-
-root_agent = Graph(
-    name="report",
-    nodes={"research": researcher, "format": format_report},
-    edges=[Edge(START, "research"), Edge("research", "format")],
-)
-```
-
-If the process stops during research, the researcher can resume from persistent storage. The plain graph loses its place before formatting. Use `durable.Graph` for the parent to continue through the final step.
-
-The same rule applies to nested graphs, delegated agents and [runtime SubAgents](/harnest/build/subagents/runtime-subagents#survive-a-restart).
-
 ## Enable restart recovery
 
-Add a storage factory. Use one that also keeps conversations, so the answer ends up in the right chat after a restart.
+Built-in in-memory storage is the default for local development and tests, which disappears when the server stops. Choose persistent storage before deploying:
 
 | Where you run | Use |
 |---|---|
-| Your laptop and tests | Nothing. Memory is the default |
-| One server | [`SQLiteDurabilityStore`](/harnest/reference/api/durability#sqlitedurabilitystore), plus a [session store](/harnest/runtime/session-storage) |
-| Several servers | [`PostgresStore`](/harnest/runtime/task-storage#share-a-python-provider) for both |
+| Local laptop and tests | Built-in in-memory store (zero setup) |
+| Single server | Built-in SQLite store (zero external dependencies) |
+| Multiple replicas | Opt-in Go store modules (`sdk/go/stores/postgres` or `sdk/go/stores/redis`) plus a custom or built-in `DurabilityStore` |
 
-See [Durability providers](/harnest/runtime/task-storage) for Redis, encryption, and custom stores.
+See [storage and limits for durable work](/harnest/runtime/task-storage) for PostgreSQL, Redis, encryption codecs, and custom store interfaces.
 
 <Warning>
-  Saved work starts again from the top of the function and skips the saved steps. Code between steps runs again, so keep it free of side effects and make it give the same result each time.
+  Replayed functions start from the top and return cached results for completed steps. Keep code between durable steps free of side effects and deterministic.
 </Warning>
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Steps and signals" icon="shoe-prints" href="/harnest/runtime/durable-execution/steps-and-signals">
-    Save results, sleep, and wait for outside events.
+    Save results, sleep safely, and wait for external events.
   </Card>
   <Card title="Recover and reconnect" icon="plug-circle-check" href="/harnest/runtime/durable-execution/recover-and-reconnect">
-    Find a result after a crash or a lost connection.
+    Find a result after a crash or dropped connection.
   </Card>
-  <Card title="Durability providers" icon="database" href="/harnest/runtime/task-storage">
+  <Card title="Storage and limits" icon="database" href="/harnest/runtime/task-storage">
     Choose storage, set limits, and encrypt records.
   </Card>
-  <Card title="Durable API" icon="code" href="/harnest/reference/api/durable">
-    Every durable decorator and function.
+  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk">
+    Full signatures for durability interfaces and helpers.
   </Card>
 </CardGroup>

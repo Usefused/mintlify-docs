@@ -1,0 +1,227 @@
+---
+title: "Go SDK reference"
+sidebarTitle: "Go SDK"
+description: "Complete API reference for sdk/go/harnest, sdk/go/unit, sdk/go/stores/postgres, and sdk/go/stores/redis."
+icon: "code"
+---
+
+Use the Go SDK to author native Harnest agents, deterministic workflow graphs, models, tools, tasks, cron jobs, lifecycle hooks, extensions, and custom storage providers. All core packages depend only on the Go standard library; database adapters live in separate Go submodules under `sdk/go/stores/`.
+
+- App authoring & runtime bridge: `github.com/usefused/harnest/sdk/go/harnest`
+- Unit worker SDK: `github.com/usefused/harnest/sdk/go/unit`
+- PostgreSQL session store: `github.com/usefused/harnest/sdk/go/stores/postgres`
+- Redis session store: `github.com/usefused/harnest/sdk/go/stores/redis`
+
+## Entrypoint and bridge (`sdk/go/harnest`)
+
+`RunApp` connects a compiled Go agent executable to the Harnest CLI and runtime bridge using three mutually exclusive flags: `--emit-ir` (prints `AppManifest` JSON to stdout), `--serve-units` (serves unit protocol v1 with `describe.app` over stdin/stdout), and `--serve-app` (starts a loopback HTTP bridge bound to `--addr`, default `127.0.0.1:0`, protected by `HARNEST_APP_BRIDGE_TOKEN`).
+
+| Symbol | Signature / role |
+| --- | --- |
+| `RunApp` | `RunApp(root any, args []string) error` — runs against `DefaultRegistry()` using `os.Stdin`/`os.Stdout`. |
+| `(*Registry).RunApp` | `RunApp(root any, args []string) error` |
+| `(*Registry).RunAppWithWriter` | `RunAppWithWriter(ctx context.Context, root any, args []string, stdout io.Writer) error` |
+| `(*Registry).RunAppWithIO` | `RunAppWithIO(ctx context.Context, root any, args []string, stdin io.Reader, stdout io.Writer) error` |
+| `(*Registry).StartServer` | `StartServer(ctx context.Context, root any, addr string) (*AppServer, error)` — starts managed resources, unit runner, and loopback HTTP bridge. |
+| `(*Registry).StartInProcess` | `StartInProcess(ctx context.Context, root any, cbTransport http.RoundTripper) (http.Handler, *AppManifest, func(context.Context) error, error)` — runs without opening a TCP port. |
+| `AppServer` | Exposes `Addr() string`, `Wait()`, and `Shutdown(ctx context.Context) error`. |
+| `NewRegistry` / `DefaultRegistry` / `ResetDefaultRegistry` | Create, read, or reset the process-wide `*Registry`. |
+| `IsCompiling` | Reports `true` when `HARNEST_COMPILING=1` during offline IR emission. |
+| `UnitBinary` | `UnitBinary(projectDir string) string` — resolves a packaged unit binary path. |
+| `SchemaFor[T]` / `SchemaFromType` | Generate JSON Schema maps from Go types. |
+| `Bool` / `Int` / `Float64` / `String` | Pointer helpers for optional config fields. |
+
+## Agents and graphs
+
+### `AgentConfig` and `NewAgent`
+
+Construct an agent with `NewAgent(cfg AgentConfig) *Agent` (or `SubAgent(cfg AgentConfig) *Agent` to register a delegated child agent in `DefaultRegistry()`). History constants are `HistorySession` (`"session"`, default), `HistoryTurn` (`"turn"`), and `HistoryNone` (`"none"`).
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `Name` | `string` | Agent identifier (trimmed). |
+| `Description` | `string` | Short summary used in A2A cards and subagent routing. |
+| `Instruction` | `string` | Inline system instructions. |
+| `InstructionFile` | `string` | Path to a Markdown instruction file. |
+| `Model` | `*Model` | Model connector (defaults to `FromOpenAIEnvironment()`). |
+| `History` | `string` | `HistorySession`, `HistoryTurn`, or `HistoryNone`. |
+| `InputSchema`, `OutputSchema` | `map[string]any` | Optional JSON Schemas for structured I/O. |
+| `OutputKey` | `string` | Session state key receiving the agent output. |
+| `Tools` | `[]*ToolDef` | Model-callable server or client tools. |
+| `MCP` | `[]*MCPServer` | Attached MCP servers. |
+| `Skills` | `[]string` | Allowed progressive-disclosure skill IDs. |
+| `SkillSelection` | `*SkillSelector` | Dynamic selector from `DecisionSkillSelector(max)` or `KeywordSkillSelector(max)` with optional `.WithThreshold(float64)`. |
+| `Subagents` | `[]*Agent` | Child agents for delegation. |
+| `Sandboxes`, `Permissions` | `[]string` | Named sandbox profiles and required permissions. |
+| `MaxSteps`, `MaxTokens`, `MaxToolConcurrency`, `DoomLoopThreshold` | `int` | Turn-loop execution bounds. |
+| `Compaction` | `*CompactionConfig` | `{Enabled bool, TriggerRatio float64}` automatic history compaction. |
+| `TokenPolicy` | `*TokenPolicy` | Token caps, turn retention, truncation, `ToolSelector`, and `RequestTransform`. |
+| `OutputPolicy` | `*OutputPolicy` | Visibility controls for tool activity, thinking, decision results, and metadata. |
+
+### `GraphConfig`, `NewGraph`, and edges
+
+`START` (`"START"`) and `END` (`"END"`) mark graph boundaries. `JoinNode()` returns a `JoinNodeDef` synchronization barrier.
+
+| Symbol | Signature / fields |
+| --- | --- |
+| `GraphConfig` | `Name string`, `Description string`, `MaxConcurrency int`, `Nodes map[string]any`, `Edges []GraphEdge`, `OutputSchema map[string]any`. |
+| `NewGraph(cfg)` | Returns `*Graph` with `Name() string` and `Config() GraphConfig`. |
+| `Edge(source, target, route...)` | Builds a `GraphEdge` with optional string route label. |
+| `EdgeWithRoute(from, to, route)` | Builds a `GraphEdge` preserving typed `string`, `bool`, numeric, or slice route guards. |
+| `GraphContext` | Read-only node metadata (`GraphName`, `NodeID`, `InvocationID`, `SessionID`, `Step`, `State`, `Metadata`, `Principal`) with `Clone()`. |
+
+## Models and providers
+
+API style constants: `APIStyleResponses` (`"responses"`), `APIStyleChatCompletions` (`"chat_completions"`), `APIStyleAnthropicMessages` (`"anthropic_messages"`), and `APIStyleGemini` (`"gemini"`).
+
+| Constructor | Defaults |
+| --- | --- |
+| `NewModel(cfg ModelConfig)` | Defaults `ID` to `"default"`, `Provider` to `"openai"`, `APIStyle` to `APIStyleChatCompletions`, and registers on `DefaultRegistry()`. |
+| `FromOpenAIEnvironment()` | Uses `OPENAI_MODEL`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `AllowEmptyAPIKey: true`. |
+| `BedrockModel(modelID, opts...)` | `ID: "bedrock"`, `Provider: "bedrock"`, `APIStyle: APIStyleAnthropicMessages`. |
+| `VertexModel(modelID, opts...)` | `ID: "vertex"`, `Provider: "vertex"`, `APIStyle: APIStyleGemini`. |
+| `AzureOpenAIModel(deployment, opts...)` | `ID: "azure_openai"`, `Provider: "azure_openai"`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`. |
+| `NewDeferredModel(placeholder, factory)` | Defers runtime model construction when `IsCompiling()` is `true`; exposes `Resolve()`, `Model()`, and `PlaceholderConfig()`. |
+
+### `ModelConfig`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `ID`, `Provider`, `APIStyle` | `string` | Logical model key, provider name, and wire protocol style. |
+| `Model`, `ModelEnv` | `string` | Model slug and env var override. |
+| `BaseURL`, `BaseURLEnv` | `string` | Upstream endpoint URL and env var override. |
+| `APIKey`, `APIKeyEnv`, `AllowEmptyAPIKey` | `string` / `bool` | Secret key (`json:"-"`), env var name, and local-endpoint opt-in. |
+| `Headers`, `HeadersEnv` | `map[string]string` | Static headers and env-expanded headers (`${VAR}` or var name). |
+| `Thinking`, `ThinkingEnabled`, `ThinkingBudget`, `ReasoningEffort` | `*bool` / `*int` / `string` | Provider reasoning controls. |
+| `PromptCache` | `*bool` | Opt-in prompt caching. |
+| `Temperature`, `TopP`, `MaxOutputTokens` | `*float64` / `*int` | Sampling parameters. |
+| `MaxAttempts`, `InitialBackoffMs` | `int` | Retry configuration. |
+| `AzureDeployment`, `AzureAPIVersion`, `BedrockRegion`, `VertexProject`, `VertexLocation`, `CredentialsFile`, `ProviderPackage` | `string` | Cloud connector metadata. |
+| `Lifecycle` | `ModelLifecycle` | Optional per-model transport and request/response hooks. |
+
+### `ModelLifecycle` and `ModelProvider`
+
+Embed `BaseModelLifecycle` to override only the methods you need:
+
+- `CreateTransport(ctx, model ModelConfig) (*http.Client, error)`
+- `BeforeRequest(ctx, req *http.Request, body map[string]any, model ModelConfig) (map[string]any, error)`
+- `AfterResponse(ctx, res ModelStreamResult, model ModelConfig) (ModelStreamResult, error)`
+- `OnError(ctx, err error, model ModelConfig)`
+- `Close(ctx, model ModelConfig) error`
+
+Custom provider factories implement `ModelProvider` (`BuildModel(cfg ModelConfig) (*Model, error)`) or use `ModelProviderFunc`, registered via `RegisterModelProvider(name, provider)`.
+
+Message/streaming types: `ModelMessage`, `ModelContentPart`, `ModelToolSchema`, `ModelToolCall`, `ModelUsage`, `ModelStreamResult`, `ModelStreamRequest`, `ModelStreamEvent`.
+
+## Tools, tasks, crons, MCP, and remote agents
+
+| Function | Purpose |
+| --- | --- |
+| `Tool[In](name, description, fn)` | Declares and registers a server tool (`fn func(*unit.Ctx, In) (any, error)`). Fluent methods: `Approval(prompt)`, `OnDeny(policy)`, `EndRunOnDeny()`, `Durable()`, `Timeout(d)`, `OnResume(fn)`, `WithOutputSchema(schema)`, `Permission(perm)`, `ApprovalTimeout(secs)`, `ClientToolTimeout(secs)`, `PrivateInput()`, `PrivateInputResponse(msg)`. |
+| `ClientTool[In](name, description)` | Declares a schema-only client/browser-executed tool. |
+| `PrivateInput[In](name, description)` | Declares a schema-only one-shot private input tool excluded from durable history. |
+| `Task[In](name, description, fn)` | Declares a background task (default queue `"default"`, 3 retries). Fluent: `Queue(q)`, `MaxRetries(n)`, `Durable()`, `Timeout(d)`. |
+| `Cron(name, schedule, fn)` / `CronTask(name, schedule, taskName)` | Declares a 5-field UTC cron job inline or targeting a registered task. Fluent: `Description(desc)`, `Queue(q)`, `MaxRetries(n)`, `Durable()`, `Timeout(d)`. |
+| `NewMCPServer(name, cfg MCPConfig)` | Configures a `stdio` (when `Command` is set) or `streamable_http` (default for `URL`) MCP server with filtering, headers env, approvals, permissions, resources, prompts, subscriptions, and `MaxContentBytes`. |
+| `NewRemoteAgent(cfg RemoteAgentConfig)` | Configures an external A2A/HTTP remote agent (`AsTool()`, `AsNode()`). |
+| `NewA2AClient(endpoint, opts...)` | Pure-stdlib A2A JSON-RPC 2.0/SSE client with `Send`, `SendStream`, `Connect`, `GetTask`, `ListTasks`, `Subscribe`, `Cancel`, `Close`. Options: `WithA2AHTTPClient`, `WithA2ATimeout`, `WithA2AHeaders`, `WithA2AAllowedHosts`, `WithA2AAllowInsecure`. |
+| `NewExtension(name, version)` | Bundles reusable extensions (`Path`, `Entrypoint`, `Requires`, `Capabilities`, `ContributeTools`, `ContributeMCP`, `ContributeSubagents`, `ContributeLifecycle`), registered with `RegisterExtension(ext)`. |
+| `NewCustomHTTPRoute(pattern, handler)` | Registers a custom HTTP route pattern on `DefaultRegistry()`. |
+| `Retryable(err)` / `NonRetryable(err)` / `IsRetryable(err)` | Retry classification helpers. |
+
+## Lifecycle hooks
+
+Every phase constant (`PhaseAuthenticate` through `PhaseOnlineEval`) has a matching package-level (and `(*Registry)` method) registration helper accepting optional `WithOrder(int)` (ascending; default `0`). Returning `DropEvent` from `OnEvent` suppresses emission of that stream event.
+
+- **Auth & HTTP**: `OnAuthenticate`, `HTTPScope`, `BeforeHTTP`, `AfterHTTP`, `OnHTTPError`, `HTTPAgentPrincipal`, `HTTPAgentRuntimePrincipal`
+- **Agent**: `BeforeAgent`, `AfterAgent`, `OnEvent`, `OnAgentError`
+- **Model**: `BeforeModel`, `AfterModel`, `AfterModelMutator`, `OnModelError`
+- **Tool & MCP**: `BeforeTool`, `AfterTool`, `OnToolError`, `BeforeMCP`, `AfterMCP`, `OnMCPError`
+- **Sessions**: `BeforeCreateSession`, `BeforeListSessions`, `OnSessionCreated`
+- **Feedback & eval**: `ConfigureFeedback`, `BeforeFeedback`, `AfterFeedback`, `OnFeedbackError`, `OnlineEval`
+
+Key context structs:
+
+- `AuthPrincipal` (aliased as `HookPrincipal`): `UserID`, `Claims`, `Credentials`.
+- `AuthRequest`: `Method`, `Path`, `Headers`, `Query`, `Metadata`, `Payload`, plus case-insensitive `Header(name)`.
+- `AgentContext`: `RewriteInput(v)`, `RewriteOutput(v)`, `Finish(v)`, `SetServerStateDelta(delta)`.
+- `ModelContext`: read-only turn facts with `UserID()` and defensive `Claims()`.
+- `ModelCallRequest`: immutable fluent modifiers `WithMessages`, `WithModel`, `HideTools`, `AllowTools`, `AppendDirective`, `ShortCircuit`, `ShortCircuitText`.
+- `ModelCallResponse`: `RewriteOutput(v)`, `Finish(v)`, `SetServerStateDelta(delta)`.
+- `ToolHookContext`: `RewriteInput(v)`, `RewriteOutput(v)`, `Finish(v)`, `SetServerStateDelta(delta)`.
+- `HTTPHookContext`: `Header(name)`, `SetHeader(k, v)`, `RewriteRequest(method, path)`, `Finish(status, body)`.
+- `SessionCreateHookRequest` (`SetHidden`, `SetTTLSeconds`), `SessionListHookQuery` (`SetIncludeHidden`), `MCPHookContext`, `FeedbackHookContext`, `OnlineEvalContext`.
+
+## Provider interfaces and durability
+
+| Interface / type | Methods / purpose |
+| --- | --- |
+| `SessionStore` | `GetSession`, `PutSession`, `DeleteSession`, `ListSessions`, `GetJournal`, `PutJournal`. |
+| `AssetStore` | `Put`, `Get`, `Delete` (`AssetRecord`, `AssetPutRequest`). |
+| `MemoryStore` | `Put`, `Get`, `Search`, `Delete`. |
+| `DurabilityStore` | `SaveRunStatus`, `GetRunStatus`, `ListRunStatuses`, `SaveWait`, `GetWait`, `ListWaits`, `DeleteWait`, `AcquireLease`, `ReleaseLease`, `SaveA2ATask`, `GetA2ATask`, `ListA2ATasks`. |
+| `LeasedDurabilityStore` | Extends `DurabilityStore` with `RenewLease`, `GetLeaseOwner`, `SaveSignal`, `ConsumeSignal`. |
+| `DurabilityCodec` | `Encode(v any) ([]byte, error)`, `Decode(data []byte, target any) error`. |
+| `CustomStore` / `CustomStoreFunc` | `Call(ctx, method string, args map[string]any) (any, error)`. |
+| `Credential` | Opaque secret wrapper (`NewCredential`, `Reveal()`); `String()`, `GoString()`, and `MarshalJSON()` emit `RedactedCredentialValue` (`"[REDACTED]"`). |
+| `SkillSource` | `ListSkills`, `LoadSkill`, `LoadSkillResource`. |
+| `DurableFeedbackStore` / `FeedbackOutbox` | Durable feedback persistence (`Save`, `Query`) and outbox (`Enqueue`, `Drain`). |
+| `SpanExporter` | `ExportSpans(ctx, spans []ExportedSpan) error`, `Shutdown(ctx) error`. |
+| `ManagedResource` | `Start(ctx) error`, `Close(ctx) error` (started in registration order, closed in reverse). |
+| `DecisionProvider` / `Judge` / `BoundJudge` | `Predicate`, `Choice`, `Score`, `ThresholdPolicy`, `ChoicePolicy`, `DailyBudget`. |
+| `SandboxConfig` / `SandboxNetworkPolicy` | `SandboxNetworkNone`, `SandboxNetworkUnrestricted`, `SandboxNetworkAllowlist`, `SandboxBudget`, `Validate()`. |
+| `OutputPolicy` | `DefaultOutputPolicy()` (suppresses thinking, subagent messages, decision results, and metadata by default) and `EffectiveAgentMetadataMode()`. |
+| `ServerConfig` | Mirrors `ServerRuntimeSpec` (`ServerTLSConfig`, `ServerCORSConfig`). |
+| `DurableStep[T]` / `DurableSleep` / `SendSignal` / `WaitForSignal` | Durable replay helpers and signal coordination; `NewDurableAgent` / `NewDurableGraph` wrap definitions with `DurableConfig` (default `LeaseTTL: 30s`). |
+| `AgentRuntimePrincipal` | Runtime agent identity (`Subject`, `Permissions`, `Scopes`, `Claims`) with exact-match `HasPermission(perm)`. |
+| `AuthenticationError` | Sanitized 401/403 error carrying `Code`, `Message`, and unwrapped `Cause`. |
+
+## Go Unit SDK (`sdk/go/unit`)
+
+Each unit file in `tools/`, `tasks/`, `cron/`, or `hooks/` declares a package-level variable with `unit.Tool`, `unit.WithClientTool`, `unit.Task`, `unit.Cron`, `unit.Hook`, or `unit.HookFunc`. Harnest generates `main` calling `unit.Run(units...)` (or `unit.RunWith` / `unit.Serve` for tests and `describe.app`).
+
+| Method on `*unit.Ctx` | Purpose |
+| --- | --- |
+| `InvocationID()`, `CallID()`, `SessionID()`, `IdempotencyKey()` | Run, call, session, and replay-stable correlation IDs. |
+| `Framework()`, `AgentName()`, `ParentAgentName()`, `Depth()`, `IsRoot()`, `Principal()`, `Metadata()` | Execution identity and metadata (embeds `context.Context` for deadline cancellation). |
+| `Log(level, message)` | Writes a structured line to `stderr` so `stdout` remains protocol-only. |
+| `CallTool(name, input, out)` | Calls another tool through the host (approvals still apply). |
+| `RequestApproval(message, state)` / `RequestApprovalLive(ctx, message, input, state)` | Suspends for human approval (handled by `OnResume` receiving `Resumption`) or requests an inline decision. |
+| `RequestClientTool(ctx, name, args)` | Invokes a client-hosted tool and awaits output. |
+| `DeferTask(task, input)` / `TaskDefer(ctx, task, input, queue, delayMS)` | Defers a background task after `done` or enqueues immediately. |
+| `EmitUI(ctx, event)` | Emits a bounded custom UI event (`<= MaxUIEventBytes`, 64 KiB). |
+| `Session()` | Public & server-private state (`Get`, `Set`, `Update`, `Delete`, `GetServer`, `SetServer`, `DeleteServer`, `ServerSnapshot`, `Namespace`). |
+| `Journal()` | Durable journal `Get`/`Put`. |
+| `Credentials()` | `Resolve(ctx, name)` and `ResolveWithScopes(ctx, name, scopes)` returning redacted `Credential`. |
+| `Assets()` | `Put`, `Get`, `Stat`, `Delete`, `URL`. |
+| `Memory()` | Scoped memory `Search`/`Store`. |
+| `Skills()` | `List`, `Load`, `LoadResource`, `RecordOutcome`, `Propose`. |
+| `MCP(server)` / `Sandbox(name)` / `Storage(name)` / `Resource(name)` | Reverse calls into MCP servers, sandboxes, custom stores, and invocation resources. |
+
+## Store adapters (`sdk/go/stores/*`)
+
+Both store modules implement `harnest.SessionStore` (including durable journals) and are registered via `harnest.RegisterSessionStore(store)`.
+
+<CodeGroup>
+
+```go PostgreSQL (sdk/go/stores/postgres)
+import "github.com/usefused/harnest/sdk/go/stores/postgres"
+
+store, err := postgres.New(ctx, postgres.Config{
+    DSN:          os.Getenv("DATABASE_URL"),
+    TablePrefix:  "harnest_",
+    CreateSchema: true,
+})
+// Implements GetSession, PutSession, DeleteSession, ListSessions, GetJournal, PutJournal, Close(ctx).
+```
+
+```go Redis (sdk/go/stores/redis)
+import "github.com/usefused/harnest/sdk/go/stores/redis"
+
+store, err := redis.New(os.Getenv("REDIS_URL"), "harnest:")
+// Or wrap an existing *goredis.Client:
+// store := redis.NewWithClient(client, "harnest:")
+// Implements GetSession, PutSession, DeleteSession, ListSessions, GetJournal, PutJournal, Close().
+```
+
+</CodeGroup>

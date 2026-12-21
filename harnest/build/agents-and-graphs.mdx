@@ -2,156 +2,156 @@
 icon: "robot"
 title: "Agents"
 sidebarTitle: "Overview"
-description: "Define an agent, tell it what to do, and give it tools."
+description: "Define an agent, give it instructions, and attach tools, SubAgents, or graphs."
 ---
 
-An agent is a model with instructions and a set of tools. You describe the job in plain language, and the model decides which tools to call and when it has an answer.
+An agent is a model with instructions and a set of tools. You describe the job in plain language, and the model decides which tools to call and when it has enough information to answer.
 
-In Harnest, an agent is a folder. `agent.py` names the agent and its model. `instructions.md` holds the prompt. Everything else, such as tools, skills, and SubAgents, goes in its own folder, and Harnest finds it there. You never register a tool by hand.
+In Harnest, you can start with zero code (`config.yaml` and `instructions.md`), or scaffold a Go root agent (`harnest init my-agent --lang go`) when you want programmatic control over tools, graphs, stores, and lifecycle hooks. Folder units in `tools/`, `tasks/`, `cron/`, and `hooks/` are discovered automatically in both modes.
 
 ## Create an agent
 
-This agent answers questions about orders. Open each tab to see a file.
+<Tabs>
+  <Tab title="Zero-code (default)">
+    Scaffold with `harnest init support`. No root source file is required:
 
-<CodeGroup>
+    <CodeGroup>
 
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
+    ```yaml config.yaml
+    apiVersion: harnest.dev/v1alpha1
+    kind: Agent
+    metadata:
+      name: support
+      displayName: Support
+    spec:
+      instructions: instructions.md
+      model:
+        provider: openai
+        name: gpt-5-mini
+    ```
 
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    description="Answers questions about orders.",
-)
-```
+    ```markdown instructions.md
+    You are a support agent for an online shop.
 
-```markdown instructions.md
-You are a support agent for an online shop.
+    When a customer asks about an order, look it up before you answer.
+    Ask for the order ID if they did not give one. Never guess an ID.
+    If a tool returns an error, tell the customer what went wrong.
+    ```
 
-When a customer asks about an order, look it up before you answer.
-Ask for the order ID if they did not give one. Never guess an ID.
-If the tool returns an error, tell the customer what went wrong.
-```
+    ```python tools/lookup_order.py
+    from unit import tool
 
-```python tools/lookup_order.py
-from harnest.agent import tool
-from harnest.lib.orders import find_order
 
-@tool
-async def lookup_order(order_id: str) -> dict:
-    """Look up an order by its ID when the customer asks about its status.
-
-    Args:
-        order_id: The exact ID the customer gave, such as A-100.
-    """
-    order = await find_order(order_id)
-    if order is None:
+    @tool(description="Look up an order by its ID when a customer asks about its status.")
+    def lookup_order(order_id: str) -> dict:
+        if order_id == "A-100":
+            return {"id": "A-100", "status": "delivered", "total": 42.0}
         return {"error": "No order has that ID."}
-    return order.model_dump()
-```
+    ```
 
-```python lib/orders.py
-from harnest.models.orders import Order
+    </CodeGroup>
+  </Tab>
+  <Tab title="Go root (--lang go)">
+    Scaffold with `harnest init support --lang go` to wire agents, tools, models, and stores in Go using `github.com/usefused/harnest/sdk/go/harnest`:
 
-ORDERS = {"A-100": Order(id="A-100", status="delivered", total=42.0)}
+    <CodeGroup>
 
-async def find_order(order_id: str) -> Order | None:
-    """Replace this with a call to your order system."""
-    return ORDERS.get(order_id)
-```
+    ```go agent.go
+    package main
 
-```python models/orders.py
-from pydantic import BaseModel
+    import (
+    	"context"
 
-class Order(BaseModel):
-    id: str
-    status: str
-    total: float
-```
+    	"github.com/usefused/harnest/sdk/go/harnest"
+    	"github.com/usefused/harnest/sdk/go/unit"
+    )
 
-</CodeGroup>
+    type LookupOrderInput struct {
+    	OrderID string `json:"order_id" desc:"Exact order ID, such as A-100."`
+    }
 
-A few things to notice:
+    func main() {
+    	lookup := harnest.Tool(
+    		"lookup_order",
+    		"Look up an order by its ID when a customer asks about its status.",
+    		func(ctx *unit.Ctx, in LookupOrderInput) (any, error) {
+    			if in.OrderID == "A-100" {
+    				return map[string]any{"id": "A-100", "status": "delivered", "total": 42.0}, nil
+    			}
+    			return map[string]any{"error": "No order has that ID."}, nil
+    		},
+    	)
 
-- The variable must be called `root_agent`. Harnest looks for that name.
-- The agent does not list `lookup_order`. Harnest found it because the file and the function have the same name.
-- `from_openai_environment()` reads the model and endpoint from `OPENAI_MODEL` and `OPENAI_BASE_URL`, so the same code runs against a different model in each environment. See [Configure a model](/harnest/build/models-and-libraries/configure-a-model).
-- `lib/` and `models/` hold ordinary Python. Harnest does not turn those files into tools.
+    	root := harnest.NewAgent(harnest.AgentConfig{
+    		Name:            "support",
+    		Description:     "Answers questions about orders.",
+    		InstructionFile: "instructions.md",
+    		Model:           harnest.FromOpenAIEnvironment(),
+    		Tools:           []*harnest.ToolDef{lookup},
+    	})
 
-Run it and ask about order `A-100`:
+    	_ = harnest.RunApp(root, nil)
+    }
+    ```
 
-```bash
-harnest serve . --reload
-```
+    ```markdown instructions.md
+    You are a support agent for an online shop.
+
+    When a customer asks about an order, look it up before you answer.
+    Ask for the order ID if they did not give one. Never guess an ID.
+    ```
+
+    </CodeGroup>
+  </Tab>
+</Tabs>
+
+A few details worth noting:
+
+- `harnest.FromOpenAIEnvironment()` reads the model and endpoint from `OPENAI_MODEL` and `OPENAI_BASE_URL`, so the same binary runs against different models per environment. See [Configure a model](/harnest/build/models-and-libraries/configure-a-model).
+- Tools placed in `tools/` (in Go, TypeScript, stdlib Python, or WASM) are registered automatically alongside any tools wired in `agent.go`.
+- `harnest serve . --reload` starts the agent locally with the visual Studio playground.
 
 ## Choose how the agent works
 
 | You want | Use |
 |---|---|
-| The model to decide what to do next | `Agent`, as above |
-| Your code to decide the order of steps | [A graph](/harnest/build/agents/graphs) |
-| A specialist for part of the job | [A SubAgent](/harnest/build/subagents) |
-| Validated data back instead of free text | [Structured output](/harnest/build/agents/structured-output) |
-| Runs that continue after a crash | [A durable agent](/harnest/runtime/durable-execution) |
-| To keep an agent you already built in ADK or LangGraph | [Advanced mode](#advanced-target) |
+| The model to choose what happens next | `config.yaml` or `harnest.NewAgent` |
+| Your code to control step order and branching | [A graph](/harnest/build/agents/graphs) (`harnest.NewGraph`) |
+| A specialist for part of the job | [A SubAgent](/harnest/build/subagents) (`harnest.SubAgent`) |
+| Validated JSON back instead of free text | [Structured output](/harnest/build/agents/structured-output) |
+| Runs that recover after a crash | [Durable execution](/harnest/runtime/durable-execution) (`harnest.NewDurableAgent`) |
+| To run Harnest inside your own Go service | [Embedded agents](/harnest/build/embedded-agents) |
+| To add governance to an existing Python ADK or LangGraph app | [ADK and LangGraph governance](/harnest/runtime/adk-and-langgraph) |
 
-Start with one `Agent`. Add a graph or SubAgents when one prompt has too many jobs to do well.
+Start with a single agent. Add a graph or SubAgents when one prompt is juggling too many distinct responsibilities.
 
 ## Decide how much the agent remembers
 
-By default, the model sees the earlier messages of the conversation. That is right for chat. Set `history="turn"` when each request stands alone, such as classifying a ticket. The agent then sees only the current message, which is cheaper and avoids confusion from earlier turns.
+By default, the model sees earlier messages from the same session (`harnest.HistorySession`). Set `History: harnest.HistoryTurn` for stateless single-request tasks such as ticket classification, where prior turns add cost and noise. Use `harnest.HistoryNone` when you want zero retained history.
 
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-root_agent = Agent(
-    name="classifier",
-    model=LiteLLMModel.from_openai_environment(),
-    history="turn",
-)
+```go agent.go
+root := harnest.NewAgent(harnest.AgentConfig{
+	Name:    "classifier",
+	Model:   harnest.FromOpenAIEnvironment(),
+	History: harnest.HistoryTurn,
+})
 ```
 
-To remember facts *across* conversations, use [long-term memory](/harnest/runtime/long-term-memory). To limit how many tokens an agent uses, see [Token utilisation](/harnest/build/models-and-libraries/token-utilisation).
-
-## Advanced target
-
-In advanced mode you build the agent with ADK or LangGraph yourself, then wrap it. Harnest still provides the server, sessions, authentication, and tests. Your code controls routing, state, and which tools the agent has, so Harnest does not discover the `tools/` folder for you.
-
-<CodeGroup>
-
-```python agent.py
-from harnest.agent import Agent
-from harnest.lib.workflow import compiled_graph
-
-root_agent = Agent.advanced(target=compiled_graph, name="support")
-```
-
-```python Recoverable agent.py
-from harnest import durable
-from harnest.lib.workflow import compiled_graph
-
-root_agent = durable.Agent.advanced(target=compiled_graph, name="support")
-```
-
-</CodeGroup>
-
-Check the [framework storage requirements](/harnest/runtime/checkpoints#configure-advanced-framework-ownership) before you rely on recovery in advanced mode.
+To remember facts across conversations, use [long-term memory](/harnest/runtime/long-term-memory). To cap token budgets and enable automatic history compaction, see [Token utilisation](/harnest/build/models-and-libraries/token-utilisation).
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Add tools" icon="wrench" href="/harnest/build/agent-tools">
-    Let the agent read data and take action.
+    Let the agent read data and take action in Go, TypeScript, Python, or WASM.
   </Card>
   <Card title="Configure a model" icon="microchip" href="/harnest/build/models-and-libraries/configure-a-model">
-    Connect any OpenAI-compatible model or another provider.
+    Connect OpenAI-compatible endpoints, Bedrock, Vertex, Azure, or custom providers.
   </Card>
   <Card title="Graphs" icon="diagram-project" href="/harnest/build/agents/graphs">
-    Run steps in an order you control.
+    Coordinate steps deterministically with nodes, routes, and joins.
   </Card>
-  <Card title="Agent API" icon="code" href="/harnest/reference/api/agent#agent">
-    Every option of `Agent`.
+  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk">
+    Full reference for `AgentConfig`, `NewGraph`, models, tools, and stores.
   </Card>
 </CardGroup>

@@ -1,77 +1,55 @@
 ---
 icon: "code-branch"
-title: "SubAgents on ADK and LangGraph"
-sidebarTitle: "ADK and LangGraph"
-description: "How each framework hands work to a SubAgent, and how to write one that works on both."
+title: "SubAgent routing behavior"
+sidebarTitle: "Routing behavior"
+description: "Choose between model-delegated SubAgents and deterministic graph routing."
 ---
 
-The files are the same on both frameworks. What differs is who decides when a SubAgent is used.
+Harnest runs SubAgents on its native Go turn-loop runtime in two ways:
 
-| | ADK | LangGraph |
+| Pattern | Who chooses the SubAgent | When to use it |
 |---|---|---|
-| SubAgents in `subagents/` | The main agent chooses one by its `description` | You must connect them in a [graph](/harnest/build/agents/graphs) |
-| SubAgents under SubAgents | Yes, in folders | No. Put all agents in the main graph |
-| [SubAgents started from code](/harnest/build/subagents/runtime-subagents) | Yes | Yes |
+| `Subagents` on `harnest.NewAgent` (or `subagents/` folder) | The main agent delegates using each SubAgent's `Description` | Open-ended conversations where the model should pick the right specialist |
+| `harnest.NewGraph` with SubAgent nodes and `harnest.Edge` routes | Your code or a typed decision | Predictable workflows with fixed routing rules |
 
-If a LangGraph project has an `Agent` in `agent.py` and files in `subagents/`, compiling fails and says so. Harnest does not ignore the files, because you would wonder why your specialist never answers.
+## Deterministic routing with a graph
 
-## Write it for both
+```go agent.go
+billing := harnest.SubAgent(harnest.AgentConfig{
+	Name:        "billing",
+	Model:       harnest.FromOpenAIEnvironment(),
+	Description: "Answers questions about invoices and refunds.",
+	Instruction: "You handle questions about money. Always state the currency.",
+})
 
-A graph works on both frameworks, and you can see exactly who gets which question:
+general := harnest.SubAgent(harnest.AgentConfig{
+	Name:        "general",
+	Model:       harnest.FromOpenAIEnvironment(),
+	Description: "Answers general questions about the shop.",
+	Instruction: "Answer briefly and clearly.",
+})
 
-<CodeGroup>
-
-```python agent.py
-from harnest.graph import START, Edge, Event, Graph
-
-
-def choose(request: str) -> Event:
-    money = any(word in request.lower() for word in ("invoice", "refund", "charge"))
-    return Event(output=request, route="billing" if money else "general")
-
-
-def general(request: str) -> Event:
-    return Event(message="A colleague will help you with that.")
-
-
-root_agent = Graph(
-    name="support",
-    nodes={"choose": choose, "billing": "billing", "general": general},
-    edges=(
-        Edge(START, "choose"),
-        Edge("choose", "billing", route="billing"),
-        Edge("choose", "general", route="general"),
-    ),
-)
+root := harnest.NewGraph(harnest.GraphConfig{
+	Name: "support",
+	Nodes: map[string]any{
+		"classifier": classifierAgent,
+		"billing":    billing,
+		"general":    general,
+	},
+	Edges: []harnest.GraphEdge{
+		harnest.Edge(harnest.START, "classifier"),
+		harnest.Edge("classifier", "billing", "billing"),
+		harnest.Edge("classifier", "general", "general"),
+		harnest.Edge("billing", harnest.END),
+		harnest.Edge("general", harnest.END),
+	},
+})
 ```
 
-```python subagents/billing.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
+To classify deterministically with fixed allowed labels, combine graph routing with [typed decisions](/harnest/build/models-and-libraries/typed-decisions).
 
-billing = Agent(
-    name="billing",
-    model=LiteLLMModel.from_openai_environment(),
-    description="Answers questions about invoices and refunds.",
-    instruction="You handle questions about money. Always say the currency.",
-)
-```
+## Using existing Python ADK or LangGraph apps
 
-</CodeGroup>
+If you already maintain a Python ADK or LangGraph agent outside Harnest, see [ADK and LangGraph governance](/harnest/runtime/adk-and-langgraph) for in-app governance (`harnest.adk.govern` and `harnest.langgraph.govern`).
 
-`"billing"` in `nodes` is the name of the SubAgent. To let a model choose instead of a list of words, use a [typed decision](/harnest/build/models-and-libraries/typed-decisions).
-
-## Use an agent you already have
-
-If you have an agent written directly for ADK or LangGraph, wrap it and use it as a SubAgent or as a step in a graph:
-
-```python subagents/legacy.py
-from harnest.agent import Agent
-from harnest.lib.legacy_agent import build_agent
-
-legacy = Agent.advanced(build_agent(), name="legacy")
-```
-
-It keeps its own tools and settings. Harnest does not add any to it. On ADK, it must be an agent (`BaseAgent`) and not an `App`, and its name must be the same as the wrapper's. An agent like this works only on its own framework. See [`Agent.advanced`](/harnest/reference/api/agent#agent-advanced).
-
-For all other differences, see [ADK and LangGraph](/harnest/runtime/adk-and-langgraph).
+See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SubAgent`, `NewRemoteAgent`, and `NewGraph`.

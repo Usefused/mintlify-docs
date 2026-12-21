@@ -2,93 +2,107 @@
 icon: "user-check"
 title: "Require human approval"
 sidebarTitle: "Approvals"
-description: "Ask a person before a tool runs, every time or only when it is risky."
+description: "Pause before a tool runs so a person can approve or deny the exact action."
 ---
 
-An approval stops the agent before your code does something you cannot easily undo. You choose the question. The person sees it, and the code runs only if they agree.
+An approval pauses the agent before an irreversible action runs. You write the prompt shown to the reviewer, and the tool executes only if they approve.
 
-There are two ways to ask. Use the decorator when every call needs approval. Use the block when your code has to look first.
+Attach approval directly on the tool definition across Go, TypeScript, and Python units:
 
-<Tabs>
-  <Tab title="Ask every time">
-    Put [`@require_human_approval`](/harnest/reference/api/agent-approval#require_human_approval) directly under `@tool`. You can use the tool's arguments in the message.
+<CodeGroup>
 
-    ```python tools/delete_customer.py
-    from harnest.agent import tool
-    from harnest.agent.approval import require_human_approval
-    from harnest.lib.customers import delete
+```go tools/close_account.go (native Go)
+package tools
 
-    @tool
-    @require_human_approval(message="Delete customer {customer_id}?", timeout_seconds=600)
-    async def delete_customer(customer_id: str) -> dict:
-        """Delete a customer account when the customer asks to close it."""
-        await delete(customer_id)
-        return {"deleted": customer_id}
-    ```
-  </Tab>
-  <Tab title="Ask only when needed">
-    Wrap the risky part in [`request_human_approval(...)`](/harnest/reference/api/agent-approval#request_human_approval). Code before the block runs without asking. Code inside it runs only after approval.
+import "github.com/usefused/harnest/sdk/go/harnest"
 
-    ```python tools/refund_order.py
-    from harnest.agent import tool
-    from harnest.agent.approval import request_human_approval
-    from harnest.lib.payments import refund
+type CloseAccountInput struct {
+	AccountID string `json:"account_id" desc:"Account identifier to close."`
+}
 
-    @tool
-    async def refund_order(order_id: str, amount: float) -> dict:
-        """Refund part or all of an order."""
-        if amount <= 50:
-            return await refund(order_id, amount)
+// Close an account when the customer asks for it.
+var CloseAccount = harnest.NewTool(func(ctx *harnest.Ctx, in CloseAccountInput) (any, error) {
+	return map[string]string{"closed": in.AccountID}, nil
+}).
+	Approval("Close account {account_id}?").
+	ApprovalTimeout(600).
+	OnDeny("tell_model")
+```
 
-        async with request_human_approval(
-            action="payments.refund",
-            message=f"Refund {amount:.2f} for order {order_id}?",
-            arguments={"order_id": order_id, "amount": amount},
-        ):
-            return await refund(order_id, amount)
-    ```
-  </Tab>
-</Tabs>
+```go tools/close_account.go (unit SDK)
+package tools
 
-Write the message for someone who has not read the conversation. "Refund 120.00 for order A-100?" is easy to judge. "Approve tool call?" is not.
+import "github.com/usefused/harnest/sdk/go/unit"
+
+type CloseAccountInput struct {
+	AccountID string `json:"account_id" desc:"Account identifier to close."`
+}
+
+// Close an account when the customer asks for it.
+var CloseAccount = unit.Tool(func(ctx *unit.Ctx, in CloseAccountInput) (any, error) {
+	return map[string]string{"closed": in.AccountID}, nil
+}).
+	Approval("Close account {account_id}?").
+	EndRunOnDeny()
+```
+
+```typescript tools/close_account.ts
+import { s, tool } from "@harnest/unit";
+
+export default tool({
+  description: "Close an account when the customer asks for it.",
+  input: { account_id: s.string() },
+  approval: "Close account {account_id}?",
+  onDeny: "end_run",
+  async run(_ctx, input) {
+    return { closed: input.account_id };
+  },
+});
+```
+
+```python tools/close_account.py
+from unit import tool
+
+
+@tool(
+    description="Close an account when the customer asks for it.",
+    approval="Close account {account_id}?",
+    on_deny="end_run",
+)
+def close_account(account_id: str) -> dict:
+    return {"closed": account_id}
+```
+
+</CodeGroup>
+
+Write approval messages for someone who has not read the conversation. `"Close account acc_123?"` gives enough context to decide; `"Approve tool call?"` does not.
 
 ## What an approval covers
 
-An approval is tied to one user, one conversation, one run, and one exact set of arguments. Harnest keeps a hash of the arguments. If the model tries the same tool again with another amount, the old approval does not count and Harnest asks again.
+Approvals are bound to one user, one session, one run, and a hash of the exact arguments. If the model retries the same tool with different arguments, Harnest requires a new approval.
 
-For `request_human_approval`, you decide what goes into `arguments`. Include everything that changes what the person is agreeing to. Leave out secrets. The values are hashed, not stored in the audit log, but the message is shown to the approver. See [approval request inputs](/harnest/reference/api/agent-approval#approval-request-inputs).
+## What happens after the decision
 
-## What happens next
-
-| The person | Result |
+| Decision | Result |
 |---|---|
-| Approves | The protected code runs, and the agent continues |
-| Denies | The code does not run. The run ends, and the reply to your app is `{"id": "approval_...", "status": "denied"}` |
-| Does not answer in time | The code does not run, and the run ends. The default limit is 15 minutes |
+| **Approve** | The tool runs and the turn continues |
+| **Deny (`"tell_model"`)** | The tool does not run; the model is informed and explains the outcome to the user |
+| **Deny (`"end_run"` / `.EndRunOnDeny()`)** | The tool does not run; the run ends immediately with status `denied` |
+| **Timeout** | The tool does not run and the run ends (default is 15 minutes; override with `.ApprovalTimeout(seconds)`) |
 
-A denial stops the whole run, so your app should tell the user what happened. They can send a new message to continue the conversation.
+## Approval modifiers in Go
 
-If a tool has several blocks, each one asks separately.
+On any `*harnest.ToolDef` (created via `harnest.Tool`, `harnest.NewTool`, or `harnest.ClientTool`):
 
-<Warning>
-  A run that resumes after a restart can start the tool again from the top, so code before the block may run twice. Make earlier writes safe to repeat, or record them with [`durable.step`](/harnest/runtime/durable-execution/steps-and-signals).
-</Warning>
+- `.Approval(prompt)` — template string interpolated with tool arguments.
+- `.ApprovalTimeout(seconds)` — expiration window for waiting on a reviewer.
+- `.OnDeny("tell_model" | "end_run")` — choose whether the model responds or the run stops.
+- `.EndRunOnDeny()` — shorthand for `.OnDeny("end_run")`.
 
-## Approve remote tools
+## Approve MCP tools
 
-You can protect tools on an MCP server in the same way. Put the decorator on the `client()` function. Add `tools` to cover only some of them.
+You can also require human approval on specific remote tools exposed by an MCP server. See [MCP permissions](/harnest/build/mcp-client/permissions) and [Respond from your app](/harnest/runtime/serving/approvals-and-client-tools#decide-an-approval).
 
-```python mcp/catalog.py
-import os
-
-from harnest.agent.approval import require_human_approval
-from harnest.mcp import MCPClient
-
-@require_human_approval(message="Change the catalog?", tools=["update_product"])
-def client():
-    return MCPClient.streamable_http(os.environ["CATALOG_MCP_URL"])
-```
-
-## Show the question in your app
-
-The playground shows approve and deny buttons for you. In your own app, read `requiredAction` from the response and [send the decision back](/harnest/runtime/serving/approvals-and-client-tools#decide-an-approval).
+<Note>
+  For adding Harnest approvals to an existing Python ADK or LangGraph app, see [ADK and LangGraph governance](/harnest/runtime/adk-and-langgraph).
+</Note>

@@ -5,107 +5,64 @@ sidebarTitle: "Threadify"
 description: "Record what the agent did for each customer, without sending the conversation itself."
 ---
 
-Ordinary telemetry is for engineers. It has every model call, every token count, and often pieces of the conversation. A support manager wants something else: for this customer, did the agent look up the order, and did the refund go through?
+Standard telemetry is built for engineers: it tracks model calls, token usage, and latency. A support manager often wants a different view—for each customer session, did the agent look up the order and approve the refund?
 
-This setup sends only that to [Threadify](https://threadify.dev). Each session becomes a thread, and the outcome of the tools you choose becomes a step on it. Prompts, answers, and tool arguments stay out.
+By forwarding only selected session and tool outcomes to [Threadify](https://threadify.dev), each session becomes a business thread while prompts, replies, and tool arguments remain private. Your existing [OTLP telemetry](/harnest/runtime/telemetry) keeps working unchanged.
 
-Your other [telemetry destinations](/harnest/runtime/telemetry) are not affected. They still receive everything.
+## Wire Threadify hooks in Go
 
-## Set it up
+Use a `harnest.SpanExporter` paired with lifecycle hooks (`OnSessionCreated`, `BeforeAgent`, `AfterTool`, and `OnToolError`) to emit only allowlisted tool outcomes and safe attributes:
 
-First [install the Threadify extension](/harnest/build/extensions/official/threadify#install-it) and set its two environment variables. Then add this file:
+```go lifecycle/threadify.go
+package lifecycle
 
-```python lifecycle/telemetry.py
-from harnest import lifecycle
-from harnest.extensions.threadify import BusinessFilter, ThreadifyTelemetry, threadify
+import (
+	"context"
+	"log"
 
-business = ThreadifyTelemetry(
-    service_name="support-agent",
-    business_tools=("lookup_order", "issue_refund"),
-    filter=BusinessFilter(attributes=("order.id", "ticket.category")),
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
-threadify.telemetry = business
 
+func RegisterThreadifyHooks(reg *harnest.Registry) {
+	allowedTools := map[string]bool{
+		"lookup_order": true,
+		"issue_refund": true,
+	}
 
-@lifecycle.telemetry_exporter
-def telemetry():
-    return business.telemetry_exporter()
+	reg.OnSessionCreated(func(_ context.Context, req *harnest.SessionCreateHookRequest) error {
+		log.Printf("threadify.session_created session=%s", req.SessionID)
+		return nil
+	})
 
+	reg.AfterTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		if allowedTools[tc.ToolName] {
+			log.Printf("threadify.tool_completed session=%s tool=%s", tc.SessionID, tc.ToolName)
+		}
+		return nil
+	})
 
-@lifecycle.session.created
-async def session_created(info, session):
-    await business.session_created(info, session)
-
-
-@lifecycle.agent.before
-async def invocation(active, request):
-    return await business.before_invocation(active, request)
-
-
-@lifecycle.http.scope
-def request_scope(active, request):
-    return business.request_scope(active, request)
-
-
-@lifecycle.http.after
-def response(active, head):
-    return business.after_http(active, head)
-
-
-@lifecycle.tool.after
-def tool_completed(active, result):
-    return business.tool_completed(active, result)
-
-
-@lifecycle.tool.on_error
-def tool_failed(active, error):
-    business.tool_failed(active, error)
+	reg.OnToolError(func(_ context.Context, tc *harnest.ToolHookContext, err error) error {
+		if allowedTools[tc.ToolName] {
+			log.Printf("threadify.tool_failed session=%s tool=%s", tc.SessionID, tc.ToolName)
+		}
+		return nil
+	})
+}
 ```
 
-Change the two lists and keep the rest:
+Replace the `log.Printf` calls with your Threadify exporter or OTLP collector call carrying `threadify.thread_id`.
 
-- `business_tools` names the tools whose outcome you want to record. Other tools are not sent.
-- `attributes` names the details that may be sent, such as an order number. Write full names. Patterns such as `order.*` are refused.
+## What to send vs. keep out
 
-The hooks connect each request to the right thread and report how it ended.
-
-## What is sent
-
-| Sent | Not sent |
+| Send | Do not send |
 |---|---|
-| Whether each request succeeded, and how long it took | Prompts and answers |
-| The outcome of the tools you listed | Tool arguments, tool results, and all other tools |
-| [Decisions](/harnest/build/models-and-libraries/typed-decisions): name, version, result, and time | What the decision was based on |
-| The attributes you listed, up to 256 characters each | User IDs, web addresses, headers, and error messages |
-
-Details from the model framework, with names that start with `gen_ai.`, `llm.`, or `exception.`, are never sent, even if you list them.
-
-## Record your own step
-
-To record something that is not a whole tool, wrap it in a step:
-
-```python tools/issue_refund.py
-from harnest.agent import tool
-from harnest.extensions.threadify import threadify
-from harnest.lib.orders import record_approval
-
-
-@tool
-async def issue_refund(order_id: str) -> str:
-    """Refund an order."""
-    with threadify.telemetry.step("refund_approved", attributes={"order.id": order_id}):
-        await record_approval(order_id)
-    return "Refund approved"
-```
-
-Use a fixed name for the step and put what varies in the attributes.
+| Whether each request succeeded and how long it took | Prompts and assistant replies |
+| Outcomes for explicitly allowlisted business tools | Raw tool arguments, results, or unlisted tools |
+| Allowlisted scalar attributes (for example `order.id`, up to 256 chars) | User IDs, tokens, headers, or `gen_ai.*` / `llm.*` attributes |
 
 ## What to know before production
 
-- **The connection must work at startup.** If the key is missing or Threadify cannot be reached, the server does not start. Later problems do not stop the agent, but steps may be lost. Do not use this as your only audit record.
-- **One worker should handle a new session.** Send the first requests of a session to the same server. Two servers that create a thread at the same moment can create two.
-- **There is a limit of 10,000 sessions** for each running server. After that, new sessions are not recorded.
-
-To send through an OpenTelemetry collector, pass `otlp_endpoint` and `otlp_headers` to `ThreadifyTelemetry`. The collector must keep the `threadify.thread_id` attribute.
-
-See [`ThreadifyTelemetry`](/harnest/reference/api/extensions-threadify) for all settings.
+- Validate credentials and collector reachability at startup so missing configuration fails fast.
+- Route the initial requests of a session to the same replica when creating external thread records to avoid duplicates.
+- Do not treat business telemetry as your sole compliance audit log—dropped spans should never block agent responses.
+- See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SpanExporter` and lifecycle hook contexts.

@@ -5,96 +5,79 @@ sidebarTitle: "Overview"
 description: "Let people rate answers, and use what they tell you."
 ---
 
-Scores and metrics tell you whether an agent follows your rules. Only the people who use it can tell you whether an answer helped. Harnest can ask for a rating after each answer, with an optional reason and comment, and gives you an inbox to review them.
+Scores and metrics tell you whether an agent follows your rules. Only the people who use it can tell you whether an answer helped. Harnest can collect a rating after each reply, with an optional reason and comment, and gives you a review inbox to turn bad answers into evaluations.
 
-You already have it. Run `harnest serve .`, ask the agent something in the playground, and use the thumbs below the answer. Select the same thumb again to take the vote back.
+Run `harnest serve .`, send a message in Studio, and click the thumbs below the answer. Clicking the same thumb again withdraws the vote.
 
-## Set up feedback for production
+## Configure feedback in Go
 
-Two files are enough: one describes the form, and one says where votes are kept.
+Call `harnest.ConfigureFeedback` with a `harnest.FeedbackConfig` and `harnest.FeedbackForm` to enable feedback collection, customize reason choices, and set a retention TTL:
 
-<CodeGroup>
+```go lifecycle/feedback.go
+package lifecycle
 
-```python lifecycle/feedback.py
-from harnest import lifecycle
-from harnest.feedback import Feedback, Reason
+import "github.com/usefused/harnest/sdk/go/harnest"
 
-@lifecycle.feedback.configure
-def feedback() -> Feedback:
-    return Feedback(
-        store="votes",
-        prompt="Did this resolve your issue?",
-        positive_label="Yes",
-        negative_label="No",
-        positive_reasons=(),
-        negative_reasons=(
-            Reason("inaccurate", "The answer was incorrect"),
-            Reason("incomplete", "I still need help"),
-        ),
-        require_reason_on_negative=True,
-        allow_comments=True,
-        max_comment_length=500,
-    )
+func RegisterFeedback(reg *harnest.Registry) {
+	reg.ConfigureFeedback(harnest.FeedbackConfig{
+		Enabled:    true,
+		TTLSeconds: 30 * 24 * 3600,
+		Form: map[string]any{
+			"prompt":           "Did this resolve your issue?",
+			"positiveLabel":    "Yes",
+			"negativeLabel":    "No",
+			"allowComment":     true,
+			"maxCommentLength": 500,
+			"requireReasonOn":  []string{"down"},
+			"reasons": []harnest.FeedbackReason{
+				{Code: "inaccurate", Label: "The answer was incorrect"},
+				{Code: "incomplete", Label: "I still need help"},
+			},
+		},
+	})
+}
 ```
 
-```python lifecycle/votes.py
-import os
+Enable the feedback HTTP surface in `config.yaml` (or `ServerConfig.Feedback = true` in Go):
 
-from harnest import lifecycle
-from harnest.feedback import PostgresFeedbackStore
-
-@lifecycle.storage.custom("votes")
-def votes() -> PostgresFeedbackStore:
-    return PostgresFeedbackStore(os.environ["FEEDBACK_DATABASE_URL"])
+```yaml config.yaml
+server:
+  feedback: true
 ```
 
-```python One server: lifecycle/votes.py
-from harnest import lifecycle
-from harnest.feedback import SQLiteFeedbackStore
-
-@lifecycle.storage.custom("votes")
-def votes() -> SQLiteFeedbackStore:
-    return SQLiteFeedbackStore("/var/lib/support/feedback.sqlite3")
-```
-
-</CodeGroup>
-
-`store="votes"` must match the name in `@lifecycle.storage.custom("votes")`.
-
-You also need [authentication](/harnest/runtime/authentication-and-credentials) in production. Harnest uses it to make sure people can only rate their own answers.
+You also need [authentication](/harnest/runtime/authentication-and-credentials) in production so callers can only rate their own answers.
 
 ## Design the form
 
-Ask for a reason only when the answer was bad. A reason is what makes a vote useful: "incomplete" tells you where to look, while a thumb down alone does not. Keep the list short, and change the labels, not the codes, so old and new votes stay comparable.
+Ask for a reason only on negative ratings (`down`). A reason makes a vote actionable: `"incomplete"` tells you where to look, while a bare thumbs-down does not. Keep the list short, and change labels rather than codes so historical votes stay comparable.
 
-Comments and suggested corrections are off by default, because people may type personal information. Turn them on with `allow_comments` and `allow_corrections`. See [every `Feedback` option](/harnest/reference/api/feedback#feedback).
+## Store feedback durably
 
-To switch feedback off, set `enabled=False`. To hide it in the playground but keep the API, set `playground=False`.
+In local development, Harnest stores feedback with your local runtime defaults. For production backends, implement `harnest.DurableFeedbackStore` (`Save` and `Query`) and optionally `harnest.FeedbackOutbox` (`Enqueue` and `Drain`) for asynchronous export:
 
-## What Harnest keeps
-
-Harnest saves the vote, the reason, any comment, and a reference to the answer. It does not copy the question or the answer. Votes are deleted 30 days after the answer. Change this with `retention_days`.
-
-| Where you run | Default storage |
+| Go type in `sdk/go/harnest` | Purpose |
 |---|---|
-| `harnest serve` on your machine | A SQLite file in `~/.harnest/feedback/` |
-| Production | None. You must set `store` |
+| `FeedbackConfig` | Enables collection, sets `TTLSeconds`, and defines form metadata. |
+| `FeedbackForm` / `FeedbackReason` | Structured form schema (`Title`, `AllowComment`, `RequireReasonOn`, `Reasons`). |
+| `FeedbackRecord` | Stored vote (`ID`, `ResponseID`, `SessionID`, `UserID`, `Vote`, `Reason`, `Comment`, `Metadata`, `CreatedAt`). |
+| `DurableFeedbackStore` | Persists and queries votes with datastore-side filtering (`FeedbackQuery`). |
+| `FeedbackOutbox` | Buffers votes for reliable downstream delivery. |
 
-PostgreSQL tables are created on first start. If your database role may not create tables, let an administrator create them, then set `setup_schema=False`.
+See the [Go SDK reference](/harnest/reference/api/go-sdk) for the complete feedback types.
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Review feedback" icon="inbox" href="/harnest/runtime/user-feedback/review">
-    Read votes and turn bad answers into tests.
+    Read votes and turn bad answers into evaluations.
   </Card>
   <Card title="Add it to your app" icon="display" href="/harnest/runtime/user-feedback/client">
-    Show the form in your own interface.
+    Render the form and submit votes from your own UI.
   </Card>
   <Card title="React to votes" icon="bolt" href="/harnest/runtime/user-feedback/hooks">
-    Check votes, or open a ticket after a bad one.
+    Validate votes or notify downstream systems.
   </Card>
-  <Card title="Feedback API" icon="code" href="/harnest/reference/api/feedback">
-    Classes, stores, and hooks.
+  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk">
+    Feedback config, records, stores, and hook signatures.
   </Card>
 </CardGroup>

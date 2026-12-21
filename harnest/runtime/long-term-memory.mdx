@@ -5,185 +5,180 @@ sidebarTitle: "Long-term memory"
 description: "Remember facts about a user in every later conversation."
 ---
 
-A conversation ends, but some things are worth keeping: the customer wants answers in French, or prefers short reports. Long-term memory saves small facts about a user, and your tools can read them in every later conversation.
+A conversation ends, but some facts are worth keeping: a customer prefers French replies or concise tables. Long-term memory stores scoped key-value facts about a user so your tools can read them in every later conversation.
 
-Harnest never saves a memory by itself. It does not read along and guess what might be important. Your tool decides. So you always know what is stored, and you can show it or delete it when a user asks.
+Harnest never saves a memory automatically. Your tool decides what to store, which keeps stored data transparent and easy to show or delete when a user asks.
 
-If something matters only in this conversation, use [session data](/harnest/runtime/session-storage#store-session-scoped-data).
+If a fact matters only in the current conversation, use [session data](/harnest/runtime/session-storage#store-session-scoped-data).
 
-## Example
+## Store, search, and read memories
+
+Use `ctx.memory` inside any unit tool (`@harnest/unit`, Python `unit`, or Go `unit.Ctx`) and register a `harnest.MemoryStore` backend in Go for persistence across restarts:
 
 <CodeGroup>
 
+```typescript tools/remember.ts
+import { s, tool } from "@harnest/unit";
+
+export default tool({
+  description: "Remember something about the user when they ask you to.",
+  input: {
+    topic: s.string().describe("Short key such as 'language' or 'report_style'."),
+    fact: s.string().describe("Fact to remember in one sentence."),
+  },
+  async run(ctx, { topic, fact }) {
+    const scope = `user:${ctx.principal ?? "anonymous"}`;
+    await ctx.memory.store(scope, topic, fact);
+    return "I will remember that.";
+  },
+});
+```
+
+```typescript tools/recall.ts
+import { s, tool } from "@harnest/unit";
+
+export default tool({
+  description: "Get facts saved for the user, optionally filtered by key prefix.",
+  input: {
+    prefix: s.string().optional().describe("Optional key prefix filter."),
+  },
+  async run(ctx, { prefix }) {
+    const scope = `user:${ctx.principal ?? "anonymous"}`;
+    const items = await ctx.memory.search<Record<string, unknown>>(scope, prefix ?? "", 50);
+    return Object.entries(items).map(([key, value]) => `${key}: ${String(value)}`);
+  },
+});
+```
+
 ```python tools/remember.py
-from harnest import context
-from harnest.agent import tool
+from unit import UnitContext, tool
 
 
-@tool
-async def remember(topic: str, fact: str) -> str:
-    """Remember something about the user. Use it only when they ask you to.
-
-    Args:
-        topic: One or two words, such as "language" or "report style".
-        fact: What to remember, in one sentence.
-    """
-    await context.memory.put(key=topic, content=fact)
+@tool(description="Remember something about the user when they ask you to.")
+async def remember(ctx: UnitContext, topic: str, fact: str) -> str:
+    scope = f"user:{ctx.principal or 'anonymous'}"
+    await ctx.memory.store(scope, topic, fact)
     return "I will remember that."
 ```
 
-```python tools/recall.py
-from harnest import context
-from harnest.agent import tool
+```go lifecycle/memory.go
+package lifecycle
 
+import (
+	"context"
+	"strings"
+	"sync"
 
-@tool
-async def recall() -> list[str]:
-    """Get everything that the user asked you to remember."""
-    page = await context.memory.list(limit=50)
-    return [f"{record.key}: {record.content}" for record in page.items]
-```
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-```python tools/forget.py
-from harnest import context
-from harnest.agent import tool
+type MapMemoryStore struct {
+	mu   sync.RWMutex
+	data map[string]map[string]any
+}
 
+func NewMapMemoryStore() *MapMemoryStore {
+	return &MapMemoryStore{data: map[string]map[string]any{}}
+}
 
-@tool
-async def forget(topic: str) -> str:
-    """Forget something about the user."""
-    deleted = await context.memory.delete(topic)
-    return "Forgotten." if deleted else "I had nothing about that."
-```
+func (m *MapMemoryStore) Put(_ context.Context, scope, key string, value any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.data[scope] == nil {
+		m.data[scope] = map[string]any{}
+	}
+	m.data[scope][key] = value
+	return nil
+}
 
-```python lifecycle/memory.py
-import os
+func (m *MapMemoryStore) Get(_ context.Context, scope, key string) (any, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	val, ok := m.data[scope][key]
+	return val, ok, nil
+}
 
-from harnest import lifecycle
-from harnest_postgres import PostgresMemoryStore
+func (m *MapMemoryStore) Search(_ context.Context, scope, prefix string, limit int) (map[string]any, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := map[string]any{}
+	for k, v := range m.data[scope] {
+		if strings.HasPrefix(k, prefix) {
+			out[k] = v
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
 
+func (m *MapMemoryStore) Delete(_ context.Context, scope, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data[scope], key)
+	return nil
+}
 
-@lifecycle.storage.memory
-def memory() -> PostgresMemoryStore:
-    return PostgresMemoryStore(os.environ["DATABASE_URL"])
+func RegisterMemory(reg *harnest.Registry) {
+	reg.RegisterMemoryStore(NewMapMemoryStore())
+}
 ```
 
 </CodeGroup>
 
-`put` with a key that exists already replaces the old fact. Saving "language: French" today and "language: German" tomorrow leaves only German.
+Writing to a key that already exists replaces the previous value. Saving `"language": "French"` today and `"language": "German"` tomorrow leaves only `"German"`.
 
-Each memory belongs to the signed-in user and to this agent. Without [sign-in](/harnest/runtime/authentication-and-credentials), all callers are the same anonymous user and share their memories. So set up sign-in first.
+Always scope keys by the signed-in principal (for example `user:<principal>`). Without [sign-in](/harnest/runtime/authentication-and-credentials), all callers share the anonymous scope, so set up authentication before storing user-specific memories.
 
-## Use memories without asking for them
+## Inject memories before a model call
 
-In the example, the model must decide to call `recall`. To be sure that it knows the user's language, add the memory to the user's message each time the model is called:
+In the example above, the model decides when to call `recall`. To make sure the model always sees a saved preference without an extra tool call, attach it with `AppendDirective` in a Go `BeforeModel` hook:
 
-```python lifecycle/preferences.py
-from dataclasses import replace
+```go lifecycle/preferences.go
+package lifecycle
 
-from harnest import context, lifecycle
+import (
+	"context"
+	"fmt"
 
-
-@lifecycle.model.before
-async def add_language(_context, request):
-    """Tell the model which language the user prefers."""
-    record = await context.memory.get("language")
-    if record is None:
-        return None
-
-    messages = list(request.messages)
-    for index in reversed(range(len(messages))):
-        message = messages[index]
-        if message.role in ("user", "human") and message.text:
-            note = f"(Saved preference, language: {record.content})"
-            messages[index] = replace(message, text=f"{note}\n\n{message.text}")
-            return replace(request, messages=tuple(messages))
-    return None
-```
-
-Only the model sees the note. It is not saved in the conversation. A hook can change messages but not add new ones, which is why the note goes in front of the user's own text.
-
-## Find a memory
-
-```python
-page = await context.memory.search("report", limit=5)
-```
-
-`search` finds memories that contain this text. It does not look for a similar meaning: "report" does not find "summary". Most users have only a few memories, and then `list` is enough: give them all to the model.
-
-Both return a page. If `page.next_cursor` is not `None`, there is more. Pass it as `after=`.
-
-## Choose a store
-
-| Store | Import | Keep in mind |
-|---|---|---|
-| PostgreSQL | `from harnest_postgres import PostgresMemoryStore` | Makes its own table. With `setup_schema=False` you make it yourself |
-| Redis | `from harnest_redis import RedisMemoryStore` | Turn on persistence, and do not let it delete keys when memory is full |
-| In memory | `from harnest.memory import InMemoryStore` | For tests. Gone after a restart |
-
-You do not install these. They come with Harnest.
-
-## Let memories expire
-
-```python
-import time
-
-await context.memory.put(
-    key="holiday",
-    content="Away until the end of the month.",
-    expires_at=time.time() + 30 * 24 * 3600,
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
+
+func RegisterPreferenceHook(reg *harnest.Registry, mem harnest.MemoryStore) {
+	reg.BeforeModel(func(ctx context.Context, mc harnest.ModelContext, req harnest.ModelCallRequest) (harnest.ModelCallRequest, error) {
+		scope := "user:" + mc.UserID()
+		val, found, err := mem.Get(ctx, scope, "language")
+		if err != nil || !found {
+			return req, err
+		}
+		return req.AppendDirective(fmt.Sprintf("The user told us their preferred language is: %v", val)), nil
+	})
+}
 ```
 
-After that time, nobody can read it. It is still in the database until you remove it with [`purge_expired`](/harnest/reference/api/memory#memorystore-purge_expired), for example in a nightly job.
+`AppendDirective` adds the text for that single model call. It is not saved into conversation history, and your agent's base instructions remain unchanged. Because memories come from users, frame them as user preferences rather than system rules.
+
+## The `harnest.MemoryStore` interface
+
+In Go, any backend implementing these four methods can be passed to `harnest.RegisterMemoryStore`:
+
+| Method | Behavior |
+|---|---|
+| `Put(ctx, scope, key, value)` | Inserts or overwrites one JSON-serializable memory entry under `scope` and `key`. |
+| `Get(ctx, scope, key)` | Returns `(value, found, err)` for a single entry. |
+| `Search(ctx, scope, prefix, limit)` | Returns matching entries in `scope` whose keys start with `prefix`, capped at `limit` when positive. |
+| `Delete(ctx, scope, key)` | Removes one entry from `scope`. |
+
+For persistent production memory, back `harnest.MemoryStore` with your database (such as PostgreSQL, SQLite, or Redis) and register its connection pool with `harnest.RegisterResource` so Harnest starts and closes it cleanly.
 
 ## Delete a user's memories
 
-Deleting a conversation does not delete memories. When a user closes their account, delete them from your own code, outside the agent:
-
-```python scripts/delete_user.py
-import asyncio
-import os
-import sys
-
-from harnest_postgres import PostgresMemoryStore
-
-
-async def main(application_id: str, user_id: str) -> None:
-    store = PostgresMemoryStore(os.environ["DATABASE_URL"])
-    await store.start()
-    try:
-        print(await store.delete_user(application_id, user_id), "memories deleted")
-    finally:
-        await store.close()
-
-
-asyncio.run(main(sys.argv[1], sys.argv[2]))
-```
-
-Block the account first, so that nothing new is saved meanwhile. Backups, logs, and old conversations may still contain the facts.
-
-## Two changes at once
-
-If the same user has two conversations open, both may change a memory. To notice this, pass the version that you have read:
-
-```python
-from harnest.memory import MemoryConflictError
-
-record = await context.memory.get("report style")
-try:
-    await context.memory.put(
-        key="report style", content="Short, with a table.", expected_revision=record.revision
-    )
-except MemoryConflictError:
-    ...  # Someone else changed it. Read it again.
-```
-
-If the connection breaks during a write, you get [`MemoryStorageError`](/harnest/reference/api/memory#memorystorageerror). The memory may or may not have been saved. Read it before you try again.
+Deleting a conversation does not delete long-term memories. When a user closes their account, delete their `user:<id>` keys directly in your memory backend (or iterate through keys returned by `Search` and call `Delete`). Block the account first so concurrent requests do not write new facts while deletion runs.
 
 ## Good to know
 
-- `context.memory` works only during a request. Do not keep it in a variable for later.
-- To keep kinds of memories apart, use `context.memory.namespace("preferences")`.
-- When you run [evaluations](/harnest/build/evaluations), use a separate database, so that tests do not change real memories.
-- For another database, write a class with the methods of [`MemoryStore`](/harnest/reference/api/memory#memorystore), and check it with [`MemoryStoreConformanceMixin`](/harnest/reference/api/testing#memorystoreconformancemixin).
+- Prefix search matches key strings (`"report"` matches `"report_style"`, not `"summary"`). Group related keys with prefixes such as `"prefs:language"` and `"prefs:timezone"`.
+- Keep evaluation runs on a separate database or in-memory store so tests do not mutate real user memories.
+- See the [Go SDK reference](/harnest/reference/api/go-sdk) for the full `MemoryStore` and `POST /store/memory/*` bridge contracts.
+- For session-scoped key-value data that expires with a conversation, see [sessions](/harnest/runtime/session-storage#store-session-scoped-data).

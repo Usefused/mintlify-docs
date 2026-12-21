@@ -2,144 +2,112 @@
 icon: "server"
 title: "Write server tools"
 sidebarTitle: "Server tools"
-description: "Describe a tool well, validate its result, and use the current request safely."
+description: "Describe a tool clearly, validate its result, read caller identity, and gate access by permission."
 ---
 
-A server tool is a Python function with the [`@tool`](/harnest/reference/api/agent#tool) decorator. It runs inside the agent server, so it can use your databases, clients, and libraries.
+Server tools run inside your Harnest agent binary (for Go and WASM units) or inside a managed local unit runner (for TypeScript and stdlib Python units). They can query databases, call internal APIs, enforce permissions, and pause for human approval.
 
 ## Describe the tool for the model
 
-The model never sees your code. It sees three things: the function name, the description, and the argument types. The docstring is the description, so use it to say *when* to call the tool, not only what it does.
+The model never sees your implementation. It sees only the tool name, description, and input schema. Explain *when* to call the tool and what each field expects:
+
+<CodeGroup>
+
+```go tools/lookup_order.go
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+type LookupOrderInput struct {
+	OrderID      string `json:"order_id" desc:"Exact order ID provided by the customer, such as A-100."`
+	IncludeItems bool   `json:"include_items,omitempty" desc:"Set true only when the customer asks what they bought."`
+}
+
+// Look up one order when the customer asks about its status or contents.
+// Ask for the order ID if it is missing. Never guess it.
+var LookupOrder = harnest.NewTool(func(ctx *harnest.Ctx, in LookupOrderInput) (any, error) {
+	return map[string]any{
+		"order_id": in.OrderID,
+		"status":   "processing",
+	}, nil
+})
+```
+
+```typescript tools/lookup_order.ts
+import { s, tool } from "@harnest/unit";
+
+export default tool({
+  description:
+    "Look up one order when the customer asks about its status or contents. Ask for the order ID if missing.",
+  input: {
+    order_id: s.string().describe("Exact order ID, such as A-100."),
+    include_items: s.boolean().optional().describe("True only when asked what they bought."),
+  },
+  run(_ctx, input) {
+    return { order_id: input.order_id, status: "processing" };
+  },
+});
+```
 
 ```python tools/lookup_order.py
-from harnest.agent import tool
+from unit import tool
 
-@tool
+
+@tool(description="Look up one order when the customer asks about its status or contents.")
 def lookup_order(order_id: str, include_items: bool = False) -> dict:
-    """Look up one order when the customer asks about its status or contents.
-
-    Ask for the order ID if it is missing. Never guess it.
-
-    Args:
-        order_id: The exact ID the customer gave, such as A-100.
-        include_items: Set to true only when the customer asks what they bought.
-    """
     return {"order_id": order_id, "status": "processing"}
 ```
 
-To keep the docstring for developers, pass the text for the model as `@tool(description="...")`. It replaces the docstring.
+</CodeGroup>
 
 <Tip>
-  If the model calls a tool at the wrong time, change the description first. It fixes the problem more often than changing the agent instructions.
+  If the model calls a tool at the wrong moment, tighten the tool's description and field `desc` tags first. That usually works better than adding more paragraphs to `instructions.md`.
 </Tip>
 
-## Check the result
+## Validate inputs and outputs
 
-Return a dictionary, a list, a string, a number, or a Pydantic model. Add `output_schema` when the result must always have the same shape. Harnest then refuses a result that does not fit, so a change in your data cannot quietly confuse the model.
+Harnest validates tool arguments against your input schema before calling your handler. In Go, chain `.WithOutputSchema(schema)` on a `*harnest.ToolDef` when you want Harnest to reject unexpected output shapes before sending them back to the model.
 
-<CodeGroup>
+Return a short structured error message for recoverable problems (like an unknown order ID) so the model can ask the user to clarify. Return a Go error or raise an exception for true failures.
 
-```python tools/lookup_order.py
-from harnest.agent import tool
-from harnest.models.orders import OrderStatus
+## Read caller identity safely
 
-@tool(output_schema=OrderStatus)
-def lookup_order(order_id: str):
-    """Look up one order when the customer asks about its status."""
-    return {"order_id": order_id, "status": "processing"}
+Never accept a user ID, tenant ID, or bearer token as a model-supplied argument. Read caller identity from the execution context populated by authentication:
+
+```go tools/my_orders.go
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+type EmptyInput struct{}
+
+// List recent orders for the signed-in customer in this conversation.
+var MyOrders = harnest.NewTool(func(ctx *harnest.Ctx, _ EmptyInput) (any, error) {
+	userID := ctx.UserID
+	return map[string]any{"user_id": userID, "orders": []string{"A-100"}}, nil
+})
 ```
-
-```python models/orders.py
-from typing import Literal
-
-from pydantic import BaseModel
-
-class OrderStatus(BaseModel):
-    order_id: str
-    status: Literal["processing", "shipped", "delivered"]
-```
-
-</CodeGroup>
-
-When something goes wrong that the model can fix, such as an unknown ID, return a short error message. The model can then ask the user for a better value. Raise an exception for real failures.
-
-Harnest also checks the arguments. If the model sends one your function does not accept, it gets a message explaining what to change.
-
-## Know who is asking
-
-Never let the model tell you who the user is. Read it from [`context`](/harnest/reference/api/context#agentcontext), which comes from your authentication:
-
-<CodeGroup>
-
-```python tools/my_orders.py
-from harnest import context
-from harnest.agent import tool
-from harnest.lib.catalog import Catalog
-
-@tool
-async def my_orders() -> list[dict]:
-    """List the recent orders of the customer in this conversation."""
-    catalog = context.resource("catalog", Catalog)
-    return await catalog.orders_for(context.user_id)
-```
-
-```python lifecycle/catalog.py
-from harnest import context, lifecycle
-from harnest.lib.catalog import Catalog
-
-@lifecycle.resource
-@context.provider("catalog")
-async def catalog():
-    """Open one client when the server starts, and close it on shutdown."""
-    client = Catalog()
-    try:
-        yield client
-    finally:
-        await client.close()
-```
-
-```python lib/catalog.py
-class Catalog:
-    """Replace this with your own database or API client."""
-
-    async def orders_for(self, user_id: str) -> list[dict]:
-        return [{"order_id": "A-100", "status": "delivered"}]
-
-    async def close(self) -> None:
-        pass
-```
-
-</CodeGroup>
-
-| You need | Use |
-|---|---|
-| The signed-in user | `context.user_id` |
-| The conversation | `context.session_id` |
-| A shared client or pool | [`context.resource("name")`](/harnest/runtime/lifecycle/application-resources) |
-| A token for another service | [`await context.credentials.resolve(...)`](/harnest/runtime/authentication-and-credentials#use-a-credential) |
-| Data saved with this conversation | [`context.session`](/harnest/runtime/session-storage#store-session-scoped-data) |
 
 <Warning>
-  Do not add a token, password, or user ID as a tool argument. The model would see it, and it could be changed by text in the conversation.
+  Do not expose tokens, passwords, or user IDs as tool parameters. Anything in the tool schema can be viewed or influenced by conversation text.
 </Warning>
 
-## Limit who can use a tool
+## Restrict who can call a tool
 
-Add `permission` when only some callers may use a tool. Your application decides which permissions each request has. When a request has an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals), the agent cannot see or call tools outside its permissions, including tools with no permission name.
+Attach a permission string when only certain callers should see or invoke a tool. When a request includes an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals), Harnest hides and blocks tools outside the principal's allowed permissions.
 
-```python tools/refund_order.py
-from harnest.agent import tool
-
-@tool(permission="orders.refund")
-def refund_order(order_id: str) -> dict:
-    """Refund an order when the customer asks for their money back."""
-    return {"order_id": order_id, "refunded": True}
+```go agent.go
+refund := harnest.Tool(
+	"refund_order",
+	"Refund an order when the customer requests their money back.",
+	func(ctx *unit.Ctx, in RefundInput) (any, error) {
+		return map[string]any{"order_id": in.OrderID, "refunded": true}, nil
+	},
+).Permission("orders.refund")
 ```
 
-## Wait for slow work
+## Timeouts and long-running work
 
-If a tool needs more than a few seconds, do not make the user wait on one request. [Queue a task](/harnest/build/queued-tasks) and return its ID, or use a [durable tool](/harnest/runtime/durable-execution) that pauses until the result is ready.
+Set `.Timeout(d)` on a Go `*harnest.ToolDef` to bound execution time. If a job takes more than a few seconds, [queue a background task](/harnest/build/queued-tasks) or mark the tool `.Durable()` so it can pause and resume cleanly across restarts.
 
-## Test it
-
-You can call a decorated tool like any other function, so ordinary unit tests work. See [Testing](/harnest/build/testing-and-compilation#unit-tests).
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Node SDK reference](/harnest/reference/api/node-sdk), and [Python SDK reference](/harnest/reference/api/python-sdk) for every modifier and context helper.

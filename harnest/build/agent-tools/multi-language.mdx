@@ -1,20 +1,41 @@
 ---
-title: "Write tools in Go, JavaScript, or TypeScript"
-sidebarTitle: "Go, JavaScript, TypeScript"
-description: "Use code that your team already has, next to tools in Python."
+title: "Write tools in Go, TypeScript, Python, or WASM"
+sidebarTitle: "Multi-language units"
+description: "Mix native Go units, WASM modules, TypeScript, and stdlib Python units in one Harnest project."
 icon: "code"
-tag: "Beta"
 ---
 
-Your pricing rules are in a Go package, or your team writes TypeScript. You do not have to move that code to Python. Put a `.go`, `.js`, or `.ts` file into `tools/`, and it is a tool like any other. The agent itself stays in Python.
+Your team does not have to rewrite existing code in a single language. Harnest runs folder units in `tools/`, `tasks/`, `cron/`, and `hooks/` across four runtimes, all exposed to the model the same way:
+
+| Language | Package | How it executes |
+|---|---|---|
+| **Go** | `github.com/usefused/harnest/sdk/go/harnest` (native) or `.../sdk/go/unit` (unit protocol) | Compiled directly into your agent binary |
+| **TypeScript / JavaScript** | `@harnest/unit` | Node.js unit runner |
+| **Python** | `unit` (stdlib-only) | Host `python3` with zero virtualenvs or wheels |
+| **WASM** | Any WASI language (Rust, TinyGo, Zig, etc.) | Executed in-process via `wazero` |
 
 ## Example
 
-Choose one language. Each file defines the same tool, `quote_shipping`:
+Each file implements the same `quote_shipping` tool:
 
 <CodeGroup>
 
-```go tools/quote_shipping.go
+```go tools/quote_shipping.go (native Go)
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+type QuoteShippingInput struct {
+	Parcels int `json:"parcels" minimum:"1" desc:"Number of parcels"`
+}
+
+// Quote shipping in pence for a shipment of one or more parcels.
+var QuoteShipping = harnest.NewTool(func(ctx *harnest.Ctx, in QuoteShippingInput) (any, error) {
+	return map[string]int{"total_pence": 500 * in.Parcels}, nil
+})
+```
+
+```go tools/quote_shipping.go (unit SDK)
 package tools
 
 import "github.com/usefused/harnest/sdk/go/unit"
@@ -41,88 +62,79 @@ export default tool({
 });
 ```
 
-```javascript tools/quote_shipping.js
-import { s, tool } from "@harnest/unit";
+```python tools/quote_shipping.py
+from unit import UnitContext, tool
 
-export default tool({
-  description: "Quote shipping in pence for a shipment of one or more parcels.",
-  input: { parcels: s.integer("Number of parcels").min(1) },
-  run(_ctx, input) {
-    return { total_pence: 500 * input.parcels };
-  },
-});
+
+@tool(description="Quote shipping in pence for a shipment of one or more parcels.")
+def quote_shipping(parcels: int, ctx: UnitContext) -> dict:
+    return {"total_pence": 500 * parcels}
 ```
 
 </CodeGroup>
 
-Run `harnest serve .` and ask what shipping costs for three parcels.
+The file name defines the tool name. In Go, match the exported variable name in PascalCase (`QuoteShipping`) and write the model description as the doc comment above it. In TypeScript and JavaScript, export the tool as default. In Python, decorate a function with the same name as the file.
 
-The file name is the tool's name. In Go, the variable has the same name in capitals, `QuoteShipping`, and the comment above it is the description for the model. In JavaScript and TypeScript, the tool is the default export. A name can exist only once, also across languages.
-
-## What you need
-
-| | To build | On the server |
-|---|---|---|
-| Go | Go 1.22 or later | Nothing. Harnest adds a compiled program |
-| JavaScript, TypeScript | Node.js 18 or later, and `esbuild` | Node.js 18 or later |
-
-Small tools need no `go.mod` or `package.json`. Add them if you use other packages. Put code that several tools share into `lib/`.
-
-Build Go tools on the same kind of system that the server has.
-
-For completion in your editor, run this once:
+## Scaffold with the CLI
 
 ```bash
+harnest add tool quote-shipping --lang go
+harnest add task send-receipt --lang ts
+harnest add cron nightly-report --lang py --schedule "0 2 * * *"
 harnest units sync
 ```
 
-It writes the Go and JavaScript helper packages to `.harnest/sdk/`. It also turns your Python [data models](/harnest/build/data-models-and-shared-libraries) into types for both languages.
+Run `harnest units sync` whenever you introduce a new unit language so local SDK shims (`@harnest/unit`, stdlib `unit`) and editor types stay up to date.
 
-## Call another tool
+## Requirements
 
-A tool can call another one, in any language. Approvals still apply:
+| Language | Build time | Runtime host |
+|---|---|---|
+| Go (native) | Go toolchain | Nothing (compiled into the binary) |
+| WASM | WASI toolchain | Nothing (runs in-process via `wazero`) |
+| TypeScript / JavaScript | Node.js 18+ | Node.js 18+ |
+| Python (stdlib-only) | Nothing | Host `python3` (no venvs or pip packages) |
+
+## Call another tool from a unit
+
+Units can invoke other tools while preserving approval checks and permissions:
 
 <CodeGroup>
 
-```typescript TypeScript
-const order = await ctx.tools.call("lookup_order", { order_id: input.order_id });
-```
-
 ```go Go
-var order Order
+var order map[string]any
 if err := ctx.CallTool("lookup_order", map[string]string{"order_id": in.OrderID}, &order); err != nil {
 	return nil, err
 }
 ```
 
-</CodeGroup>
-
-## Do not print
-
-Harnest talks to these programs over their standard output. `fmt.Println` and `console.log` break that. Use `ctx.Log("info", "...")` in Go, and `ctx.log("info", "...")` in JavaScript and TypeScript.
-
-Read settings and keys from the environment, as usual: `os.Getenv("API_KEY")` or `process.env.API_KEY`.
-
-## Keep the program running
-
-Go starts a new program for each call, which is fast. Node.js starts slowly, so one program stays and handles many calls. You can change this, and the limits:
-
-```yaml config.yaml
-spec:
-  units:
-    go:
-      mode: serve
-    node:
-      timeoutSeconds: 90
-      maxConcurrency: 4
+```typescript TypeScript
+const order = await ctx.tools.call("lookup_order", { order_id: input.order_id });
 ```
 
-`exec` means a new program for each call, and `serve` means one that stays. In `serve`, do not keep data of one user in a global variable. By default, a call may take 60 seconds, and 8 can run at once.
+```python Python
+order = ctx.call_tool("lookup_order", {"order_id": order_id})
+```
 
-## Tasks, schedules, and recovery
+</CodeGroup>
 
-[Background tasks](/harnest/build/queued-tasks) in `tasks/` and [schedules](/harnest/build/scheduled-tasks) in `cron/` can be written in these languages too.
+## Logging and stdout
 
-For a [durable](/harnest/runtime/durable-execution) tool, add `.Durable()` in Go, or `durable: true` in JavaScript and TypeScript. As always, the tool may run twice if the server stops at the wrong moment, so use an idempotency key when you write to another system.
+Out-of-process unit runners (TypeScript, JavaScript, Python, and standalone `sdk/go/unit` binaries) communicate with Harnest over standard output using JSON-RPC. Avoid `fmt.Println`, `console.log`, or `print()` in those units; use `ctx.Log(...)` / `ctx.log(...)` instead.
 
-For Java, Rust, or any other language, see the [compiled-unit protocol](/harnest/build/unit-protocol).
+Native Go folder units using `github.com/usefused/harnest/sdk/go/harnest` run in-process inside the compiled binary.
+
+## Tasks, schedules, hooks, and durability
+
+Folder units work the same way across `tasks/` (`harnest.NewTask`, `unit.Task`, `task`, `@task`), `cron/` (`harnest.NewCron`, `unit.Cron`, `cron`, `@cron`), and `hooks/` (`harnest.NewHook`, `unit.Hook`, `lifecycle`, `@hook`).
+
+For [durable execution](/harnest/runtime/durable-execution), chain `.Durable()` in Go or set `durable: true` in TypeScript/JavaScript. For custom languages speaking the stdio protocol directly (Rust, Java, Zig), see the [unit protocol](/harnest/build/unit-protocol).
+
+<CardGroup cols={2}>
+  <Card title="Unit protocol" icon="plug" href="/harnest/build/unit-protocol">
+    Implement the stdio JSON-RPC unit contract in any language.
+  </Card>
+  <Card title="Imports and editor setup" icon="code" href="/harnest/build/python-imports">
+    Share code cleanly across Go packages, TS modules, and stdlib Python.
+  </Card>
+</CardGroup>

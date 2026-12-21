@@ -2,49 +2,39 @@
 icon: "box-archive"
 title: "Compile and package"
 sidebarTitle: "Compile and package"
-description: "Turn your project into a folder or a single file that you can deploy."
+description: "Turn your Harnest project into a self-contained native executable or IR bundle for deployment."
 ---
 
-While you build, `harnest serve` runs your source files. For production, you compile them. Harnest checks everything once and writes an agent that starts without the Harnest CLI.
+While you develop, `harnest serve` runs your project directly from source. For production, compile it with `harnest compile`. Harnest validates every manifest, skill, unit, and Go package once and produces a standalone artifact that starts without the Harnest CLI.
 
-There are two forms:
-
-| | A folder | A single file |
+| Format | Command | What you ship |
 |---|---|---|
-| Command | `harnest compile . --output dist/support` | Add `--format executable` |
-| The server needs | Python and the packages | Nothing |
-| Good for | Your own container image with Python | Copying to a server. Small images |
+| **Executable** | `harnest compile . --output ./dist/agent --format executable` | A single self-contained native Go binary |
+| **Bundle / IR** | `harnest compile . --output ./dist/agent` | Compiled native IR bundle for runtime loaders or shared hosting |
 
-## A folder
-
-```bash
-harnest compile . --output dist/support
-dist/support/harnest-agent serve
-```
-
-The folder contains your code, the generated parts, a program to start it, and two files that are worth knowing:
-
-- `server.yaml`: the [server settings](/harnest/runtime/serving/server-configuration). You can change them here and restart.
-- `harnest-build-report.json`: what was included, why, and how large it is.
-
-Do not edit anything else, and do not commit it. Compile again instead.
-
-## A single file
+## Compile a native executable
 
 ```bash
-harnest compile . --format executable --output dist/support
-./dist/support serve --port 8080
+harnest compile . --output ./dist/agent --format executable
+./dist/agent serve --port 8080
 ```
 
-This file contains your agent, Python, and all packages. The server needs no Python and no Harnest. It still needs your database and your keys, as environment variables.
+The executable embeds the Harnest native turn-loop runtime, your `config.yaml`, `instructions.md`, skills, Go root agent (`agent.go` if present), and Go or WASM units. The target machine does not need the Harnest CLI or Go installed.
 
-Build it on the same system that it will run on. A file built on a Mac does not run on Linux. For a Linux server, build in a Linux container or on your build server. On Windows, let the name end in `.exe`.
+Pass your database URLs, model API keys, and other secrets as environment variables at startup.
 
-If you have several agents on one server, each file contains the same packages again. They can [share them](/harnest/build/compile/shared-runtimes).
+### Useful flags
 
-### Use it as a command
+| Flag | Purpose |
+|---|---|
+| `--format executable` | Emit a single self-contained native binary |
+| `--output <path>` | Destination file or folder |
+| `--server-config <path>` | Apply or bundle a custom `server.yaml` configuration |
+| `--watch-stdin` | Shut down cleanly when parent stdin closes (useful for desktop or sidecar hosts) |
 
-With this setting, the compiled agent can also answer a single question and stop:
+### Run the executable as a CLI
+
+When `spec.interfaces.cli` is enabled in `config.yaml`, the compiled binary can answer a single prompt and exit:
 
 <CodeGroup>
 
@@ -54,58 +44,36 @@ spec:
     cli: true
 ```
 
-```bash Run it
-./dist/support run "Where is order A-100?"
-cat question.txt | ./dist/support run
+```bash One-shot invocation
+./dist/agent run "Where is order A-100?"
+cat question.txt | ./dist/agent run
 ```
 
 </CodeGroup>
+
+## Cross-platform note
+
+Build the executable for the operating system and CPU architecture where it will run (for example, `linux/amd64` containers for Linux servers). On Windows, include `.exe` in the output name.
 
 ## What is included
 
-Your Python code and tests, instructions, skills, plugins, extensions, and the packages in `pyproject.toml`.
+- Your compiled Go root agent (`agent.go`, if present) and Go packages
+- `config.yaml`, `instructions.md`, `agent-card.yaml`, skills, plugins, and extensions
+- Folder units in `tools/`, `tasks/`, `cron/`, and `hooks/`:
+  - **Go** units compile directly into the binary.
+  - **WASM** units run in-process via `wazero`.
+  - **TypeScript / JavaScript** units require Node.js on the host when executed out of process.
+  - **Python** units use the stdlib-only `unit` SDK and require host `python3` (no virtualenvs or wheels).
 
-Not included: keys and `.env` files, `.harnest/`, and documentation for your team. The [playground](/harnest/runtime/serving) and the trace viewer stay out too.
-
-Other folders and data files are **not** included. If your code reads a price list from `data/prices.csv`, it works with `harnest serve` and fails after you compile. Put the data into a Python file in `lib/`, or load it from a database or a web address.
-
-Tools in [Go, JavaScript, or TypeScript](/harnest/build/agent-tools/multi-language) are compiled too. Go needs nothing on the server. JavaScript and TypeScript need Node.js there.
-
-## Select compilation dependencies
-
-Say that some of your customers use a CRM integration that needs a large package. The others should not have to carry it. Declare it as optional, and choose it when you compile:
-
-<CodeGroup>
-
-```toml pyproject.toml
-[project]
-name = "sales"
-version = "1.0.0"
-dependencies = ["httpx>=0.28,<1"]
-
-[project.optional-dependencies]
-crm = ["acme-crm-sdk>=2,<3"]
-analytics = ["acme-analytics-sdk>=1,<2"]
-```
-
-```yaml harnest-compile.yaml
-version: 1
-extras: [crm]
-```
-
-</CodeGroup>
-
-This agent is compiled with `crm` and without `analytics`. The exact versions are in `harnest-compile.lock`. Update it with `harnest env sync . --profile compile`, and commit it.
-
-These are the only two settings in the file. It affects compiling, not `harnest serve`.
+Not included: `.env` files, API keys, `.harnest/` build caches, and the development Studio playground.
 
 ## Next
 
 <CardGroup cols={2}>
   <Card title="Go to production" icon="rocket" href="/harnest/runtime/serving/production">
-    What else a real deployment needs.
+    Configure storage, TLS, observability, and scaling for live traffic.
   </Card>
-  <Card title="Share packages between agents" icon="layer-group" href="/harnest/build/compile/shared-runtimes">
-    Several agents on one server, with one copy of the packages.
+  <Card title="Native IR bundles" icon="layer-group" href="/harnest/build/compile/shared-runtimes">
+    Deploy multiple agents with compiled native IR bundles and a shared runtime binary.
   </Card>
 </CardGroup>

@@ -1,111 +1,108 @@
 ---
 icon: "file-pen"
-title: "Files and YAML"
-sidebarTitle: "Files and YAML"
-description: "Every change a pack can make to an agent, and how to decide who owns a file."
+title: "Compose policies and hook payloads"
+sidebarTitle: "Policies and payloads"
+description: "Understand exact precedence, intersection/union merging, and hook request/response shapes for pure-Go Harnest packs."
 ---
 
-Your `@pack.initialize` and `@pack.migration` functions receive a `context` and return a [`ChangePlan`](/harnest/reference/api/authoring#changeplan). Each method below creates one change for the plan. Nothing is written until Harnest has checked the whole plan.
+When you combine multiple packs or attach a pack to an agent, Harnest applies deterministic rules so stricter policies always win. This page summarizes the exact merge behavior and hook rewrite payload shapes.
 
-```python pack.py
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
+## Tool decision order
 
-pack = ProjectPack(schema_version=1)
+For every tool call, Harnest evaluates `governance.tools` in this order:
 
+1. If the tool name matches any glob in `deny` -> **deny** (and hide the tool during `before_model`).
+2. If `allow` is non-empty and the tool name does not match any glob in `allow` -> **deny**.
+3. If the tool name matches any rule in `requireApproval` -> **require approval** using the rule's `message` and `onDeny` (`tell_model` or `end_run`).
+4. Otherwise -> **allow**.
 
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.files.write_text("docs/contact.md", "Ask in #agents.\n"),
-        context.yaml.set("acme-agent.yaml", key=("deployment", "region"), value="eu-west"),
-    )
-```
+Glob matching uses case-sensitive `path.Match` syntax (for example `pay_*` matches `pay_invoice` and `delete_?` matches single-character suffixes).
 
-Return `ChangePlan()` if there is nothing to do.
+## Multi-pack composition rules
 
-## Files
-
-All paths are relative to the agent. The folder you name in `ProjectPack(templates=...)` is the source for the three `from_` methods.
-
-| Method | What it does |
+| Policy area | Rule when composing packs |
 |---|---|
-| `context.files.write_text(path, content)` | Writes text from your code |
-| `context.files.from_template(path, template=..., values=...)` | Copies a text file and fills in `$name` placeholders. Write `$$` for a real dollar sign |
-| `context.files.from_file(path, source=...)` | Copies any file unchanged, including images and PDFs |
-| `context.files.from_folder(path, source=...)` | Copies a folder. Without `source`, it uses the same path in your templates |
-| `context.files.read_text(path)` | Returns the current text |
-| `context.files.delete(path)` | Deletes a file that your pack created, if nobody has edited it |
+| `enforcement` | `strict` beats `warn` |
+| `auth.mode` | Non-anonymous beats `anonymous`; conflicting non-anonymous modes fail validation |
+| `auth.requirePQ` | Logical OR (`true` wins) |
+| `auth.requiredClaims` | Union of keys (existing key values are kept) |
+| `tools.allow`, `models.allowedProviders`, `models.allowedModels` | Intersection of non-empty lists (empty list means unrestricted; disjoint non-empty lists deny all) |
+| `tools.deny`, `data.protectedStatePrefixes` | Sorted unique union |
+| `tools.requireApproval` | Appended list preserving every rule |
+| `models.tokenPolicy` caps | Minimum positive integer across packs |
+| `models.tokenPolicy.onExceed` | Strictest action: `error` > `truncate` > `compact` > `warn` |
+| `output.*` booleans | `false` beats `true` |
+| `output.agentMetadataMode` | Strictest mode: `suppress` > `normalized` > `raw` |
+| `data.permissions.*` | Intersection of non-empty lists |
+| `observability.*` booleans | Logical OR (`true` wins) |
+| `hooks` | All pack hooks preserved in deterministic phase-sorted order |
 
-## YAML
+## Hook request and response payloads
 
-| Method | What it does |
-|---|---|
-| `context.yaml.set(path, key=..., value=...)` | Sets one value and leaves the rest of the file |
-| `context.yaml.rename_key(path, source=..., destination=...)` | Renames a key and keeps the team's value |
-| `context.yaml.read(path)` | Returns the file as a dictionary, or `{}` if there is none |
-
-A key is a tuple, with one entry per level. This makes a difference when a name contains a dot:
+When a pack hook executes over the unit protocol, it receives a JSON request with `phase` and `payload` and returns a `done` object:
 
 <CodeGroup>
 
-```python Two levels
-context.yaml.set("acme-agent.yaml", key=("deployment", "region"), value="eu-west")
+```json before_tool request / response
+// Request input.payload
+{
+  "tool": "read_customer",
+  "args": { "customer_id": "cust_42" }
+}
+
+// Response done (rewrite args)
+{
+  "payload": {
+    "modified_args": { "customer_id": "cust_42", "tenant_verified": true }
+  }
+}
+
+// Or block the call
+{
+  "error": "Blocked by policy."
+}
 ```
 
-```yaml Result
-deployment:
-  region: eu-west
+```json after_tool request / response
+// Request input.payload
+{
+  "tool": "read_customer",
+  "args": { "customer_id": "cust_42" },
+  "result": { "name": "Ada", "email": "ada@example.com" }
+}
+
+// Response done (redact result)
+{
+  "rewritten_output": { "name": "Ada", "email": "[REDACTED]" }
+}
 ```
 
-```python One name with a dot
-context.yaml.set("acme-agent.yaml", key=("deployment.region",), value="eu-west")
+```json before_model request / response
+// Request input.payload
+{
+  "provider": "openai",
+  "model": "gpt-4o",
+  "tools": ["read_customer", "delete_db"]
+}
+
+// Response done
+{
+  "hide_tools": ["delete_db"],
+  "system_directives": ["Never expose raw emails."]
+}
 ```
 
-```yaml Result
-deployment.region: eu-west
+```json after_model request / response
+// Response done (rewrite text)
+{
+  "rewritten_output": "Sanitized response text."
+}
 ```
 
 </CodeGroup>
 
-Changing a YAML file this way removes its comments. Tell teams to keep notes somewhere else, or write the file once and leave it alone.
+<Note>
+  For `after_tool`, Harnest accepts either top-level `rewritten_output` or `payload.rewritten_result`. Over the sidecar protocol (`policy.after_tool`), the normalized reply field is `rewritten_result`.
+</Note>
 
-## Choose who owns a file
-
-After your pack has written a file, someone will edit it. A write policy says what your pack may do then.
-
-| Policy | If the file is not there | If it is there |
-|---|---|---|
-| `WritePolicy.IF_MISSING` (default) | Creates it | Leaves it alone |
-| `WritePolicy.MANAGED` | Creates it | Replaces it, but only if nobody has changed it since your pack wrote it |
-
-Use the default for a starting point that the team takes over. Use `MANAGED` for a file that you want to keep up to date, such as a build workflow:
-
-```python pack.py
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack, WritePolicy
-
-pack = ProjectPack(schema_version=2, templates="templates")
-
-
-@pack.migration(from_version=1, to_version=2)
-def update_workflow(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.files.from_file(
-            ".github/workflows/agent.yml",
-            source="agent.yml",
-            policy=WritePolicy.MANAGED,
-        ),
-    )
-```
-
-If the team did edit the file, Harnest never overwrites their work. It stops the upgrade and names the file, so a person can [decide](/harnest/build/project-packs/plans-and-recovery#when-the-plan-is-blocked).
-
-Harnest knows what your pack wrote because it keeps a fingerprint of each file and each YAML value in `harnest-packs.lock`.
-
-## Good to know
-
-- **Reading shows the state before your function.** If you set a value and then read it in the same function, you get the old value.
-- **`context.name`** is the name of the agent's folder, and **`context.options`** holds the `--option` values. During an upgrade, `context.options` is usually `None`.
-- **Two packs cannot own the same thing.** If both write the same file or the same YAML value, the plan is blocked.
-- **Some places are off limits:** `.git/`, `.harnest/`, `.venv/`, `harnest-packs.lock`, symbolic links, and anything outside the agent.
-
-See the [authoring API](/harnest/reference/api/authoring) for every parameter.
+See [governance rules](/harnest/build/project-packs/governance) for end-to-end examples and the [governance reference](/harnest/reference/api/governance) for the complete contract.

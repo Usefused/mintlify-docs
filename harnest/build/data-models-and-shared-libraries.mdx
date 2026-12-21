@@ -1,94 +1,160 @@
 ---
 icon: "layer-group"
-title: "Data models and shared code"
-sidebarTitle: "Data models and shared code"
-description: "Put code that several tools use in lib/, and the shape of your data in models/."
+title: "Data models and shared libraries"
+sidebarTitle: "Data models & shared code"
+description: "Share structs, schemas, helpers, and domain logic across Go, TypeScript, and stdlib Python units."
 ---
 
-In a Harnest project, a file's folder says what it is. A function in `tools/` becomes a tool, and one in `tasks/` becomes a task. But some code is neither. It is the database query that three tools need, or the description of an order.
+In a Harnest project, a file's folder determines its role. A file in `tools/` is a tool, and a file in `tasks/` is a background task. Shared domain code—such as order types, HTTP clients, or pricing calculations—belongs in ordinary packages or helper modules instead of repeating it inside every unit.
 
-Two folders are for this. Harnest does not look for features in them. It only makes them easy to import.
+How you share code depends on which language your units use.
 
-| Folder | Put here | Import it from |
+| Language | Where to put shared code | How to import it |
 |---|---|---|
-| `models/` | What your data looks like, as Pydantic models | `harnest.models` |
-| `lib/` | Everything else: clients, queries, calculations | `harnest.lib` |
+| Go (`agent.go` and `tools/*.go`) | `internal/` or another package in your Go module | Standard Go imports from `go.mod` |
+| TypeScript / JavaScript (`tools/*.ts`) | `tools/_lib/` or any `_`-prefixed folder | Relative imports (`./_lib/orders`) |
+| Python (`tools/*.py`) | `tools/_lib/` or any `_`-prefixed file/folder | Relative or package imports using Python stdlib |
+
+Prefix shared helper folders inside `tools/`, `tasks/`, `cron/`, or `hooks/` with `_` so Harnest does not treat those helper files as registered units.
 
 ## Example
 
-Two tools use the same query and return the same kind of data:
-
 <CodeGroup>
 
-```python models/orders.py
-from pydantic import BaseModel
+```go internal/orders/orders.go
+package orders
+
+// Order captures the canonical shape shared across Go tools and tasks.
+type Order struct {
+	ID     string  `json:"id"`
+	Status string  `json:"status"`
+	Total  float64 `json:"total"`
+}
+
+var fixture = map[string]Order{
+	"A-100": {ID: "A-100", Status: "shipped", Total: 42.0},
+}
+
+// Find returns an order by ID when it exists.
+func Find(id string) (Order, bool) {
+	order, ok := fixture[id]
+	return order, ok
+}
+```
+
+```go tools/order_status.go
+package main
+
+import (
+	"context"
+
+	"example.com/support/internal/orders"
+	"github.com/usefused/harnest/sdk/go/unit"
+)
+
+type OrderInput struct {
+	OrderID string `json:"order_id"`
+}
+
+var order_status = unit.Tool(
+	"order_status",
+	"Return the shipping status of an order.",
+	func(ctx context.Context, in OrderInput) (string, error) {
+		order, ok := orders.Find(in.OrderID)
+		if !ok {
+			return "Order not found.", nil
+		}
+		return order.Status, nil
+	},
+)
+```
+
+```typescript tools/_lib/orders.ts
+export interface Order {
+  id: string;
+  status: string;
+  total: number;
+}
+
+const orders = new Map<string, Order>([
+  ["A-100", { id: "A-100", status: "shipped", total: 42.0 }],
+]);
+
+export function findOrder(orderId: string): Order | undefined {
+  return orders.get(orderId);
+}
+```
+
+```typescript tools/order_total.ts
+import { s, tool } from "@harnest/unit";
+import { findOrder } from "./_lib/orders";
+
+export default tool({
+  name: "order_total",
+  description: "Return the formatted total for an order.",
+  input: s.object({
+    order_id: s.string().describe("Order identifier"),
+  }),
+  async run({ order_id }) {
+    const order = findOrder(order_id);
+    if (!order) return "Order not found.";
+    return order.total.toFixed(2);
+  },
+});
+```
+
+```python tools/_lib/orders.py
+from dataclasses import dataclass
 
 
-class Order(BaseModel):
+@dataclass(frozen=True)
+class Order:
     id: str
     status: str
     total: float
-```
 
-```python lib/orders.py
-from harnest.models.orders import Order
 
-ORDERS = {"A-100": Order(id="A-100", status="shipped", total=42.0)}
+_ORDERS = {
+    "A-100": Order(id="A-100", status="shipped", total=42.0),
+}
 
 
 def find_order(order_id: str) -> Order | None:
-    """Replace this with your database."""
-    return ORDERS.get(order_id)
+    return _ORDERS.get(order_id)
 ```
 
-```python tools/order_status.py
-from harnest.agent import tool
-from harnest.lib.orders import find_order
+```python tools/order_summary.py
+from unit import tool
+from ._lib.orders import find_order
 
 
-@tool
-def order_status(order_id: str) -> str:
-    """Say where an order is."""
+@tool(description="Return a one-line summary for an order.")
+def order_summary(order_id: str) -> str:
     order = find_order(order_id)
-    return order.status if order else "There is no such order."
-```
-
-```python tools/order_total.py
-from harnest.agent import tool
-from harnest.lib.orders import find_order
-
-
-@tool
-def order_total(order_id: str) -> str:
-    """Say what an order cost."""
-    order = find_order(order_id)
-    return f"{order.total:.2f}" if order else "There is no such order."
+    if order is None:
+        return "Order not found."
+    return f"{order.id}: {order.status} (${order.total:.2f})"
 ```
 
 </CodeGroup>
 
-The same imports work in `tasks/`, `cron/`, `lifecycle/`, `subagents/`, and `agent.py`.
+## Why `_`-prefixed folders work well
 
-## Why not import the file directly?
+Harnest scans `tools/`, `tasks/`, `cron/`, and `hooks/` for executable units and skips every file or directory whose name starts with `_` or `.`. Placing shared TypeScript or Python helpers in `_lib/` keeps them right beside your units without causing registration errors.
 
-`from lib.orders import find_order` works when you run Python in the project folder. It does not work in the compiled agent, which is started from somewhere else. `harnest.lib` works in both.
-
-[Unit tests](/harnest/build/testing-and-compilation) can use either one.
-
-Run `harnest env sync .` once, so that your editor knows `harnest.lib` and `harnest.models`.
+In Go projects, `internal/` keeps shared packages outside unit scanning while giving you full compile-time type safety across `agent.go`, tools, tasks, and tests.
 
 ## Good to know
 
-- Both folders belong in the root of the project. A SubAgent's folder cannot have its own, but SubAgents can import from the root.
-- Subfolders work: `lib/billing/invoices.py` is `harnest.lib.billing.invoices`. You do not need `__init__.py` files.
-- If your code needs a package, such as `httpx`, add it to `pyproject.toml`.
-- A connection that should stay open belongs in a [shared resource](/harnest/runtime/lifecycle/application-resources). Put the class in `lib/`, and open the connection in `lifecycle/`.
+- Python folder units use the stdlib-only `unit` SDK and run directly on your host `python3` with no virtual environments or third-party wheels.
+- If you need heavy external dependencies or connection pools that stay open across requests, put them in Go packages wired from `agent.go` or in an external MCP server.
+- Run `harnest units sync` whenever you add a unit in a new language so editor type definitions stay up to date.
 
 <CardGroup cols={2}>
-  <Card title="Structured output" icon="brackets-curly" href="/harnest/build/agents/structured-output">
-    Use a model as the agent's answer.
+  <Card title="Imports and editor setup" icon="code" href="/harnest/build/python-imports">
+    Configure Go, TypeScript, and stdlib Python imports with IDE completion.
   </Card>
-  <Card title="Images, audio, and files" icon="photo-film" href="/harnest/build/models-and-libraries/typed-multimodal-contracts">
-    Describe what users may upload.
+  <Card title="Structured output" icon="brackets-curly" href="/harnest/build/agents/structured-output">
+    Define typed response contracts for your agent.
   </Card>
 </CardGroup>

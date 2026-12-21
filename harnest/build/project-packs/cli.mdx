@@ -2,122 +2,74 @@
 icon: "terminal"
 title: "Build and share your command"
 sidebarTitle: "Build and share"
-description: "Turn the pack into a program, give it to other teams, and add commands of your own."
+description: "Stamp a pack onto a standalone pure-Go Harnest CLI binary and distribute one executable to every team."
 ---
 
-A pack folder is enough while you are writing it. Other teams should not need the folder, or even know that it exists. They get one program with your company's name.
+A pack folder is ideal while you author and test rules locally. When you roll the pack out to engineering teams, stamp it onto a standalone pure-Go executable with your company's name so teams install one file and never have to pass `--pack`.
 
-## Build it
+## Validate and build
 
-The program's name comes from `command` in `pack.yaml`. Without it, Harnest uses the pack's name.
-
-<Tabs>
-  <Tab title="One program">
-    ```bash
-    harnest pack validate ./acme-pack
-    harnest pack build ./acme-pack --output ./dist
-    ./dist/acme --version
-    ```
-
-    ```text
-    acme version 1.0.0 (harnest 0.4.0)
-    ```
-
-    `dist/acme` contains Harnest and everything in the pack. People need nothing else. On Windows the file is `acme.exe`.
-
-    The program runs on the system you built it on. To build for another one, download Harnest for that system and pass it in:
-
-    ```bash
-    harnest pack build ./acme-pack --base-binary ./harnest-linux-arm64 --output ./dist
-    ```
-  </Tab>
-  <Tab title="A Python package">
-    ```bash
-    harnest pack build ./acme-pack --format wheel --output ./dist
-    python -m pip install ./dist/harnest_pack_acme-1.0.0-py3-none-any.whl
-    acme --help
-    ```
-
-    This is small, and easy to put on a company package index. But people must install Harnest themselves, and the pack's `skills`, `packages`, and `extensions` do not work. Choose it only if your pack has none of these.
-  </Tab>
-</Tabs>
-
-Caches, virtual environments, `node_modules/`, and `.env` files are left out. Do not put passwords or keys in a pack, because everyone who has the program can read them.
-
-## What the command does
-
-`acme` understands every Harnest command. These do more than the original:
-
-| Command | What the pack adds |
-|---|---|
-| `acme init ./sales` | [Your files and settings](/harnest/build/project-packs/hooks) |
-| `acme upgrade ./sales` | [Your migrations](/harnest/build/project-packs/migrations) |
-| `acme compile`, `run`, `serve`, `test` | [Your rules](/harnest/build/project-packs/capabilities) and [libraries](/harnest/build/project-packs/shared-code) |
-| `acme skills install` | [Your coding skills](/harnest/build/project-packs/coding-skills) |
-| `acme studio` | [Your version of Studio](/harnest/studio/packs) |
-
-## Add your own command
-
-Use `@pack.command` for things that engineers do often. The function gets the remaining words as a list, and returns `0` for success:
-
-<CodeGroup>
-
-```python pack.py
-from pathlib import Path
-
-from harnest.authoring import ProjectPack
-
-pack = ProjectPack(schema_version=1)
-
-
-@pack.command("owner", help="Show which team owns an agent")
-def owner(arguments: list[str]) -> int:
-    settings = Path(arguments[0], "acme-agent.yaml")
-    if not settings.is_file():
-        print("This is not an Acme agent.")
-        return 1
-    print(settings.read_text().strip())
-    return 0
-```
-
-```bash Use it
-acme owner ./sales
-```
-
-```text Output
-owner: sales
-```
-
-</CodeGroup>
-
-Try it before you build:
+The stamped binary name comes from `command` in `pack.yaml` (or `name` when `command` is omitted).
 
 ```bash
-harnest pack run ./acme-pack owner ./sales
+harnest pack validate ./acme-pack
+harnest pack build ./acme-pack --output ./dist
+./dist/acme --version
 ```
 
-The command runs straight away, without a plan or a preview. If it changes files, take care of mistakes yourself. You cannot use the name of a Harnest command, such as `init`.
+```text
+Built dist/acme
+Command: acme (acme 1.0.0)
+Digest: <sha256>
+acme version 1.0.0 (harnest <version>)
+```
 
-## Start from a template
+What `harnest pack build` does:
 
-A pack adds to the standard Harnest agent. To start from a complete agent of your own, combine it with a template:
+1. Validates `pack.yaml`, governance rules, and hook asset containment.
+2. Copies the pack folder into a staging directory.
+3. Precompiles any `kind: go` source hooks into `_prebuilt_hooks/<id>` so target machines do not need a Go toolchain.
+4. Computes a deterministic SHA-256 content digest across regular files.
+5. Appends the payload onto the base Harnest binary (removing and re-applying ad-hoc Mach-O code signing on macOS automatically).
+
+On Windows base binaries, the output filename automatically gets a `.exe` suffix.
+
+<Warning>
+  Do not put secrets, API keys, or private credentials inside a pack directory. Every recipient of the stamped binary can extract and inspect its payload.
+</Warning>
+
+## Build for another platform
+
+By default, `harnest pack build` stamps a copy of the running `harnest` binary. To produce a branded binary for another OS or CPU architecture, download the matching Harnest release binary and pass `--base-binary`:
 
 ```bash
-acme init ./support --template acme-support --option team=support
+harnest pack build ./acme-pack \
+  --base-binary ./harnest-linux-arm64 \
+  --output ./dist
 ```
 
-Harnest creates the template's files first, and then runs your pack. The template decides the framework, so leave out `--framework` and `--mode`. To be sure that a template from a web address has not changed, add `--template-sha256`.
+## Run with a stamped binary
 
-Make a template from an existing agent with `harnest template package ./my-agent`.
+A stamped binary supports every Harnest CLI command and automatically prepends its embedded pack ahead of any explicit `--pack` flags:
 
-## Use it in scripts
-
-`init` and `upgrade` show a plan when you add `--dry-run` to `init`, or leave out `--apply` for `upgrade`. Add `--json` for a plan that a program can read. The result never contains file contents or the values that people typed.
-
-| Exit code | Meaning |
+| Command | Behavior |
 |---|---|
-| `0` | Success. For an upgrade without `--apply`, the plan can be applied |
-| `2` | The plan is blocked |
-| `1` | Something went wrong |
+| `acme serve ./sales` | Runs the agent server with the embedded pack's governance rules and hooks active |
+| `acme compile ./sales --output ./out` | Compiles a deployment bundle with the embedded pack's non-relaxable rules applied |
+| `acme run ./sales "Check order 42"` | Runs one turn under the embedded pack |
+| `acme test ./sales` | Executes project tests under the embedded pack |
+| `acme sidecar` | Serves JSON-RPC governance and embedded loop requests for SDK callers |
+| `acme sdk install python` | Installs the offline Python SDK configured to use this stamped binary |
 
-You can use this in a nightly job that checks whether all agents can take the newest pack.
+Teams can layer an additional team-specific pack on top of the stamped binary by passing `--pack ./team-pack`. Because composition is non-relaxable, the embedded company pack's stricter rules remain in effect.
+
+## Override the extraction cache
+
+At startup, a stamped binary extracts its embedded payload into the user cache directory. Set `HARNEST_PACK_CACHE` to redirect extraction in restricted CI or container environments:
+
+```bash
+export HARNEST_PACK_CACHE=/tmp/harnest-pack-cache
+./dist/acme serve ./sales
+```
+
+For details on all CLI flags, see the [CLI reference](/harnest/reference/api/cli).

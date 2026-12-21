@@ -2,58 +2,92 @@
 icon: "shoe-prints"
 title: "Record steps and wait for events"
 sidebarTitle: "Steps and signals"
-description: "Do not repeat work after a restart, pause for days, and wait for an answer from another system."
+description: "Avoid repeating work after a restart, pause cleanly, and wait for events from other systems."
 ---
 
-When a durable tool continues after a restart, it runs **again from the first line**. Python cannot jump into the middle of a function. So a tool that creates an account and then waits three days would create a second account.
+When a durable workflow resumes after a restart, it starts again from the top of the function. Without saved step results, a workflow that creates an account and waits for verification would create a second account on replay.
 
-Inside a durable tool or task, you can use three functions that know what has already happened:
+The Harnest Go SDK provides four helpers that coordinate replays and external signals:
 
-| | |
+| Helper in `sdk/go/harnest` | What it does |
 |---|---|
-| `durable.step` | Runs a function once and saves the result. The second time, it returns the saved result |
-| `durable.sleep` | Pauses for minutes or days |
-| `durable.wait_for_signal` | Pauses until another system answers |
+| `DurableStep[T]` | Executes a function once per `(sessionID, key)` and persists its result in `SessionStore`. Replays return the cached value. |
+| `DurableSleep` | Pauses until the duration elapses or the context is canceled. |
+| `WaitForSignal` | Polls a `LeasedDurabilityStore` until a named signal arrives or the context expires. |
+| `SendSignal` | Records a named `SignalRecord` for a waiting run. |
+
+In TypeScript (`@harnest/unit`) and Python (`unit`) tools, use `ctx.journal.get` and `ctx.journal.put` to achieve the same step-level replay safety.
 
 ## Example
 
-A new customer gets an account. Then an identity service checks their passport, which can take days.
+This workflow creates an account, waits for an external identity check signal, and sends a welcome email only once:
 
 <CodeGroup>
 
-```python tools/open_account.py
-from datetime import timedelta
+```go lifecycle/onboard.go
+package lifecycle
 
-from harnest import context, durable
-from harnest.lib import accounts
+import (
+	"context"
+	"time"
 
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-@durable.tool
-async def open_account(email: str) -> str:
-    """Open an account. The identity check can take a few days."""
-    account_id = await durable.step(
-        "create account",
-        accounts.create,
-        email,
-        idempotency_key=f"{context.idempotency_key}:create",
-    )
-    await durable.step("start check", accounts.start_identity_check, account_id)
+func OpenAccount(
+	ctx context.Context,
+	sessions harnest.SessionStore,
+	durability harnest.LeasedDurabilityStore,
+	sessionID string,
+	runID string,
+	email string,
+) (string, error) {
+	accountID, err := harnest.DurableStep(ctx, sessions, sessionID, "create_account", func(ctx context.Context) (string, error) {
+		return createAccount(ctx, email, sessionID+":create")
+	})
+	if err != nil {
+		return "", err
+	}
 
-    try:
-        answer = await durable.wait_for_signal("identity", timeout=timedelta(days=3))
-    except TimeoutError:
-        return "The identity check took too long. Please try again."
-    return "The account is ready." if answer["passed"] else "The check has failed."
+	if _, err := harnest.DurableStep(ctx, sessions, sessionID, "start_identity_check", func(ctx context.Context) (bool, error) {
+		return true, startIdentityCheck(ctx, accountID)
+	}); err != nil {
+		return "", err
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 72*time.Hour)
+	defer cancel()
+	sig, err := harnest.WaitForSignal(waitCtx, durability, runID, "identity", 500*time.Millisecond)
+	if err != nil {
+		return "The identity check timed out. Please try again.", nil
+	}
+	if passed, _ := sig.Payload["passed"].(bool); passed {
+		return "The account is ready.", nil
+	}
+	return "The identity check failed.", nil
+}
 ```
 
-```python lib/accounts.py
-async def create(email: str, *, idempotency_key: str) -> str:
-    """Create the account in your system and return its ID."""
-    return "acc_17"
+```typescript tools/open_account.ts
+import { s, tool } from "@harnest/unit";
 
-
-async def start_identity_check(account_id: str) -> None:
-    """Ask the identity service to check this person."""
+export default tool({
+  description: "Open an account once and record progress in the durable journal.",
+  durable: true,
+  input: {
+    email: s.string().describe("Customer email address."),
+  },
+  async run(ctx, { email }) {
+    const existing = await ctx.journal.get<{ accountId: string }>("create_account");
+    if (existing?.accountId) {
+      return existing;
+    }
+    // Use ctx.idempotencyKey when calling external APIs so retries remain safe.
+    const created = { accountId: "acc_17", email, key: ctx.idempotencyKey };
+    await ctx.journal.put("create_account", created);
+    return created;
+  },
+});
 ```
 
 ```bash The identity service answers
@@ -64,74 +98,45 @@ curl -X POST "http://127.0.0.1:1907/responses/$RESPONSE_ID/signals/identity?sess
 
 </CodeGroup>
 
-While the tool waits, the response has the status `in_progress`, and nothing keeps running. When the signal arrives, the tool starts again. Both steps return at once with their saved results, and `wait_for_signal` returns the answer.
+## Rules for safe replay
 
-To continue after a restart of the server, you also need a [durable agent and a database](/harnest/runtime/durable-execution#enable-restart-recovery).
+- **Keep step keys stable.** Harnest matches journal entries by `(sessionID, key)`. Derive keys from static step names (and stable IDs when looping), not timestamps or random numbers.
+- **Do not journal errors.** `harnest.DurableStep` skips writing to the journal when the callback returns an error, so the next retry executes the failed step again cleanly.
+- **Pass idempotency keys downstream.** If the server stops after a remote API call succeeds but before the journal write commits, the step runs again. Pass `ctx.idempotencyKey` (or a step-specific suffix) to downstream APIs.
+- **Keep sensitive data out of step names.** Keys may appear in logs, traces, and durability inspection APIs.
 
-## Record work
+## Send a signal from Go
 
-`durable.step(name, function, *arguments)` calls the function with the arguments that follow. The result must be JSON, up to 4 MiB.
+When another service calls one of your [custom HTTP routes](/harnest/runtime/custom-http-endpoints), forward the payload using `harnest.SendSignal`:
 
-**Do the same steps in the same order each time.** Harnest recognizes a step by its name and position. If the order depends on the time or on chance, it finds the wrong result. Put such things into a step as well.
+```go lifecycle/signals.go
+package lifecycle
 
-**Use an idempotency key for changes in other systems.** If the server stops after the account is created but before the result is saved, the step runs again. `context.idempotency_key` stays the same for this tool call. Add a word for each step, as above.
+import (
+	"context"
 
-**Do not put private data in the name.** Names are shown in the playground and in the [API](/harnest/reference/http-api#routes).
-
-## Wait for some time
-
-```python
-await durable.sleep(timedelta(hours=1))
-```
-
-Use this for "check again in an hour". `asyncio.sleep` is forgotten after a restart.
-
-## Resume a waiting run
-
-The other system answers with the ID of the response and the name of the signal. It needs the login of the same user. Usually, it calls your own [route](/harnest/runtime/custom-http-endpoints) or a [channel](/harnest/build/channels), and you pass the answer on:
-
-```python
-from harnest import durable
-
-accepted = await durable.signal(run_id, "identity", {"passed": True})
-```
-
-`accepted` is `False` if nobody is waiting, for example because the time is over, or because the answer has already arrived. Over HTTP, you get `404`.
-
-For a [background task](/harnest/build/queued-tasks), `run_id` is the ID of its handle.
-
-To get a yes from a *person*, do not build it yourself. Use an [approval](/harnest/build/human-in-the-loop).
-
-## Choose what to record
-
-In a durable agent, Harnest records the result of every tool, even without `durable.step`. You can change this:
-
-```python agent.py
-from harnest import durable
-from harnest.model import LiteLLMModel
-
-root_agent = durable.Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    journal_models=True,
-    retention="30d",
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
+
+func DeliverIdentityResult(ctx context.Context, durability harnest.LeasedDurabilityStore, runID string, passed bool) error {
+	return harnest.SendSignal(ctx, durability, runID, "identity", map[string]any{
+		"passed": passed,
+	})
+}
 ```
 
-| Setting | Default | |
+When you need confirmation from a *person* rather than another system, use [human-in-the-loop approvals](/harnest/build/human-in-the-loop) instead of custom signals.
+
+## Durable config defaults
+
+Attach `harnest.DurableConfig` when creating a `DurableAgent` or `DurableGraph`:
+
+| Field | Default | Meaning |
 |---|---|---|
-| `journal_tools` | `True` | Do not run finished tools again after a restart |
-| `journal_models` | `False` | Also save the model's answers. It saves money after a restart, and the agent does not change its mind. But more private text is stored |
-| `retention` | `"7d"` | How long finished records are kept |
-| `max_attempts` | `3` | How many times to continue a run that keeps failing. `0` means never |
-| `lease_seconds` | `30` | How long a server may be silent before another one takes over |
-
-If a tool must always get fresh data, such as a stock price, use `@tool(journal=False)`.
-
-## Wait for another workflow system
-
-If you use a system such as Hatchet, a durable tool can start a workflow there and wait for its result, in the same way that it waits for a [task](/harnest/build/queued-tasks#wait-for-the-result). See the [Hatchet example](/harnest/build/extensions#extensions-you-can-start-from).
+| `Enabled` | Set to `true` by constructors | Enables durable execution defaults on the wrapped agent or graph. |
+| `LeaseTTL` | `30s` | How long a worker lease stays valid before another replica can take over. |
+| `CheckpointEvery` | `0` | Checkpoint frequency in steps when configured. |
 
 ## Remember
 
-Only what is recorded survives. Variables, open files, and connections do not. On LangGraph and ADK alike, write each durable tool as if it could start again at any moment.
+Only values saved in the session store, durability journal, or memory store survive a restart. Local variables, open files, and in-memory handles do not. Write every durable handler as if it could restart from the top at any moment.

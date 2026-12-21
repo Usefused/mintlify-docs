@@ -2,107 +2,161 @@
 icon: "bolt"
 title: "Hooks around runs"
 sidebarTitle: "Hooks around runs"
-description: "Observe or transform agent, model, and tool execution in a portable way."
+description: "Block, change, or record what the agent does, with code that runs every time."
 ---
 
-A hook is a function that Harnest calls before or after a step. Use one to enforce a rule, clean up data, or record what happened. A hook sees every call of its kind, including calls made by SubAgents, so you write a rule once and it applies everywhere.
+A hook is a function Harnest calls before or after an execution step. Use hooks to enforce policy, redact sensitive data, swap models dynamically, or log audit events. Every hook observes calls from both the root agent and its SubAgents.
 
-## Choose where to step in
+## Available lifecycle phases
 
-| Around | Decorators | Good for |
+| Stage | Go SDK methods on `harnest.Registry` | `@harnest/unit` helpers |
 |---|---|---|
-| The whole run | [`lifecycle.agent.before`, `after`, `on_event`, `on_error`](/harnest/reference/api/lifecycle#agent) | Refusing a request, counting usage |
-| Each model call | [`lifecycle.model.before`, `after`, `on_error`](/harnest/reference/api/lifecycle#model) | Checking what is sent to the model |
-| Each tool call | [`lifecycle.tool.before`, `after`, `on_error`](/harnest/reference/api/lifecycle#tool) | Blocking a tool, cleaning its result |
-| Each MCP call | [`lifecycle.mcp.before`, `after`, `on_error`](/harnest/reference/api/lifecycle#mcp) | Rules for remote tools |
-| Each HTTP request | [`lifecycle.http.before`, `after`, `on_error`](/harnest/reference/api/lifecycle#http) | Headers, maintenance mode |
+| Agent invocation | `BeforeAgent`, `AfterAgent`, `OnEvent`, `OnAgentError` | `lifecycle.beforeInvoke`, `afterInvoke`, `onEvent`, `onError` |
+| Model call | `BeforeModel`, `AfterModel`, `AfterModelMutator`, `OnModelError` | `lifecycle.beforeModel`, `afterModel` |
+| Tool call | `BeforeTool`, `AfterTool`, `OnToolError` | `lifecycle.beforeTool`, `afterTool` |
+| Remote MCP call | `BeforeMCP`, `AfterMCP`, `OnMCPError` | `lifecycle.beforeMcp`, `afterMcp` |
+| HTTP request | `HTTPScope`, `BeforeHTTP`, `AfterHTTP`, `OnHTTPError`, `HTTPAgentRuntimePrincipal` | `lifecycle.beforeHttp`, `afterHttp` |
+| Sessions | `BeforeCreateSession`, `BeforeListSessions`, `OnSessionCreated` | `lifecycle.sessionCreated` |
+| Authentication | `OnAuthenticate` | `lifecycle.authenticate` |
+| Feedback & evaluation | `BeforeFeedback`, `AfterFeedback`, `OnFeedbackError`, `OnlineEval` | `lifecycle.onlineEval` |
 
-Choose the step closest to what you want to control. To stop refunds, use a tool hook. An agent hook runs too early to know that a refund is coming.
+Choose the phase closest to the behavior you want to control. To block refunds, use `BeforeTool` rather than `BeforeAgent`, because the agent has not decided to call the refund tool yet when the invocation begins.
 
-## Write a hook
+## Write tool hooks
 
-Each hook receives a `context`, which says who and what the call belongs to, and the value it can change.
+In Go, `ToolHookContext` lets you inspect arguments, rewrite inputs (`RewriteInput`), rewrite outputs (`RewriteOutput`), update server-private state (`SetServerStateDelta`), or stop execution early (`Finish`):
 
 <CodeGroup>
 
-```python Block a tool
-# lifecycle/policy.py
-from harnest import lifecycle
+```go lifecycle/tool_hooks.go
+package lifecycle
 
-@lifecycle.tool.before
-def no_deletes_for_guests(context, request):
-    """Give the model an explanation instead of running the tool."""
-    if context.tool_name == "delete_account" and context.user_id.startswith("guest-"):
-        return context.finish({"error": "Guests cannot delete accounts."})
-    return context.next()
+import (
+	"context"
+	"log"
+	"strings"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+func RegisterToolHooks(reg *harnest.Registry) {
+	// Block deletes for guest callers and let the model explain why.
+	reg.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		if tc.ToolName == "delete_account" && strings.HasPrefix(tc.Principal.UserID, "guest-") {
+			tc.Finish(map[string]any{"error": "Guests cannot delete accounts."})
+		}
+		return nil
+	})
+
+	// Redact email addresses before the model reads the tool result.
+	reg.AfterTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		if m, ok := tc.Output.(map[string]any); ok {
+			if _, exists := m["email"]; exists {
+				redacted := make(map[string]any, len(m))
+				for k, v := range m {
+					redacted[k] = v
+				}
+				redacted["email"] = "[hidden]"
+				tc.RewriteOutput(redacted)
+			}
+		}
+		return nil
+	})
+
+	// Record failures while letting the error propagate.
+	reg.OnToolError(func(_ context.Context, tc *harnest.ToolHookContext, err error) error {
+		log.Printf("tool.failed tool=%s err=%v", tc.ToolName, err)
+		return nil
+	})
+}
 ```
 
-```python Clean a result
-# lifecycle/privacy.py
-from harnest import lifecycle
+```typescript hooks/redact_email.ts
+import { lifecycle } from "@harnest/unit";
 
-@lifecycle.tool.after
-def hide_email(context, result):
-    """Remove the email address before the model sees it."""
-    if isinstance(result, dict) and "email" in result:
-        return context.next({**result, "email": "hidden"})
-    return context.next()
+export default lifecycle.afterTool({
+  description: "Remove email addresses from tool outputs before the model sees them.",
+  async run(_ctx, request) {
+    const out = request.output as Record<string, unknown> | undefined;
+    if (out && typeof out === "object" && "email" in out) {
+      return { rewritten_output: { ...out, email: "[hidden]" } };
+    }
+    return {};
+  },
+});
 ```
 
-```python Record failures
-# lifecycle/audit.py
-from harnest import lifecycle
-from harnest.logging import get_logger
+```python hooks/redact_email.py
+from unit import hook
 
-logger = get_logger("audit")
 
-@lifecycle.tool.on_error
-def tool_failed(context, error):
-    """Log the failure. The error is still raised afterwards."""
-    logger.warning("tool.failed", tool=context.tool_name, error=type(error).__name__)
-    return context.next()
+@hook(description="Remove email addresses from tool outputs before the model sees them.")
+async def redact_email(ctx, request: dict) -> dict:
+    output = request.get("output")
+    if isinstance(output, dict) and "email" in output:
+        return {"rewritten_output": {**output, "email": "[hidden]"}}
+    return {}
 ```
 
 </CodeGroup>
 
-<Warning>
-  Write tool hooks with `def`, not `async def`, unless every tool in the project is async. An async hook cannot run around a synchronous tool, and the run fails with `use async tool execution`. A `def` hook works with both.
-</Warning>
+Return `harnest.DropEvent` from a Go `OnEvent` hook to omit an individual streaming event without failing the invocation.
 
-To create a starter file, run `harnest add lifecycle audit` in the agent folder.
+## Control a model call
 
-## Control flow
+`BeforeModel` receives a read-only `ModelContext` (containing verified claims, `State`, and `ServerState`) and an immutable `ModelCallRequest` with fluent helpers:
 
-Return [context.next()](/harnest/reference/api/lifecycle#lifecyclecontext-next) to continue, optionally with a replacement value. Return [context.finish(result)](/harnest/reference/api/lifecycle#lifecyclecontext-finish) to end the chain with a final result.
+```go lifecycle/terminal.go
+package lifecycle
 
-Tool, MCP, and HTTP `before` and `after` interceptors require explicit transitions. Agent and model hooks also accept returned values; use transitions for consistent control flow across hook types.
+import (
+	"context"
 
-Error hooks normally return `context.next()`. An MCP error hook can use `finish(...)` only for a recoverable provider failure; it cannot bypass approval or cancellation.
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-## Ordering
+func RegisterTerminalHook(reg *harnest.Registry) {
+	reg.BeforeModel(func(_ context.Context, mc harnest.ModelContext, req harnest.ModelCallRequest) (harnest.ModelCallRequest, error) {
+		if mc.Claims()["client_surface"] != "cli" {
+			return req, nil
+		}
+		return req.
+			HideTools("open_dashboard").
+			WithModel("openai/gpt-5-mini").
+			AppendDirective("The user reads this in a terminal. Avoid Markdown tables."), nil
+	})
+}
+```
 
-| Property | Behavior |
+| Method on `ModelCallRequest` | Effect for this single model call |
 |---|---|
-| Primary order | Lower integer `order` values run first |
-| Tie-break | Plugin dependency/source order, then source location |
-| Transformer | Can replace the current value |
-| Observer | Reads an event without replacing it |
-| Rejection | Stops work before the protected phase |
-| Error observer | Cannot hide the original failure |
-| Agent identity | Model hooks receive the managed agent or SubAgent performing that model call |
+| `WithModel(name)` | Switches the target model ID (blank strings are ignored). |
+| `WithMessages(messages)` | Replaces outbound conversation messages. |
+| `HideTools(names...)` | Removes named tools from the visible tool list. |
+| `AllowTools(names...)` | Restricts visible tools to the listed allowlist in order. |
+| `AppendDirective(text)` | Appends an extra per-call system directive without mutating history. |
+| `ShortCircuit(text)` | Skips the upstream LLM call and responds directly with `text`. |
 
-Model hooks identify the calling agent in `agent_name`. User, session, and invocation IDs remain shared with the root request, including concurrent SubAgents.
+Each change applies only to that single model call. The next turn starts fresh from the agent's base configuration. A hook can only *narrow* the tools available to the model—it can never restore a tool removed by an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals).
 
-Keep business operations in Agent Tools. Hooks should apply policy, observation, or transformation around those operations.
+If you want to mutate model output, set `FinishResult`, or emit state deltas after a model turn completes, register `AfterModelMutator`.
 
-## Portable or framework-specific?
+## Control execution order
 
-| Requirement | Choose |
-|---|---|
-| Same policy on ADK and LangGraph | Portable hook |
-| ADK runner or plugin API | Framework extension returning an ADK `BasePlugin` |
-| LangGraph middleware or graph runtime | Framework extension returning a LangChain `AgentMiddleware` |
+Pass `harnest.WithOrder(n)` to run multiple listeners on the same phase in ascending order (default `0`). Lower numbers execute first:
 
-<Card title="Framework extensions" icon="code" href="/harnest/runtime/lifecycle/framework-extensions">
-  Isolate behavior that must use the selected framework directly.
-</Card>
+```go
+reg.BeforeTool(auditCheck, harnest.WithOrder(-10))
+reg.BeforeTool(policyCheck, harnest.WithOrder(10))
+```
+
+In `@harnest/unit`, set `order` on the hook config object: `lifecycle.beforeTool({ order: -10, description: "...", run: ... })`.
+
+## Hook or something else
+
+- **Give the agent a new capability:** write an [Agent Tool](/harnest/build/agent-tools).
+- **Require human sign-off:** add an [approval](/harnest/build/human-in-the-loop).
+- **Reuse hooks across projects:** bundle them in a [Harnest Extension](/harnest/build/extensions).
+- **Govern external ADK or LangGraph apps:** see [ADK and LangGraph](/harnest/runtime/adk-and-langgraph).
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk) for every hook signature and context field.

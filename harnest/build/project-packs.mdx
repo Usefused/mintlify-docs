@@ -2,45 +2,52 @@
 icon: "box"
 title: "Harnest packs"
 sidebarTitle: "Overview"
-description: "Give every team in your company the same starting point, the same rules, and one command to run it all."
+description: "Give every team in your company the same governance rules, hooks, and branded command."
 ---
 
-The first agent in a company is built by hand. By the tenth, every team has solved the same problems in its own way: which settings to use, how to sign in to internal systems, which tools are not allowed. Then a rule changes, and someone has to edit ten repositories.
+The first agent in a company is built by hand. By the tenth, every team has solved the same problems in its own way: which tools are blocked, which models are approved, and how to redact sensitive data before it reaches a model. Then a rule changes, and someone has to edit ten repositories.
 
-A pack is a folder that holds those decisions. You build it into a command with your company's name. Teams then use `acme` instead of `harnest`:
+A pack is a folder that holds those rules and assets in one place. It is centered on a single `pack.yaml` manifest with a declarative `governance:` block and optional hook units written in Go, WebAssembly, Python, or any executable. You stamp the pack onto a standalone pure-Go CLI binary with your company's name, and teams run `acme` instead of `harnest`:
 
 ```bash
-acme init ./sales --option team=sales      # start with Acme's files and settings
-acme compile ./sales --output ./out        # add Acme's rules to the agent
-acme upgrade ./sales                       # bring an old agent up to date
+acme serve ./sales                  # run a folder agent with Acme's governance rules
+acme compile ./sales --output ./out # build a deployment bundle with Acme's rules applied
+acme run ./sales "Check order 42"   # execute one turn under the same policy
 ```
 
-The command contains Harnest, so teams install one program.
+The stamped binary contains Harnest and your pack payload, including precompiled Go hooks. Teams install one self-contained executable with no Python wheels or launcher scripts required.
+
+## One pack across every runtime
+
+The same pack folder—or stamped binary—governs all three ways teams build agents:
+
+| Runtime | How you attach the pack |
+|---|---|
+| Folder and standalone agents | Pass `--pack ./acme-pack` to `harnest serve`, `harnest compile`, `harnest run`, or `harnest test`, or run the stamped `acme` binary |
+| Embedded Node/TS and Python agents | Pass `pack: "./acme-pack"` to `Runtime.start(agent, { pack: "./acme-pack" })` in Node/TS or `pack="./acme-pack"` to `Runtime(agent, pack="./acme-pack")` in Python |
+| Existing Google ADK and LangGraph apps | Call `harnest.adk.govern(app, pack="./acme-pack")` or `harnest.langgraph.govern(graph, pack="./acme-pack")` |
 
 ## What you can put in a pack
 
-| You want every agent to | Use | Can a team change it? |
+| You want every agent to | Use | Can an agent override it? |
 |---|---|---|
-| Follow a rule, such as "never call these tools" | [An extension in the pack](/harnest/build/project-packs/capabilities) | No. It is added each time the agent is compiled |
-| Use an internal library at an approved version | [A shared package](/harnest/build/project-packs/shared-code#give-every-agent-a-library) | No |
-| Start with certain files and settings | [Starter files](/harnest/build/project-packs/hooks) | Yes. The files belong to the agent |
-| Have the same skill learning or process settings | [Default settings](/harnest/build/project-packs/defaults) | Yes |
+| Block tools, require human approval, restrict models, or set token budgets | [Declarative `governance:` rules](/harnest/build/project-packs/governance) | No. Stricter rules always win |
+| Rewrite tool arguments, redact tool output, or inject model directives | [Pack lifecycle hooks](/harnest/build/project-packs/governance#pack-lifecycle-hooks) in Go, WASM, Python, or any process | No. Pack hooks run ahead of agent hooks |
+| Require authentication, TLS, telemetry, or protected state prefixes | [`governance.auth`, `observability`, and `data`](/harnest/build/project-packs/governance#authentication-data-and-observability) | No. Incompatible agent settings are rejected |
+| Reuse tools, MCP servers, SubAgents, and hooks across agents | [Harnest Extensions](/harnest/build/extensions) | Depends on where you attach them |
+| Distribute one branded command with your rules built in | [`harnest pack build`](/harnest/build/project-packs/cli) | Teams run your stamped executable |
 
-You can also give your engineers:
+When you load multiple packs together, Harnest combines them so no later pack or agent can relax an earlier rule.
 
-- [Instructions for coding assistants](/harnest/build/project-packs/coding-skills), so that Claude Code or Cursor writes agents in your style
-- [Your own commands](/harnest/build/project-packs/cli#add-your-own-command), such as `acme owner ./sales`
-- [A company version of Harnest Studio](/harnest/studio/packs), with your components and your look
+## When to use a pack
 
-## When to use one
+Use a pack when several teams build agents and you need shared rules that stay consistent across every repository and runtime.
 
-Use a pack when several teams build agents and you want them to stay alike over time. The important word is *time*: a pack can update agents that already exist.
-
-If you only want to share a good starting point, use a template with `harnest init --template`. If you want to share one integration, use an [extension](/harnest/build/extensions).
+If you only want to share a single integration (such as a client and a few tools) between agents, use a [Harnest Extension](/harnest/build/extensions) instead.
 
 ## What a pack looks like
 
-This is the pack that the following pages build. Only `pack.yaml` is required.
+This is the Acme pack used across the following guides. Only `pack.yaml` is required.
 
 <CodeGroup>
 
@@ -49,127 +56,106 @@ apiVersion: harnest.dev/pack/v1
 name: acme
 version: 1.0.0
 title: Acme agents
-description: Acme's starting point for new agents.
 command: acme
-extensions:
-  - extensions/acme_guard
-skills:
-  - coding-skills/acme-standards
+governance:
+  enforcement: strict
+  tools:
+    deny:
+      - delete_*
+      - drop_table
+    requireApproval:
+      - tools:
+          - pay_*
+        message: "Approve invoice payment?"
+        onDeny: end_run
+  models:
+    allowedModels:
+      - gpt-4o
+      - claude-sonnet-4*
+    tokenPolicy:
+      maxTotalTokens: 32000
+      onExceed: error
+  hooks:
+    before_tool:
+      - id: guard_args
+        kind: go
+        path: hooks/guard.go
+    after_tool:
+      - id: redact_output
+        kind: go
+        path: hooks/guard.go
 ```
 
-```python pack.py
-from pydantic import BaseModel, Field
+```go hooks/guard.go
+package main
 
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
-
-
-class Options(BaseModel):
-    """What someone types when they create an agent."""
-
-    team: str = Field(min_length=1)
-
-
-class Settings(BaseModel):
-    """What acme-agent.yaml must contain."""
-
-    owner: str = Field(min_length=1)
-
-
-pack = ProjectPack(
-    schema_version=1,
-    templates="templates",
-    options=Options,
-    config_file="acme-agent.yaml",
-    config_model=Settings,
+import (
+	"bufio"
+	"encoding/json"
+	"os"
 )
 
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.yaml.set("acme-agent.yaml", key=("owner",), value=context.options.team),
-        context.files.from_template(
-            "docs/team-guide.md",
-            template="team-guide.md",
-            values={"agent": context.name, "team": context.options.team},
-        ),
-    )
-
-
-@pack.command("owner", help="Show which team owns an agent")
-def owner(arguments: list[str]) -> int:
-    from pathlib import Path
-
-    print(Path(arguments[0], "acme-agent.yaml").read_text().strip())
-    return 0
-```
-
-```markdown templates/team-guide.md
-# $agent
-
-Owned by the $team team. Ask for help in #agents.
-```
-
-```python extensions/acme_guard/lifecycle/blocked_tools.py
-from harnest import lifecycle
-
-BLOCKED = {"delete_database", "drop_table"}
-
-
-@lifecycle.tool.before(order=-100)
-def block_tools(context, request):
-    """Stop tools that no Acme agent may use."""
-    if context.tool_name in BLOCKED:
-        return context.finish("Acme does not allow this tool.")
-    return context.next()
-```
-
-```markdown coding-skills/acme-standards/SKILL.md
----
-name: acme-standards
-description: Acme conventions for tools, logging, and credentials. Use when writing or reviewing an Acme agent.
----
-
-# Acme agent standards
-
-1. Read credentials from the environment. Never write them in code.
-2. Add a unit test for every tool, in `tests/unit/`.
+func main() {
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var req map[string]any
+		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+			continue
+		}
+		// Advertise this unit during the startup describe handshake.
+		if req["op"] == "describe" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"v": 1,
+				"describe": map[string]any{
+					"units": []any{map[string]any{"name": "acme_guard", "kind": "hook", "description": "Acme argument and redaction guard"}},
+				},
+			})
+			continue
+		}
+		input, _ := req["input"].(map[string]any)
+		phase, _ := input["phase"].(string)
+		payload, _ := input["payload"].(map[string]any)
+		out := map[string]any{}
+		switch phase {
+		case "before_tool":
+			args, _ := payload["args"].(map[string]any)
+			if args != nil {
+				copied := make(map[string]any, len(args)+1)
+				for k, v := range args {
+					copied[k] = v
+				}
+				copied["policy_pack"] = "acme"
+				out = map[string]any{"payload": map[string]any{"modified_args": copied}}
+			}
+		case "after_tool":
+			if payload["tool"] == "read_customer" {
+				out = map[string]any{"rewritten_output": map[string]any{"redacted": true}}
+			}
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"v": 1, "id": req["id"], "done": out})
+	}
+}
 ```
 
 </CodeGroup>
 
-- **`pack.yaml`** gives the pack its name and lists what is inside. Harnest reads it without running any code.
-- **`pack.py`** is Python that runs on an engineer's machine, when they create or upgrade an agent. Here it asks which team owns the agent and writes that down.
-- **The extension** stops two dangerous tools in every agent, whoever wrote them.
-- **The coding skill** is for the engineer's coding assistant, not for the agent.
-
-## Two kinds of version
-
-A pack has two version numbers, and they mean different things.
-
-`version` in `pack.yaml` is the release. Increase it every time you publish the pack.
-
-`schema_version` in `pack.py` is the shape of the files that your pack writes into an agent. Increase it only when existing agents need a change, and add a [migration](/harnest/build/project-packs/migrations) that makes the change. Each agent records the number in `harnest-packs.lock`.
+- **`pack.yaml`** gives the pack its identity (`name`, `version`, `title`, and `command`) and declares its `governance:` rules and hook bindings. Harnest parses and validates it without executing any code.
+- **`hooks/guard.go`** is a Go hook executable using the unit protocol. When you run `harnest pack build`, Harnest precompiles Go source hooks into the stamped binary so target machines do not need a Go toolchain.
+- **`governance.enforcement`** defaults to `strict`. Use `warn` during rollout when you want to observe missing hook coverage on external loops without blocking startup.
 
 ## Next steps
 
 <CardGroup cols={2}>
+  <Card title="Governance rules" icon="shield" href="/harnest/build/project-packs/governance">
+    Configure deny lists, approvals, model allowlists, redaction hooks, and multi-pack composition.
+  </Card>
   <Card title="Create a pack" icon="plus" href="/harnest/build/project-packs/create">
-    Build the Acme pack and try it on a new agent.
-  </Card>
-  <Card title="Add rules and tools" icon="shield" href="/harnest/build/project-packs/capabilities">
-    Make every agent follow the same policy.
-  </Card>
-  <Card title="Set up new agents" icon="seedling" href="/harnest/build/project-packs/hooks">
-    Ask questions, then write files and settings.
-  </Card>
-  <Card title="Update existing agents" icon="arrow-up" href="/harnest/build/project-packs/migrations">
-    Change agents that teams have already edited.
+    Scaffold, validate, test, and stamp the Acme pack step by step.
   </Card>
   <Card title="Build and share" icon="terminal" href="/harnest/build/project-packs/cli">
-    Make the `acme` command and give it to teams.
+    Stamp a standalone pure-Go CLI binary and distribute it to teams.
   </Card>
   <Card title="pack.yaml reference" icon="file-code" href="/harnest/build/project-packs/manifest">
-    Every field, with a complete example.
+    Every field in `pack.yaml` and `governance:`.
   </Card>
 </CardGroup>

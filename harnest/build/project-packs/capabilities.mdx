@@ -1,69 +1,15 @@
 ---
 icon: "shield"
-title: "Add rules and tools to every agent"
-sidebarTitle: "Rules and tools for every agent"
-description: "Put an extension in your pack so that every agent has it, without asking teams to install it."
+title: "Add rules and capabilities to every agent"
+sidebarTitle: "Rules and capabilities"
+description: "Enforce non-relaxable governance rules and attach shared Go extensions, tools, and skills across every team."
 ---
 
-A rule that each team must remember to install is not much of a rule. When an extension is part of your pack, your company command adds it to every agent it compiles. Teams do not install it, and they cannot leave it out by accident.
+A rule that each team must remember to install is not reliable. When you place rules in a pack's `governance:` block and distribute a stamped binary, every agent run or compiled with that binary follows the same rules automatically.
 
-Use this for policies, such as blocked tools, and for tools that every agent should have.
+## Declarative rules first
 
-## Enforce policies with pack-owned extensions
-
-Create the extension inside the pack folder, so that it is ready to be listed:
-
-```bash
-cd acme-pack
-harnest extensions init acme_guard \
-  --contribute lifecycle \
-  --capability lifecycle.tool \
-  --capability policy.output
-```
-
-<CodeGroup>
-
-```python extensions/acme_guard/lifecycle/blocked_tools.py
-from harnest import lifecycle
-
-BLOCKED = {"delete_database", "drop_table"}
-
-
-@lifecycle.tool.before(order=-100)
-def block_tools(context, request):
-    """Stop tools that no Acme agent may use."""
-    if context.tool_name in BLOCKED:
-        return context.finish("Acme does not allow this tool.")
-    return context.next()
-```
-
-```python extensions/acme_guard/lifecycle/output.py
-from harnest import lifecycle
-from harnest.output import AgentMetadataMode, OutputPolicy
-
-
-@lifecycle.output_policy
-def output_policy() -> OutputPolicy:
-    """Do not show users which tools ran or which model answered."""
-    return OutputPolicy(
-        tool_activity=False,
-        agent_metadata=AgentMetadataMode.SUPPRESS,
-    )
-```
-
-```yaml extensions/acme_guard/extension.yaml
-apiVersion: harnest.dev/v1alpha1
-kind: Extension
-metadata:
-  name: acme_guard
-  version: 0.1.0
-contributes:
-  lifecycle:
-    - lifecycle
-capabilities:
-  - lifecycle.tool
-  - policy.output
-```
+Prefer declarative rules in `pack.yaml` for policies that do not need custom code:
 
 ```yaml pack.yaml
 apiVersion: harnest.dev/pack/v1
@@ -71,44 +17,42 @@ name: acme
 version: 1.0.0
 title: Acme agents
 command: acme
-extensions:
-  - extensions/acme_guard
+governance:
+  enforcement: strict
+  tools:
+    deny:
+      - delete_database
+      - drop_table
+    requireApproval:
+      - tools:
+          - pay_*
+        message: "Approve invoice payment?"
+        onDeny: end_run
+  models:
+    allowedModels:
+      - gpt-4o
+      - claude-sonnet-4*
+  output:
+    toolActivity: false
+    agentMetadataMode: suppress
 ```
 
-</CodeGroup>
+Declarative rules are evaluated directly in the pure-Go runtime with zero subprocess overhead. Denied tools are also hidden from the model during `before_model`.
 
-Build the command and compile an agent with it:
+## Add custom hooks and extensions
 
-```bash
-harnest pack build ./acme-pack --output ./dist
-./dist/acme compile ./sales --output ./out
-ls out/source/extensions
-```
+When you need dynamic logic—such as tenant-scoped argument injection, PII redaction, or shared tools—combine your pack with:
 
-`acme_guard` is in the compiled agent, and the `sales` folder has not changed.
+- **Pack lifecycle hooks** under `governance.hooks` in Go, WebAssembly, Python, or any process. See [set up polyglot pack hooks](/harnest/build/project-packs/hooks).
+- **Reusable Go [Harnest Extensions](/harnest/build/extensions)** for shared tools, MCP connections, SubAgents, and lifecycle callbacks. Scaffold one inside your pack or agent with `harnest extensions init acme_guard --contribute tools,lifecycle`.
 
-An agent can have only one output policy. If a team writes its own while your pack has one, compiling fails. Decide first whether the choice belongs to the company or to the team.
+## Verify enforcement at deploy time
 
-## Add tools, skills, and servers
+Attach the pack in CI or deploy through your stamped binary (`./dist/acme compile ./sales --output ./out`). Harnest records the active pack name, version, content SHA-256 digest, rule counts, and hook kinds in the compiled governance summary returned on `/agent` and visible in Harnest Studio.
 
-The same extension can carry more. Add the folder and its capability:
+For multiple teams sharing a pack, remember:
 
-```bash
-harnest extensions init acme_directory --contribute tools,skills
-```
+- **Composition is non-relaxable.** Adding a team pack with `--pack ./team-pack` can tighten rules, but never loosen rules set by the company pack.
+- **Updates take effect on rebuild.** After changing `pack.yaml` or hooks, increment `version`, re-run `harnest pack build`, and roll out the updated binary or pack folder.
 
-Every agent then has the tools in `extensions/acme_directory/tools/`. Keep this for things that nearly every agent needs. Each tool takes space in the model's context, and a model with many tools chooses less well.
-
-See [create an extension](/harnest/build/extensions/create) for how to write one.
-
-## What this does and does not guarantee
-
-The rule is in every agent that was compiled with **your command**. Someone who runs plain `harnest compile` gets an agent without it.
-
-If a rule matters for safety, check it where you deploy. Let only your build system publish agents, and let it use the company command. You can also look for the extension in the compiled agent:
-
-```bash
-test -d ./out/source/extensions/acme_guard
-```
-
-Rules also need a new build to take effect. After you change the pack, publish the command and compile the agents again.
+See [governance rules](/harnest/build/project-packs/governance) for the full composition matrix.

@@ -2,152 +2,63 @@
 icon: "chart-pie"
 title: "Token use and budgets"
 sidebarTitle: "Token use and budgets"
-description: "See where your tokens go, stop an agent that uses too many, and send less to the model."
+description: "Track token usage, cap per-turn budgets, compact long histories, and trim tool payloads."
 ---
 
-You pay for every token a model reads. And it reads the whole conversation again for each step, with every tool result in it. An agent that calls six tools may read the first result six times.
+Every turn resends conversation history and tool results to the model. An agent that makes six tool calls reads earlier results repeatedly. Use `TokenPolicy` and `CompactionConfig` in Go to observe usage, enforce per-request caps, and keep prompts compact.
 
-A `TokenPolicy` helps in three steps. First it shows you the numbers. Then it can stop an agent that goes too far. And it can send less. Each step is off until you turn it on.
+## Observe, enforce, and trim with `TokenPolicy`
 
-## 1. Look
-
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-from harnest.tokens import TokenPolicy
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    token_policy=TokenPolicy(),
-)
+```go agent.go
+root := harnest.NewAgent(harnest.AgentConfig{
+	Name:     "support",
+	Model:    harnest.FromOpenAIEnvironment(),
+	MaxSteps: 8,
+	TokenPolicy: &harnest.TokenPolicy{
+		MaxInputTokens:     24_000,
+		MaxOutputTokens:    2_000,
+		MaxTotalTokens:     26_000,
+		KeepRecentTurns:    6,
+		MaxToolResultChars: 4_000,
+		OnExceed:           "fail",
+		DryRun:             true, // Log violations first before enforcing.
+	},
+})
 ```
 
-This changes nothing. It writes a log entry from `harnest.tokens` for each model call, with the tokens read and written. To send the numbers to your own system, add an `observer`:
-
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-from harnest.tokens import TokenPolicy, TokenReport
-
-
-def record(report: TokenReport) -> None:
-    if report.input_tokens is not None:
-        print(report.agent_name, report.model_calls, report.input_tokens, report.output_tokens)
-
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    token_policy=TokenPolicy(observer=record),
-)
-```
-
-Reports have only numbers, never text. Watch for a few days, and look for what is large: long conversations, big tool results, or many calls for one question.
-
-## 2. Set a limit
-
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-from harnest.tokens import TokenPolicy
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    token_policy=TokenPolicy(
-        enforce=True,
-        max_model_calls=8,
-        max_input_tokens=24_000,
-        max_output_tokens=2_000,
-    ),
-)
-```
-
-| Setting | What it limits |
+| Field | What it controls |
 |---|---|
-| `max_model_calls` | Calls for one request. This stops an agent that goes round in circles |
-| `max_input_tokens` | What one call may read |
-| `max_output_tokens` | What one call may write |
-| `context_window`, `reserve_output_tokens` | What one call may read and write together, if the model has a fixed size |
+| `MaxInputTokens` | Upper bound on prompt tokens per request |
+| `MaxOutputTokens` | Upper bound on generated tokens per request |
+| `MaxTotalTokens` | Combined token cap for input + output |
+| `KeepRecentTurns` | Retain only the latest N exchanges in the prompt (stored session history stays intact) |
+| `MaxToolResultChars` | Truncate oversized tool responses before sending them back to the model |
+| `OnExceed` | Behavior when a budget is crossed |
+| `DryRun` | Observe and record breaches without blocking requests |
+| `ToolSelector` | Filter the tool list sent on a turn to reduce schema tokens |
+| `RequestTransform` | Customize outgoing messages before the model call |
 
-When a limit is reached, Harnest does not make the call. The request fails with [`TokenBudgetExceeded`](/harnest/reference/api/tokens#tokenbudgetexceeded). If the answer was already being streamed, the user has seen the first part.
+Start with `DryRun: true` while watching telemetry and [evaluations](/harnest/build/evaluations), then turn enforcement on once your thresholds match real traffic.
 
-Try your numbers without `enforce=True` first. The report then says in `exceeded` which limits *would* have been reached.
+## Automatic history compaction
 
-These limits protect you from accidents. They are not a spending limit for a month, because they count for each request again.
+For long-running conversations, enable `CompactionConfig` on `AgentConfig` so Harnest compacts older context before reaching the model's context window:
 
-## 3. Send less
-
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-from harnest.tokens import TokenPolicy
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    token_policy=TokenPolicy(
-        keep_recent_turns=6,
-        max_tool_result_chars=4_000,
-    ),
-)
+```go agent.go
+root := harnest.NewAgent(harnest.AgentConfig{
+	Name:  "support",
+	Model: harnest.FromOpenAIEnvironment(),
+	Compaction: &harnest.CompactionConfig{
+		Enabled:      true,
+		TriggerRatio: 0.75,
+	},
+})
 ```
 
-`keep_recent_turns` sends only the last six exchanges with the user. `max_tool_result_chars` shortens long tool results.
-
-The conversation itself is not changed. Users still see all of it, and you can remove the setting later. But the model no longer knows what was said before. If the customer gave the order number in the first message, the agent may have to ask again.
-
-So compare before and after with your [evaluations](/harnest/build/evaluations), and look at the quality as well as the tokens. Often it is better to fix the cause. Let the tool return less, or move long instructions into an [Agent Skill](/harnest/build/agent-skills).
-
-## Offer fewer tools
-
-Every tool's description is sent with every call. If the agent has many, choose the ones that fit:
-
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-from harnest.tokens import TokenPolicy, TokenRequest
-
-BILLING = {"lookup_invoice", "refund_order"}
-
-
-def choose_tools(request: TokenRequest) -> list[str]:
-    """Offer billing tools only if the conversation mentions money."""
-    names = [tool["name"] for tool in request.tools]
-    text = str(request.messages).casefold()
-    if "invoice" in text or "refund" in text:
-        return names
-    return [name for name in names if name not in BILLING]
-
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    token_policy=TokenPolicy(tool_selector=choose_tools),
-)
-```
-
-You can remove tools this way, but not add any. With `request_transform`, you can also change the messages, for example to replace old ones with a summary. The messages are in the format of your framework. Keep each tool call together with its result, or the model refuses the request. See [strategy callbacks](/harnest/reference/api/tokens#strategy-callbacks).
+You can also move bulky procedural text out of `instructions.md` into [Agent Skills](/harnest/build/agent-skills) so the agent loads only the instructions relevant to the current turn.
 
 ## Good to know
 
-- **The count before a call is an estimate**: one token for every four characters. After the call, the report has the provider's real number. For a better estimate, pass your own `count_tokens`.
-- **Each agent has its own policy.** A policy on the main agent does not apply to its SubAgents or to the agents in a graph.
-- **Retries inside the provider's library are not counted.**
-- **Live audio** with ADK does not work with a policy. Do not set one.
-
-## Change the policy for some requests
-
-Server code of your own can replace the policy for a moment, for example for a customer with a larger plan:
-
-```python
-from harnest.tokens import TokenPolicy, token_policy_scope
-
-with token_policy_scope(TokenPolicy(enforce=True, max_model_calls=20), agent_name="support"):
-    result = await driver.invoke(request)
-```
-
-`driver` and `request` belong to the [embedded runtime](/harnest/runtime/serving). The scope must stay open until the answer is complete. It works only for agents that already have a policy. To prepare an agent without changing anything yet, use `TokenPolicy(enabled=False)`.
-
-A client cannot change the policy through the HTTP API.
+- Each agent and [SubAgent](/harnest/build/subagents) applies its own `TokenPolicy`.
+- Use `MaxSteps` and `DoomLoopThreshold` on `AgentConfig` to stop repetitive tool loops early.
+- See the [Go SDK reference](/harnest/reference/api/go-sdk) for exact callback signatures on `ToolSelectorFunc` and `RequestTransformFunc`.

@@ -5,197 +5,288 @@ sidebarTitle: "Sessions"
 description: "Keep conversations, and save your own data with them."
 ---
 
-A session is one conversation between a user and your agent. After each answer, Harnest saves the messages. With the next question, it gives them to the model again. That is why a user can say "and the other one?" and be understood.
+A session is one conversation between a user and your agent. After each answer, Harnest saves the messages. With the next question, it sends them to the model again. That is why a user can say "and the other one?" and be understood.
 
 ## Choose where they are kept
 
-A new project keeps sessions in memory, so they are gone after a restart. For real users, use a database:
+By default, Harnest stores sessions in memory with zero external setup, which clears on restart. For real users, configure built-in SQLite or wire one of the opt-in Go store modules (`sdk/go/stores/postgres` or `sdk/go/stores/redis`).
 
 <Tabs>
   <Tab title="PostgreSQL">
-    ```python lifecycle/storage.py
-    import os
+    ```go lifecycle/storage.go
+    package lifecycle
 
-    from harnest import lifecycle
-    from harnest.store import PostgresStore
+    import (
+    	"context"
+    	"os"
 
+    	"github.com/usefused/harnest/sdk/go/harnest"
+    	"github.com/usefused/harnest/sdk/go/stores/postgres"
+    )
 
-    @lifecycle.storage.sessions
-    def sessions():
-        return PostgresStore(os.environ["DATABASE_URL"])
+    func RegisterStorage(ctx context.Context, reg *harnest.Registry) (*postgres.Store, error) {
+    	store, err := postgres.New(ctx, postgres.Config{
+    		DSN:          os.Getenv("DATABASE_URL"),
+    		TablePrefix:  "harnest_",
+    		CreateSchema: true,
+    	})
+    	if err != nil {
+    		return nil, err
+    	}
+    	reg.RegisterSessionStore(store)
+    	return store, nil
+    }
     ```
+
+    `postgres.Store` implements `harnest.SessionStore` using `pgx/v5` and stores both session records and durable journal entries.
   </Tab>
   <Tab title="Redis">
-    ```python lifecycle/storage.py
-    import os
+    ```go lifecycle/storage.go
+    package lifecycle
 
-    from harnest import lifecycle
-    from harnest.store import RedisStore
+    import (
+    	"os"
 
+    	"github.com/usefused/harnest/sdk/go/harnest"
+    	"github.com/usefused/harnest/sdk/go/stores/redis"
+    )
 
-    @lifecycle.storage.sessions
-    def sessions():
-        return RedisStore(os.environ["REDIS_URL"])
+    func RegisterStorage(reg *harnest.Registry) (*redis.Store, error) {
+    	store, err := redis.New(os.Getenv("REDIS_URL"), "harnest")
+    	if err != nil {
+    		return nil, err
+    	}
+    	reg.RegisterSessionStore(store)
+    	return store, nil
+    }
     ```
 
-    Turn on persistence in Redis, and do not let it delete keys when memory is full.
+    Turn on persistence in Redis, and do not configure eviction policies that delete keys when memory is full. To reuse an existing `go-redis/v9` client, call `redis.NewWithClient(client, "harnest")`.
   </Tab>
-  <Tab title="Memory">
-    ```python lifecycle/storage.py
-    from harnest import lifecycle
-    from harnest.store import MemoryStore
-
-
-    @lifecycle.storage.sessions
-    def sessions():
-        return MemoryStore()
-    ```
+  <Tab title="SQLite / Memory">
+    With no custom store registered, the Harnest runtime uses its built-in in-memory or SQLite session store with zero external dependencies. Use `harnest.RegisterSessionStore(store)` only when replacing the default backend or declaring protected state keys.
   </Tab>
 </Tabs>
 
-There must be exactly one `@lifecycle.storage.sessions` function in the project. The same database can hold [unfinished work](/harnest/runtime/checkpoints-and-storage#use-one-database-for-everything) as well.
+When you compile your Go app or run `harnest serve . --reload`, close the returned store on shutdown (or register it with `harnest.RegisterResource`).
 
 ## Use them from your app
 
 | Request | What it does |
 |---|---|
-| `POST /responses` without `sessionId` | Starts a conversation. The answer contains its `sessionId` |
-| `POST /responses` with `sessionId` | Continues it |
-| `GET /sessions` | Lists the user's conversations |
-| `GET /sessions/{id}` | Returns one, with its messages |
-| `DELETE /sessions/{id}` | Deletes it, with its data and everything that was still waiting in it |
+| `POST /responses` without `sessionId` | Starts a conversation. The answer contains its `sessionId`. |
+| `POST /responses` with `sessionId` | Continues it. |
+| `GET /sessions` | Lists the user's conversations. |
+| `GET /sessions/{id}` | Returns one session with its messages. |
+| `DELETE /sessions/{id}` | Deletes it along with its data and pending waits. |
 
-A user sees only their own. See [HTTP API](/harnest/reference/http-api).
+A user sees only their own sessions. See [HTTP API](/harnest/reference/http-api).
 
 ## Store session-scoped data
 
-Some things belong to a conversation but are not messages. The user opened order A-100, and the next three tools all need to know. Save it with the session:
+Some facts belong to a single conversation rather than the message transcript. For example, a user opens order `A-100`, and the next three tools all work with that order. Save it in session state using `ctx.state`:
 
 <CodeGroup>
 
-```python tools/open_order.py
-from harnest import context
-from harnest.agent import tool
+```typescript tools/open_order.ts
+import { s, tool } from "@harnest/unit";
 
+export default tool({
+  description: "Open an order. Other tools then work with this one.",
+  input: {
+    order_id: s.string().describe("Order identifier to open."),
+  },
+  async run(ctx, { order_id }) {
+    await ctx.state.set("order_id", order_id);
+    return `Order ${order_id} is open.`;
+  },
+});
+```
 
-@tool
-async def open_order(order_id: str) -> str:
-    """Open an order. Other tools then work with this one."""
-    await context.session.set("order_id", order_id)
-    return f"Order {order_id} is open."
+```typescript tools/add_note.ts
+import { s, tool } from "@harnest/unit";
+
+export default tool({
+  description: "Add a note to the open order.",
+  input: {
+    text: s.string().describe("Note text to attach."),
+  },
+  async run(ctx, { text }) {
+    const orderId = await ctx.state.get<string>("order_id");
+    if (!orderId) {
+      return "No order is open. Ask the user which one they mean.";
+    }
+    const notes = (await ctx.state.get<string[]>("notes")) ?? [];
+    await ctx.state.set("notes", [...notes, text]);
+    return `Added a note to ${orderId}.`;
+  },
+});
 ```
 
 ```python tools/add_note.py
-from harnest import context
-from harnest.agent import tool
+from unit import UnitContext, tool
 
 
-@tool
-async def add_note(text: str) -> str:
-    """Add a note to the open order."""
-    order_id = await context.session.get("order_id")
-    if order_id is None:
+@tool(description="Add a note to the open order.")
+async def add_note(ctx: UnitContext, text: str) -> str:
+    order_id = await ctx.state.get("order_id")
+    if not order_id:
         return "No order is open. Ask the user which one they mean."
-    notes = await context.session.get("notes", [])
-    await context.session.set("notes", [*notes, text])
+    notes = (await ctx.state.get("notes")) or []
+    await ctx.state.set("notes", [*notes, text])
     return f"Added a note to {order_id}."
 ```
 
 </CodeGroup>
 
-The model does not see this data. It sees only what your tools return. So this is also a place for things that the model should not read.
+The model does not see session state directly; it sees only what your tools return. Values must be JSON-serializable. Use `ctx.state.update({...})` to write several keys at once, `ctx.state.delete(key)` to remove one, and `ctx.state.namespace("orders")` to isolate keys by feature.
 
-Values must be JSON. `update({...})` sets several at once, and `delete(key)` removes one. If several parts of your code save data, give each its own corner with `context.session.namespace("orders")`.
+For facts that must survive across *every* conversation, use [long-term memory](/harnest/runtime/long-term-memory).
 
-For something to remember in *every* conversation, use [long-term memory](/harnest/runtime/long-term-memory).
+### Data that your users must not see
 
-## Register a domain repository
+The model cannot read session state, but clients can read public session state from `GET /sessions/{id}` as `applicationData`. That is fine for an order ID, but not for a fraud score or billing tier.
 
-Orders, customers, and tickets are not session data. They are in your own database. You can open the connection in each tool, but then every call opens a new one. Register it once, and Harnest opens it when the server starts and closes it when the server stops:
+Use server-private state for internal values that only your code can read and update:
 
 <CodeGroup>
 
-```python lib/orders.py
-import asyncpg
+```typescript tools/check_order.ts
+import { s, tool } from "@harnest/unit";
 
-
-class Orders:
-    """The order database."""
-
-    def __init__(self, url: str) -> None:
-        self._url = url
-        self._pool = None
-
-    async def start(self) -> None:
-        self._pool = await asyncpg.create_pool(self._url)
-
-    async def close(self) -> None:
-        await self._pool.close()
-
-    async def status(self, order_id: str, user_id: str) -> str | None:
-        return await self._pool.fetchval(
-            "SELECT status FROM orders WHERE id = $1 AND user_id = $2",
-            order_id,
-            user_id,
-        )
+export default tool({
+  description: "Check whether an order can be refunded.",
+  input: {
+    order_id: s.string(),
+  },
+  async run(ctx, { order_id }) {
+    await ctx.state.serverSet("risk", "high");
+    return `A colleague will look at order ${order_id}.`;
+  },
+});
 ```
 
-```python lifecycle/orders.py
-import os
-
-from harnest import lifecycle
-from harnest.lib.orders import Orders
+```python tools/check_order.py
+from unit import UnitContext, tool
 
 
-@lifecycle.storage.custom("orders")
-def orders() -> Orders:
-    return Orders(os.environ["ORDERS_DATABASE_URL"])
-```
-
-```python tools/order_status.py
-from harnest import context
-from harnest.agent import tool
-from harnest.lib import orders
-
-
-@tool
-async def order_status(order_id: str) -> str:
-    """Look up the status of one of the user's orders."""
-    store = context.storage("orders", orders.Orders)
-    status = await store.status(order_id, context.user_id)
-    return status or "You have no such order."
+@tool(description="Check whether an order can be refunded.")
+async def check_order(ctx: UnitContext, order_id: str) -> str:
+    await ctx.state.server_set("risk", "high")
+    return f"A colleague will look at order {order_id}."
 ```
 
 </CodeGroup>
 
-The class needs `async` methods called `start` and `close`. Everything else is up to you. Passing the class to `context.storage` is optional. It gives you completion in your editor, and an error if the types do not match.
+`serverGet` / `server_get`, `serverDelete` / `server_delete`, and `serverSnapshot` / `server_snapshot` manage private keys. A Go [model hook](/harnest/runtime/lifecycle/invocation-hooks#control-a-model-call) receives them in `mc.ServerState`.
 
-Always filter by `context.user_id`, as here. Harnest protects its own data, but it does not know who owns an order.
+Clients can also pass initial `state` when creating a session. Protect specific keys from client writes with `harnest.RegisterProtectedStateKeys("risk_tier", "plan")` (or pass them as trailing arguments to `harnest.RegisterSessionStore(store, "risk_tier", "plan")`). You can also lock down whole key prefixes with `ProtectedStatePrefixes` in `harnest.ServerConfig`. Keys starting with `_harnest` are always protected.
 
-## Many conversations at once
+## Set expiry and visibility per session
 
-PostgreSQL lends one connection to each conversation while the agent is answering, so that two answers never write over each other. With long answers and many users, these can use up the pool. Give them their own:
+Use `BeforeCreateSession` and `BeforeListSessions` in Go to adjust session TTL, hidden status, and initial server state when a session is created or listed:
 
-```python lifecycle/storage.py
-import os
+```go lifecycle/session_policy.go
+package lifecycle
 
-from harnest import lifecycle
-from harnest.store import PostgresStore
+import (
+	"context"
 
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-@lifecycle.storage.sessions
-def sessions():
-    return PostgresStore(
-        os.environ["DATABASE_URL"],
-        pool_options={"min_size": 2, "max_size": 20},
-        lease_pool_options={"min_size": 2, "max_size": 50},
-    )
+func RegisterSessionPolicy(reg *harnest.Registry) {
+	reg.BeforeCreateSession(func(_ context.Context, req *harnest.SessionCreateHookRequest) error {
+		if req.Principal.Claims["client_surface"] == "cli" {
+			req.SetTTLSeconds(1800)
+			req.SetHidden(true)
+			req.ServerState = map[string]any{"surface": "cli"}
+		}
+		return nil
+	})
+
+	reg.BeforeListSessions(func(_ context.Context, q *harnest.SessionListHookQuery) error {
+		if q.Principal.Claims["client_surface"] == "cli" {
+			q.SetIncludeHidden(true)
+		}
+		return nil
+	})
+}
 ```
 
-`lease_pool_options` sets how many answers can be written at the same time. `pool_options` is for everything else, such as listing conversations. Together they must stay below what your database allows, for all servers.
+Claims come from your [sign-in hook](/harnest/runtime/authentication-and-credentials). A hidden session is only omitted from `GET /sessions`—its owner can still fetch it by ID, so do not use `Hidden` to protect secrets.
+
+When a session expires in `postgres.Store` or `redis.Store`, reads stop returning it immediately. `postgres.Store` filters rows by `expires_at > NOW()`, and `redis.Store` attaches the `ExpiresAt` duration as a Redis TTL. Deleting a session also deletes its durable journal entries. [Long-term memories](/harnest/runtime/long-term-memory) remain intact.
+
+## Register a domain repository
+
+Orders, customers, and tickets belong in your own database rather than session state. Register a named `harnest.CustomStore` once in Go so tools in any language can call it through `ctx.storage(name)` without opening a fresh connection per call:
+
+<CodeGroup>
+
+```go lifecycle/orders.go
+package lifecycle
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+type OrderRepo struct{}
+
+func (o *OrderRepo) Call(ctx context.Context, method string, args map[string]any) (any, error) {
+	switch method {
+	case "status":
+		orderID, _ := args["order_id"].(string)
+		userID, _ := args["user_id"].(string)
+		// Query your database filtered by both orderID and userID.
+		return map[string]any{"order_id": orderID, "user_id": userID, "status": "shipped"}, nil
+	default:
+		return nil, fmt.Errorf("unknown orders method %q", method)
+	}
+}
+
+func RegisterOrders(reg *harnest.Registry) {
+	reg.RegisterCustomStore("orders", &OrderRepo{})
+}
+```
+
+```typescript tools/order_status.ts
+import { s, tool } from "@harnest/unit";
+
+export default tool({
+  description: "Look up the status of one of the user's orders.",
+  input: {
+    order_id: s.string().describe("Order identifier."),
+  },
+  async run(ctx, { order_id }) {
+    const result = await ctx.storage("orders").status<{ status?: string }>({
+      order_id,
+      user_id: ctx.principal,
+    });
+    return result.status ?? "You have no such order.";
+  },
+});
+```
+
+```python tools/order_status.py
+from unit import UnitContext, tool
+
+
+@tool(description="Look up the status of one of the user's orders.")
+async def order_status(ctx: UnitContext, order_id: str) -> str:
+    result = await ctx.storage("orders").status(order_id=order_id, user_id=ctx.principal)
+    return result.get("status") or "You have no such order."
+```
+
+</CodeGroup>
+
+Always filter queries by the authenticated caller ID (`ctx.principal`). Harnest isolates its own session and memory stores, but your custom store enforces ownership for your domain tables. If your repository holds a connection pool, implement `Start(ctx)` and `Close(ctx)` and register it with `harnest.RegisterResource("orders-pool", repo)`.
 
 ## Good to know
 
-- Conversations survive a [switch between ADK and LangGraph](/harnest/runtime/adk-and-langgraph#switch-frameworks).
-- For photos and other files, see [media](/harnest/build/models-and-libraries/store-and-retrieve-media).
-- To write a store for another database, see the [store reference](/harnest/reference/api/store).
+- For images, audio, and uploaded files, see [media](/harnest/build/models-and-libraries/store-and-retrieve-media).
+- To implement a custom session store for another database, implement the `harnest.SessionStore` interface documented in the [Go SDK reference](/harnest/reference/api/go-sdk).
+- For governance across external ADK and LangGraph apps, see [ADK and LangGraph](/harnest/runtime/adk-and-langgraph).

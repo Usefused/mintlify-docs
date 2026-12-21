@@ -2,31 +2,49 @@
 title: "Build agents for production."
 sidebarTitle: "Overview"
 icon: "compass"
-description: "Harnest is a production harness for Google ADK and LangGraph agents."
+description: "Harnest is a pure-Go agent harness with polyglot tools, embedded runtimes, and drop-in governance for Google ADK and LangGraph."
 ---
 
 import { HarnestProjectExplorer } from "/snippets/harnest-project-explorer.jsx";
 
 A demo agent takes an afternoon. A production agent also needs a server, conversation storage, authentication, approvals, background work, tests, and a way to see what went wrong. Most teams build these again for every agent.
 
-Harnest provides them once. You write the parts that are specific to you, such as instructions, tools, and rules. Harnest runs them on Google ADK or LangGraph and adds the rest. It is open source under Apache 2.0, and built and maintained by [Fused](https://usefused.com).
+Harnest provides them once. It is a pure-Go CLI, compiler, native turn-loop runtime, and visual Studio built and maintained by [Fused](https://usefused.com) under Apache 2.0. You can run standalone folder agents directly on Harnest, embed the Harnest `Runtime` inside your Node/TypeScript or Python app, or attach Harnest Pack governance to existing Google ADK and LangGraph apps without moving them.
 
 [Build your first agent →](/harnest/get-started/install)
 
+## Three ways to use Harnest
+
+<CardGroup cols={3}>
+  <Card title="Standalone folder agents" icon="folder-tree" href="/harnest/get-started/initialize">
+    Scaffold a zero-code agent folder or add Go, TypeScript, Python, and WASM units. Serve, test, open Studio, or compile to one executable.
+  </Card>
+  <Card title="Embedded Agents" icon="cube" href="/harnest/build/embedded-agents">
+    Embed the native Go `Runtime` inside your Node/TypeScript or Python application with offline SDK installs, streaming, approvals, and optional Packs.
+  </Card>
+  <Card title="ADK & LangGraph Governance" icon="shield-check" href="/harnest/runtime/adk-and-langgraph">
+    Keep running your existing Google ADK or LangGraph app and attach `harnest.adk.govern` or `harnest.langgraph.govern` for policy enforcement.
+  </Card>
+</CardGroup>
+
 ## An agent is a folder
 
-Each kind of thing has its own place. Add a file to `tools/`, and the agent has a new tool. There is nothing to register.
+Each kind of capability has its own place. Add a file to `tools/` in Go, TypeScript, Python, or WASM, and the agent gets a new tool. There is nothing to register and no Python virtual environment to manage.
 
 <CodeGroup>
 
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-)
+```yaml config.yaml
+apiVersion: harnest.dev/v1alpha1
+kind: Agent
+metadata:
+  name: support-agent
+  displayName: Support Agent
+spec:
+  interfaces:
+    cli: true
+  environment:
+    OPENAI_MODEL: gpt-5-mini
+    OPENAI_BASE_URL: https://api.openai.com/v1
 ```
 
 ```markdown instructions.md
@@ -34,24 +52,53 @@ You are a support agent for an online shop.
 Look up an order before you answer questions about it.
 ```
 
-```python tools/lookup_order.py
-from harnest.agent import tool
+```go agent.go
+// Optional: add --lang go to author the root agent in Go.
+package main
 
-@tool
-def lookup_order(order_id: str) -> dict:
-    """Look up an order when the customer asks about its status."""
-    return {"order_id": order_id, "status": "delivered"}
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+    Name:  "support_agent",
+    Model: harnest.FromOpenAIEnvironment(),
+})
 ```
 
-```python tools/refund_order.py
-from harnest.agent import tool
-from harnest.agent.approval import require_human_approval
+```go tools/lookup_order.go
+package main
+
+import "github.com/usefused/harnest/sdk/go/unit"
+
+type OrderInput struct {
+    OrderID string `json:"order_id" doc:"Order identifier"`
+}
+
+func main() {
+    unit.Run("lookup_order", unit.Tool(func(ctx *unit.Ctx, in OrderInput) (any, error) {
+        return map[string]any{"order_id": in.OrderID, "status": "delivered"}, nil
+    }))
+}
+```
+
+```ts tools/check_inventory.ts
+import { tool, s } from "@harnest/unit";
+
+export default tool({
+  description: "Check stock count for a SKU.",
+  input: { sku: s.string("Product SKU") },
+  async run(_ctx, { sku }) {
+    return { sku, inStock: true, quantity: 14 };
+  },
+});
+```
+
+```python tools/format_receipt.py
+from unit import tool
 
 @tool
-@require_human_approval(message="Refund order {order_id}?")
-def refund_order(order_id: str) -> dict:
-    """Refund an order when the customer asks for their money back."""
-    return {"order_id": order_id, "refunded": True}
+def format_receipt(order_id: str) -> dict:
+    """Format a short receipt summary for an order."""
+    return {"order_id": order_id, "summary": f"Receipt ready for {order_id}"}
 ```
 
 ```bash Run it
@@ -59,6 +106,8 @@ harnest serve . --reload
 ```
 
 </CodeGroup>
+
+When you leave out `agent.go`, Harnest runs your folder directly using `config.yaml` and `instructions.md`. Python tools use the stdlib-only `unit` SDK on your host `python3`, with no virtualenvs or wheels required. Go and TypeScript units sync with `harnest units sync`, and WASM modules run in-process via `wazero`.
 
 ## Explore a Harnest project
 
@@ -75,7 +124,10 @@ Select a file to see what it does.
     Instructions, models, graphs, and typed output.
   </Card>
   <Card title="Tools" icon="wrench" href="/harnest/build/agent-tools">
-    Functions the agent can call, in Python, Go, or JavaScript.
+    Functions the agent can call, in Go, TypeScript, Python, or WASM.
+  </Card>
+  <Card title="Embedded Agents" icon="cube" href="/harnest/build/embedded-agents">
+    Run Harnest `Runtime` inside Node/TypeScript or Python apps.
   </Card>
   <Card title="MCP and APIs" icon="plug" href="/harnest/build/mcp-client">
     Tools from other servers and from REST APIs.
@@ -94,6 +146,9 @@ Select a file to see what it does.
 ### Make it dependable
 
 <CardGroup cols={3}>
+  <Card title="ADK & LangGraph governance" icon="shield-check" href="/harnest/runtime/adk-and-langgraph">
+    Enforce Pack policies inside existing Python apps.
+  </Card>
   <Card title="Human in the loop" icon="user-check" href="/harnest/build/human-in-the-loop">
     Ask a person before a risky step.
   </Card>
@@ -105,9 +160,6 @@ Select a file to see what it does.
   </Card>
   <Card title="Memory and storage" icon="database" href="/harnest/runtime/checkpoints-and-storage">
     Conversations, user memory, and files.
-  </Card>
-  <Card title="Users and permissions" icon="key" href="/harnest/runtime/authentication-and-credentials">
-    Know who is calling, and limit what they can do.
   </Card>
   <Card title="Lifecycle hooks" icon="arrows-rotate" href="/harnest/runtime/lifecycle">
     Rules that run every time, whatever the model decides.
@@ -132,8 +184,8 @@ Select a file to see what it does.
   <Card title="Channels and interfaces" icon="comments" href="/harnest/runtime/ag-ui">
     Chat interfaces, messaging apps, and other agents.
   </Card>
-  <Card title="Deploy" icon="cloud-arrow-up" href="/harnest/runtime/serving/production">
-    Compile, containerize, and run in production.
+  <Card title="Compile & deploy" icon="cloud-arrow-up" href="/harnest/build/compile">
+    Compile to a single executable or containerize for production.
   </Card>
 </CardGroup>
 
@@ -141,7 +193,7 @@ Select a file to see what it does.
 
 <Tabs>
   <Tab title="CLI">
-    [Install Harnest](/harnest/get-started/install), then [create a project](/harnest/get-started/initialize) with ADK or LangGraph.
+    [Install Harnest](/harnest/get-started/install), then [create a project](/harnest/get-started/initialize) with `harnest init my-agent`.
   </Tab>
   <Tab title="Studio">
     Open [Harnest Studio](/harnest/studio/overview) to build and test agents in a local workspace.
@@ -150,7 +202,11 @@ Select a file to see what it does.
     harnest studio --workspace /path/to/agents
     ```
   </Tab>
-  <Tab title="Existing agent">
-    Already have an ADK or LangGraph agent? [Wrap it](/harnest/get-started/migrate) in advanced mode. You keep your routing and tools.
+  <Tab title="Embedded or existing app">
+    Install the offline SDK with `harnest sdk install node` or `harnest sdk install python`. Embed a new [Harnest Runtime](/harnest/build/embedded-agents), or [govern an existing ADK or LangGraph app](/harnest/runtime/adk-and-langgraph).
   </Tab>
 </Tabs>
+
+## API reference
+
+Browse the [API reference overview](/harnest/reference/api/overview), [Go SDK](/harnest/reference/api/go-sdk), [Python SDK](/harnest/reference/api/python-sdk), [Node SDK](/harnest/reference/api/node-sdk), [Governance](/harnest/reference/api/governance), and [CLI](/harnest/reference/api/cli).

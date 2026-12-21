@@ -2,80 +2,42 @@
 title: "Threadify extension"
 sidebarTitle: "Threadify"
 icon: "diagram-project"
-description: "Let an agent take part in a business process that other services also work on."
+description: "Connect an agent to Threadify so it can coordinate steps across multiple services under a shared contract."
 ---
 
-A refund usually involves several systems. The payment service confirms the original payment, an agent talks to the customer, and a person approves. [Threadify](https://threadify.dev) keeps all of those steps on one shared record, called a thread, and checks them against a contract. The contract says who may do what, and in which order.
+A refund usually involves several systems. The payment service confirms the original payment, an agent talks to the customer, and a person approves. [Threadify](https://threadify.dev) keeps all of those steps on one shared record, called a thread, and validates them against a contract that specifies who may act and in what order.
 
-This extension connects your agent to Threadify. A tool can record a step, ask for permission before it acts, and react to steps that other services complete.
+This extension connects your agent to Threadify so tools can record steps, wait for permission before acting, and react to steps completed by other services.
 
-Use it when the agent is one participant among several. If the agent only needs a person to approve something, [human approvals](/harnest/build/agent-tools/human-approvals) are simpler and need no other service.
+Use it when your agent participates in a workflow shared with other services. If you only need a person to approve a single tool call, [human approvals](/harnest/build/agent-tools/human-approvals) are simpler and need no external service.
 
 ## Install it
 
-The extension is in the Harnest repository. From a checkout of it, run:
+Install the extension from a local checkout of the extension directory:
 
 ```bash
 harnest extensions install ./official-extensions/threadify --project my-agent
-harnest env sync my-agent
+harnest test my-agent
 ```
 
-Then set the address of your Threadify Engine and a key, in the environment where the agent runs:
+Then configure your Threadify Engine URL and API key in the environment where the agent runs:
 
 ```bash
 export THREADIFY_ENGINE_URL=https://threadify.example.com
 export THREADIFY_API_KEY=your-key
 ```
 
-The agent connects when it starts. If a value is missing or the Engine does not answer, the server does not start, so you find out before a customer does.
-
-| Optional setting | Default | What it does |
+| Optional variable | Default | Purpose |
 |---|---|---|
-| `THREADIFY_SERVICE_NAME` | The root agent's name | The name that other participants see |
-| `THREADIFY_SUBSCRIPTION_API_KEY` | `THREADIFY_API_KEY` | A separate key for receiving notifications |
-| `THREADIFY_MAX_IN_FLIGHT` | `10` | How many messages can wait for an answer at once |
-| `THREADIFY_CONNECT_TIMEOUT` | `10` | Seconds to wait for the connection |
-| `THREADIFY_DEBUG` | `false` | Extra logging from the Threadify SDK |
+| `THREADIFY_SERVICE_NAME` | Root agent's name | Participant name shown to other services |
+| `THREADIFY_SUBSCRIPTION_API_KEY` | `THREADIFY_API_KEY` | Separate key used for event subscriptions |
+| `THREADIFY_MAX_IN_FLIGHT` | `10` | Maximum concurrent messages awaiting a response |
+| `THREADIFY_CONNECT_TIMEOUT` | `10` | Connection timeout in seconds |
+| `THREADIFY_DEBUG` | `false` | Enables verbose Threadify SDK logging |
 
-The extension installs `threadify-sdk` 0.6 and needs an Engine that supports it.
+## Coordinate a refund step
 
-## Ask permission before acting
-
-This contract lets the `processor` service issue a refund only after payment has been verified and a person has approved. The tool checks that before it moves money.
-
-<CodeGroup>
-
-```python tools/issue_refund.py
-from uuid import NAMESPACE_URL, uuid5
-
-from harnest import context
-from harnest.agent import tool
-from harnest.extensions.threadify import threadify
-from harnest.lib import orders
-from threadify import WaitOptions
-
-
-@tool
-async def issue_refund(order_id: str) -> str:
-    """Refund an order that belongs to the customer."""
-    request = context.current()
-    order = await orders.find(order_id, owner=request.user_id)
-    attempt = str(uuid5(NAMESPACE_URL, f"refund:{request.invocation_id}:{order.id}"))
-
-    workflow = await threadify.join_thread(order.thread_id, role="processor")
-    grant = await workflow.wait_for(
-        "refund_issued", WaitOptions(timeout=10, invocation_id=attempt)
-    )
-
-    receipt = await orders.refund(order, idempotency_key=grant.invocation_id)
-    await (
-        workflow.step("refund_issued")
-        .idempotency_key(attempt)
-        .add_context({"receipt": receipt.id})
-        .success(wait_for=True)
-    )
-    return f"Refunded. Receipt {receipt.id}."
-```
+In a refund contract, the `processor` service may issue a refund only after payment verification and approval have succeeded. Always take the thread ID from your trusted order record rather than from model arguments, and pass a deterministic idempotency key to the payment system.
 
 ```gherkin contracts/refund.feature
 Feature: agent_refund
@@ -98,88 +60,17 @@ Rule: Issue refund
   And step "approval" must succeed before each invocation
 ```
 
-</CodeGroup>
+Use `wait_for` only for short waits measured in seconds. For approvals or external steps that can take hours, use [durable execution](/harnest/runtime/durable-execution).
 
-`orders` is your own module in `lib/`. The rest works like this:
+## React to steps from other services
 
-1. The order service already created the thread, and stored its ID with the order. The tool takes the thread ID from there, never from the model.
-2. `wait_for` asks Threadify whether `refund_issued` is allowed now. If it is not, or if no answer comes within 10 seconds, it raises an error and the tool stops before the payment.
-3. `attempt` is the same each time this refund is tried. The payment system uses it to ignore a repeated request.
-4. The last step records that the refund happened, so the other services can see it.
-
-If the payment call fails without a clear answer, do not try again straight away. The payment may have gone through. Ask the payment system first.
-
-`wait_for` keeps the request open while it waits, so use it for seconds. For a decision that takes hours, use [durable execution](/harnest/runtime/durable-execution).
-
-To start a thread from the agent, use `threadify.thread(key, {"contract": "agent_refund:1", "role": "processor"})`. Calling it again with the same key returns the same thread.
-
-## React to other services
-
-A handler runs when a step happens on a thread, even if nobody is talking to the agent. Put it in a file that the agent loads, such as one in `lifecycle/`.
-
-```python lifecycle/threadify_events.py
-from harnest.extensions.threadify import ThreadifyDelivery, threadify
-
-
-@threadify.on("step.success", "work_requested")
-async def receive(delivery: ThreadifyDelivery):
-    await delivery.record_step("work_received", role="processor")
-```
-
-Threadify sends a notification again if your handler fails or the server stops halfway. Write handlers so that running twice does no harm. `record_step` helps, because it uses the notification's ID to ignore a repeat.
-
-There is no user or session inside a handler. Work through the `delivery` object, and save anything that must survive a restart.
-
-## Try the complete example
-
-`examples/threadify-refund` in the Harnest repository contains a whole refund process: an agent, an order service, the contract, and a human approval. You need a running Threadify Engine, the `threadify-cli` command, and two API keys: one for the `orders` service and one for `processor`.
-
-<Steps>
-  <Step title="Install the extension and the contract">
-    ```bash
-    harnest extensions install ./official-extensions/threadify --project examples/threadify-refund
-    harnest env sync examples/threadify-refund
-    threadify-cli contracts create --file examples/threadify-refund/contracts/refund.feature
-    ```
-  </Step>
-  <Step title="Set the addresses and keys">
-    Do this in every terminal you use. Also set your model, for example `OPENAI_MODEL` and `OPENAI_API_KEY`.
-
-    ```bash
-    export THREADIFY_ENGINE_URL=http://127.0.0.1:8081
-    export THREADIFY_API_KEY=your-processor-key
-    export THREADIFY_ORDERS_API_KEY=your-orders-key
-    export REFUND_API_URL=http://127.0.0.1:8091
-    export REFUND_API_TOKEN=local-demo-key
-    ```
-  </Step>
-  <Step title="Start the order service">
-    This needs `threadify-sdk`, `httpx`, `fastapi`, and `uvicorn` in your Python environment.
-
-    ```bash
-    python -m uvicorn backend:app --app-dir examples/threadify-refund --port 8091
-    ```
-  </Step>
-  <Step title="Create an order and start the agent">
-    In a second terminal:
-
-    ```bash
-    python examples/threadify-refund/prepare.py O-42 _harnest_neutral
-    harnest serve examples/threadify-refund
-    ```
-
-    `_harnest_neutral` is the user that Harnest assumes when you have not set up sign-in. The order must belong to that user.
-  </Step>
-  <Step title="Ask for the refund">
-    Open the Playground, ask for a refund of order O-42, and approve it. The thread in Threadify now shows every step, from payment to refund.
-  </Step>
-</Steps>
+Write Threadify event handlers to be idempotent. Threadify redelivers notifications if a handler fails or the server restarts mid-flight, so pass the delivery's notification ID when recording follow-up steps to ignore duplicates safely.
 
 <CardGroup cols={2}>
   <Card title="Send business activity to Threadify" icon="chart-line" href="/harnest/runtime/telemetry/threadify">
     Record what the agent did on the same threads.
   </Card>
-  <Card title="API reference" icon="code" href="/harnest/reference/api/extensions-threadify">
-    Every class and method in the extension.
+  <Card title="API overview" icon="code" href="/harnest/reference/api/overview">
+    Browse the Go, Python, Node, Governance, and CLI references.
   </Card>
 </CardGroup>

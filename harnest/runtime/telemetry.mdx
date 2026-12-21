@@ -5,53 +5,78 @@ sidebarTitle: "Overview"
 description: "See what your agent did, how long it took, and where it failed."
 ---
 
-When an agent gives a strange answer, you need to know what happened inside: which tools it called, what failed, and which step was slow. Telemetry records this as **traces** and **logs**.
+When an agent produces an unexpected answer, you need to see what happened inside: which tools ran, which step was slow, and where an error occurred. Telemetry records this as **traces** and **logs**.
 
-A trace shows one request as a tree of timed steps. Harnest creates steps for the agent, each model call, and each tool call without any setup. You add steps and log lines for your own code.
+A trace represents one invocation as a tree of timed spans. Harnest creates spans for the agent run, each model call, and each tool call automatically. You can also emit structured logs from your units and register custom Go `SpanExporter` implementations.
 
-## Add your own logs and steps
+## Log from tools and register a custom span exporter
 
 <CodeGroup>
 
-```python tools/search_catalog.py
-from harnest.agent import tool
-from harnest.lib.search import find_products
+```typescript tools/search_catalog.ts
+import { s, tool } from "@harnest/unit";
 
-@tool
-async def search_catalog(query: str) -> list[str]:
-    """Search the product catalog."""
-    return await find_products(query)
+export default tool({
+  description: "Search the product catalog.",
+  input: {
+    query: s.string().describe("Search text."),
+  },
+  async run(ctx, { query }) {
+    ctx.log("info", `catalog search started for ${query.length} chars`);
+    const results = ["one", "two", "three"];
+    ctx.log("info", `catalog search completed results=${results.length}`);
+    return results;
+  },
+});
 ```
 
-```python lib/search.py
-from harnest.logging import get_logger
-from harnest.tracing import span, traced
+```python tools/search_catalog.py
+from unit import UnitContext, tool
 
-logger = get_logger("catalog")
 
-@traced("catalog.search")
-async def find_products(query: str) -> list[str]:
-    """This function appears as one step in the trace."""
-    products = ["one", "two", "three"]
-    with span("catalog.rank", candidates=len(products)):
-        ranked = sorted(products)
-    logger.info("catalog.search.completed", results=len(ranked))
-    return ranked
+@tool(description="Search the product catalog.")
+async def search_catalog(ctx: UnitContext, query: str) -> list[str]:
+    ctx.log("info", f"catalog search started for {len(query)} chars")
+    results = ["one", "two", "three"]
+    ctx.log("info", f"catalog search completed results={len(results)}")
+    return results
+```
+
+```go lifecycle/telemetry.go
+package lifecycle
+
+import (
+	"context"
+	"log"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+type LogExporter struct{}
+
+func (l *LogExporter) ExportSpans(_ context.Context, spans []harnest.ExportedSpan) error {
+	for _, s := range spans {
+		log.Printf("span trace=%s name=%s err=%s", s.TraceID, s.Name, s.Error)
+	}
+	return nil
+}
+
+func (l *LogExporter) Shutdown(_ context.Context) error { return nil }
+
+func RegisterTelemetry(reg *harnest.Registry) {
+	reg.RegisterTelemetryExporter(&LogExporter{})
+}
 ```
 
 </CodeGroup>
 
-- `@traced` adds a step around a whole function. `span` adds one around a block.
-- Pass details as named values, such as `results=3`. Your log tool can then search and count them.
-- A log line written inside a step carries the trace ID, so you can jump from a log to the full request.
+## Inspect traces locally
 
-## Look at traces while you build
+Run `harnest serve . --reload`, send a message in Studio, and open the trace panel for the reply. Local traces stay in memory and clear when you stop the server.
 
-Run `harnest serve .`, ask something in the playground, and open the trace of the reply. These traces stay in memory and disappear when you stop the server.
+## Export over OTLP
 
-## Send them somewhere
-
-In production, send traces and logs to a collector. Any service that accepts OpenTelemetry (OTLP) works, such as Grafana, Datadog, or Honeycomb. Set the address, and Harnest starts sending:
+In production, export traces and logs to any OpenTelemetry (OTLP/HTTP) collector such as Grafana, Datadog, or Honeycomb:
 
 ```bash
 export OTEL_SERVICE_NAME=support-agent
@@ -61,34 +86,32 @@ harnest serve .
 
 ## What is recorded
 
-Conversations can contain private information, so Harnest leaves the content out.
+Conversations can contain personal information, so Harnest omits message content by default:
 
 | Recorded | Not recorded unless you add it |
 |---|---|
-| Names of steps and tools | What the user wrote |
-| Start time and duration | What the agent answered |
-| Whether a step failed | Tool arguments and results |
-| Trace and span IDs | Tokens, headers, and session IDs |
+| Step and tool names | User prompt text |
+| Start time and duration | Assistant reply text |
+| Success or failure status | Tool inputs and outputs |
+| Trace and span IDs | Auth tokens, headers, and secrets |
 
-Your own log lines are not filtered. Do not log message text or personal details.
-
-Changes to stored data, such as deleting a session, are written as audit log records.
+Your own log lines are not redacted automatically—avoid logging prompt text, raw credentials, or personal data.
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="One destination" icon="arrow-right" href="/harnest/runtime/telemetry/single-sink">
-    Configure a collector with environment variables.
+    Configure an OTLP collector with environment variables.
   </Card>
   <Card title="Several destinations" icon="arrows-split-up-and-left" href="/harnest/runtime/telemetry/multiple-sinks">
-    Send the same data to more than one place.
+    Fan out spans to multiple backends from Go.
   </Card>
   <Card title="Threadify" icon="diagram-project" href="/harnest/runtime/telemetry/threadify">
     Link agent sessions to business processes.
   </Card>
   <Card title="Online evaluation" icon="clipboard-check" href="/harnest/build/evaluations/online-evaluation">
-    Score the quality of answers, not only the speed.
+    Score answer quality alongside latency and errors.
   </Card>
 </CardGroup>
 
-API reference: [`harnest.tracing`](/harnest/reference/api/tracing), [`harnest.logging`](/harnest/reference/api/logging), [`harnest.telemetry`](/harnest/reference/api/telemetry).
+See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SpanExporter` and `ExportedSpan`.

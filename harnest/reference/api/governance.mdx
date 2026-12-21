@@ -1,0 +1,183 @@
+---
+title: "Governance and SidecarProtocol v1"
+sidebarTitle: "Governance & Sidecar"
+description: "Reference for pack.yaml governance schema, harnest.adk.govern, harnest.langgraph.govern, GovernanceCore, and SidecarProtocol v1 RPCs."
+icon: "shield-check"
+---
+
+Fused packs let platform teams distribute non-relaxable tool, model, auth, data, observability, and lifecycle policies in a validated `pack.yaml` file (`apiVersion: harnest.dev/pack/v1`). Policies apply both during native `harnest compile` / `harnest serve` runs and inside existing Google ADK or LangGraph apps via `harnest sidecar`.
+
+## `pack.yaml` governance schema
+
+Source of truth: `internal/governance/schema.go` and `internal/agentir/governance_types.go`.
+
+```yaml pack.yaml
+apiVersion: harnest.dev/pack/v1
+name: enterprise-guardrails
+version: 1.0.0
+title: Enterprise Guardrails
+governance:
+  enforcement: strict
+  auth:
+    mode: jwks
+    jwksUrlEnv: CORP_JWKS_URL
+    requiredClaims:
+      aud: agents
+  tools:
+    allow:
+      - lookup_order
+    deny:
+      - drop_table
+    requireApproval:
+      - tools:
+          - refund_order
+        message: "Approve refund?"
+        onDeny: tell_model
+  models:
+    allowedProviders:
+      - openai
+      - anthropic
+    allowedModels:
+      - gpt-4o
+      - claude-sonnet-4
+    tokenPolicy:
+      maxInputTokens: 16000
+      maxOutputTokens: 2048
+      onExceed: deny
+  data:
+    protectedStatePrefixes:
+      - tenant_
+    permissions:
+      networkOutbound:
+        - api.internal.example.com
+  observability:
+    requireTelemetry: true
+    endpointEnv: OTEL_EXPORTER_OTLP_ENDPOINT
+    requireTLS: true
+    disallowRemoteWithoutAuth: true
+  hooks:
+    before_tool:
+      - id: audit-tool
+        kind: go
+        path: hooks/audit_tool.go
+        order: -1000
+        timeoutSeconds: 10
+```
+
+### `GovernanceSpec` fields
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `enforcement` | `string` | Governance enforcement mode (defaults to `"strict"` in summaries). |
+| `auth` | `AuthRuntimeSpec` | `mode`, `tokenEnv`, `headerName`, `jwksUrlEnv`, `requiredClaims`, `requirePQ`. |
+| `tools` | `ToolGovernanceSpec` | `allow: string[]`, `deny: string[]`, `requireApproval: { tools, message?, onDeny? }[]`. |
+| `models` | `ModelGovernanceSpec` | `allowedProviders: string[]`, `allowedModels: string[]`, `tokenPolicy: { maxInputTokens?, maxOutputTokens?, maxTotalTokens?, onExceed?, keepRecentTurns?, maxToolResultChars?, dryRun? }`. |
+| `output` | `OutputPolicySpec` | `toolActivity`, `subagentMessages`, `thinking`, `decisionResults`, `agentMetadata`, `agentMetadataMode`, `persistRawAgentMetadata`. |
+| `data` | `DataGovernanceSpec` | `protectedStatePrefixes: string[]`, `permissions: { networkOutbound?, filesystemReadOnly?, filesystemReadWrite? }`. |
+| `observability` | `ObservabilityGovernanceSpec` | `requireTelemetry`, `endpointEnv`, `requireTLS`, `disallowRemoteWithoutAuth`. |
+| `hooks` | `map[phase][]PackHookSpec` | Custom pack hooks keyed by any of the 27 canonical lifecycle phases. Default `order` is `-1000` (`DefaultPackHookOrder`) so pack hooks run ahead of agent hooks. |
+
+### `PackHookSpec` fields
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | Required unique hook identifier. |
+| `kind` | `string` | Backing runtime kind: `go`, `wasm`, `python`, or generic process command. |
+| `path`, `symbol`, `command`, `mode` | `string` / `string[]` | Hook implementation location or command. |
+| `order` | `int` | Optional priority override (defaults to `-1000`). |
+| `timeoutSeconds` | `int` | Per-hook execution timeout. |
+| `description` | `string` | Operator-facing summary. |
+
+## In-app Python governance (`harnest.adk` and `harnest.langgraph`)
+
+Both submodules are lazy-loaded only when explicitly imported so the core `harnest` package keeps zero third-party dependencies.
+
+### `harnest.adk.govern` and `HarnestPlugin`
+
+```python
+from harnest.adk import govern
+
+governed_app = govern(
+    app,                        # ADK App, Runner, or BaseAgent
+    *,
+    pack="./enterprise-pack",   # str | PathLike | list[str | PathLike] | None
+    approval_handler=None,      # ApprovalHandler | None
+    expose_pack_tools=True,     # Attach pack-contributed BaseTool proxies lazily
+    binary=None,                # Optional explicit harnest binary path
+)
+```
+
+Behavior by target type:
+
+- **ADK `App`**: Pins `HarnestPlugin` (named `"harnest_governance"`) at `app.plugins[0]`.
+- **ADK `Runner`**: Pins `HarnestPlugin` at index `0`, locks `plugin_manager.register_plugin()` so later plugins cannot displace it, and wraps `run_async` to unwrap `ApprovalRequiredError` / `PolicyDeniedError` from `PluginManager` exception chains.
+- **ADK `BaseAgent`**: Promotes the agent into a governed `App`.
+
+`HarnestPlugin` exposes `core` (`GovernanceCore`), `before_tool_callback`, `after_tool_callback` (supporting both ADK 2.x `result` and legacy `tool_response`), `before_model_callback` (applies `model_override`, strips `hide_tools` declarations from `config.tools`, appends `system_directives`, and lazily attaches pack proxy tools), and `after_model_callback` (reports usage/text and returns a rewritten `LlmResponse` when modified).
+
+### `harnest.langgraph.govern`
+
+```python
+from harnest.langgraph import govern
+
+governed_graph = govern(
+    graph_or_builder,           # LangGraph StateGraph or CompiledStateGraph
+    *,
+    pack="./enterprise-pack",
+    approval_handler=None,
+    expose_pack_tools=True,
+    binary=None,
+)
+```
+
+Behavior:
+
+- Wraps uncompiled `StateGraph` builders so `.compile(...)` automatically returns a governed compiled graph proxy.
+- Wraps `ToolNode` tools idempotently to enforce `before_tool`, `after_tool`, argument rewrites, and result redactions.
+- When `require_approval` triggers without an `approval_handler` inside a checkpointed LangGraph node, invokes `langgraph.types.interrupt(...)`; outside a runnable context, raises `ApprovalRequiredError`.
+- Injects a LangChain `AsyncCallbackHandler` on `ainvoke`, `astream`, and `astream_events` without overwriting user callbacks.
+
+## Shared governance primitives (`harnest.governance`)
+
+| Symbol | Details |
+| --- | --- |
+| `GovernanceCore` | Constructor: `GovernanceCore(client, *, framework, agent_name="", approval_handler=None)`. Properties: `client`, `has_approval_handler`. Methods: `before_tool(...)`, `after_tool(...)`, `before_model(...)`, `after_model(...)`, `list_pack_tools()`, `call_pack_tool(...)`. |
+| `ApprovalRequest` | Frozen dataclass: `tool: str`, `args: dict[str, Any]`, `prompt: str`, `call_id: str = ""`, `agent_name: str = ""`, `framework: str = ""`, `on_deny: str = "tell_model"`. |
+| `ApprovalHandler` | `Callable[[ApprovalRequest], bool \| Awaitable[bool]]`. |
+| `PolicyDeniedError` | `RuntimeError` raised when governance denies a model call or denies a tool call with `on_deny == "end_run"`. |
+| `ApprovalRequiredError` | `RuntimeError` raised when `require_approval` triggers without an `approval_handler` or checkpoint interrupt. Carries `.request: ApprovalRequest` and `.continuation_id: str`. |
+
+When `on_deny == "tell_model"` (the default), `before_tool` returns `{"error": reason, "denied_by_policy": True}` instead of raising.
+
+## `SidecarProtocol v1` summary
+
+`harnest sidecar` (hidden internal CLI command) speaks bidirectional newline-delimited JSON (NDJSON) over `stdin`/`stdout` with protocol version `v: 1`.
+
+### Envelope shape
+
+```json
+{"v": 1, "id": "req_1", "op": "policy.before_tool", "params": {...}}
+{"v": 1, "id": "req_1", "result": {...}}
+{"v": 1, "id": "req_1", "error": {"code": "...", "message": "..."}}
+{"v": 1, "id": "req_1", "event": {"type": "...", "data": {...}}}
+{"v": 1, "id": "call_1", "call": {"op": "unit.invoke", "unit": "...", "kind": "...", "input": {...}, "context": {...}}}
+{"v": 1, "id": "call_1", "reply": {"ok": true, "output": ...}}
+```
+
+### Operations
+
+| Op | Request highlights | Reply / effect |
+| --- | --- | --- |
+| `sidecar.hello` | none | `version`, `cli_version`, `has_governance`, `packs`, `pack_tools`. |
+| `sidecar.ping` | none | Liveness acknowledgment. |
+| `sidecar.shutdown` | none | Graceful exit. |
+| `policy.before_invoke` / `policy.after_invoke` | `framework`, `agent_name`, `run_id`, `session_id`, `input`/`output`, `text`, `error`, `principal` | `decision`, `reason`, `short_circuit_text`, `rewritten_input`, `rewritten_output`. |
+| `policy.before_tool` | `tool`, `args`, `call_id`, `session_id`, `framework`, `agent_name` | `decision` (`allow`/`deny`/`require_approval`), `reason`, `on_deny`, `approval_prompt`, `modified_args`. |
+| `policy.after_tool` | `tool`, `args`, `result`, `error`, `call_id`, `session_id` | `drop`, `rewritten_result`. |
+| `policy.before_model` | `provider`, `model`, `tools`, `session_id` | `decision`, `reason`, `model_override`, `hide_tools`, `system_directives`. |
+| `policy.after_model` | `provider`, `model`, `input_tokens`, `output_tokens`, `text`, `session_id` | `decision`, `reason`, `rewritten_output`. |
+| `pack.tool_call` | `name`, `args`, `call_id`, `session_id` | Executes a pack-contributed tool and returns its output. |
+| `loop.init` | `app` (`describe.app` IR JSON), `units`, `base_dir` | Initializes an embedded `goruntime` loop bound to reverse `unit.invoke` calls. |
+| `loop.run` | `input`, `session_id`, `run_id`, `stream`, `principal` | Streams optional `EventFrame` items and returns terminal `RunResult`. |
+| `loop.resume` | `continuation_id`, `session_id`, `run_id`, `reason`, `approved`, `state`, `payload`, `stream` | Resumes a suspended loop turn and returns `RunResult`. |
+| `loop.cancel` | `run_id` | Cancels an in-flight embedded turn. |

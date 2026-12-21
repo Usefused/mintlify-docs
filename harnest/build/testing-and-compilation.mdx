@@ -2,106 +2,98 @@
 icon: "flask"
 title: "Test your agent"
 sidebarTitle: "Testing"
-description: "Check your own code quickly, try the whole agent, and score its answers."
+description: "Check your tools quickly, run smoke tests against the compiled agent, and score answers with evals."
 ---
 
-A model gives a different answer each time. Your own code does not. So test them in different ways:
+A model gives a different answer each time. Your own code does not. Test each layer in the way that fits it best:
 
-| | Checks | Needs a model | Run it |
+| Check | Verifies | Needs a model | Command |
 |---|---|---|---|
-| **Unit tests** | Your tools and hooks | No | All the time |
-| **Smoke tests** | That the whole agent works | Yes | Before a release |
-| **[Evaluations](/harnest/build/evaluations)** | That the answers are good | Yes | Before a release |
+| **Unit tests** | Your tools, helpers, and hooks | No | `harnest test .` |
+| **Smoke tests** | That the compiled agent responds end to end | Yes | `harnest test . --smoke` |
+| **[Evaluations](/harnest/build/evaluations)** | That answers meet quality criteria | Yes | `harnest test . --evals` |
 
-Most mistakes are in your own code. Unit tests find those in seconds, and cost nothing.
+Most bugs live in your own code. Unit tests catch those in seconds and cost nothing.
 
-## Example
+## Run tests with the CLI
+
+```bash
+harnest test .                 # Compile checks + unit tests
+harnest test . --smoke         # Also run smoke tests against the agent
+harnest test . --evals         # Also run evaluation sets in tests/evals/
+```
+
+`harnest test` compiles and validates your project first, catching mismatched unit names, invalid `config.yaml` fields, broken skill frontmatter, and schema issues before running your tests.
+
+## Unit tests
+
+Put fast, deterministic tests alongside the language they test:
 
 <CodeGroup>
 
-```python tests/unit/test_find_order.py
-def test_finds_an_order(tools):
-    assert tools["find_order"]("A-100") == "A-100: delivered on Monday"
+```go tools/find_order_test.go
+package main
 
+import (
+	"context"
+	"testing"
+)
 
-def test_the_agent_has_the_right_tools(tools):
-    assert set(tools) == {"find_order"}
+func TestFindOrder(t *testing.T) {
+	got, err := findOrderHandler(context.Background(), OrderInput{OrderID: "A-100"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "A-100: delivered on Monday" {
+		t.Fatalf("got %q, want delivered summary", got)
+	}
+}
 ```
 
-```python tests/smoke/test_support.py
-def test_answers_a_question_about_an_order(smoke):
-    reply = smoke.respond("Where is order A-100?")
-
-    assert reply["status"] == "completed"
-    assert "Monday" in reply["outputText"]
+```python tests/unit/test_format_note.py
+from tools.format_note import format_note
 
 
-def test_remembers_the_conversation(smoke):
-    first = smoke.respond("My order is A-100.")
-    second = smoke.respond("Where is it?", session_id=first["sessionId"])
-
-    assert "Monday" in second["outputText"]
+def test_formats_order_note():
+    assert format_note("A-100", "shipped") == "Order A-100 is shipped."
 ```
 
-```python tools/find_order.py
-from harnest.agent import tool
-
-
-@tool
-def find_order(order_id: str) -> str:
-    """Find an order."""
-    return f"{order_id}: delivered on Monday"
-```
-
-```bash Run them
+```bash Run unit tests
 harnest test .
-harnest test . --smoke
 ```
 
 </CodeGroup>
 
-`harnest test` compiles the agent first, so it also finds files with a wrong name, missing docstrings, and broken skills. Then it runs the tests with pytest.
-
-## Unit tests
-
-Files are in `tests/unit/` and start with `test_`. Two things are ready for you as arguments:
-
-- `tools`: all tools, by name. Call them like normal functions.
-- `agent`: the ADK or LangGraph object that Harnest has built.
-
-For an `async` tool, use `asyncio.run(tools["find_order"]("A-100"))`.
-
-Code in `lib/` and `models/` can be imported as `harnest.lib...`, as in your agent. Replace your services with [pytest's `monkeypatch`](https://docs.pytest.org/en/stable/how-to/monkeypatch.html), so that tests do not call them.
-
-Some tools need a running agent, for example those that use `context.session` or `.defer()`. Put the logic into a function in `lib/` and test that, or use a smoke test.
+Keep unit tests independent of live model calls and external APIs. Put pure business logic into shared helpers (such as `internal/` in Go or `_lib/` in TypeScript and Python) so you can assert behavior directly without starting a server.
 
 ## Smoke tests
 
-Files are in `tests/smoke/`. They run only with `--smoke`, and after the unit tests have passed. Two more arguments are available:
+Smoke tests live in `tests/smoke/` and run only when you pass `--smoke`. They start the compiled agent and send real requests through it, confirming that routing, instructions, tools, MCP connections, and storage work together.
 
-- `smoke`: sends messages to your agent. [`respond`](/harnest/reference/api/testing#smokeclient-respond) returns the answer. [`stream`](/harnest/reference/api/testing#smokeclient-stream) returns the list of events.
-- `client`: a test client for all other addresses, such as `client.get("/sessions")` or [your own routes](/harnest/runtime/custom-http-endpoints).
+Because smoke tests call a real model and real downstream services:
 
-These tests call the real model and your real services. They cost money, and tools really do what they do. Use test accounts.
+- Use dedicated test accounts or sandbox credentials.
+- Check for key facts (such as `"Monday"` or a tool call name) instead of exact sentences.
+- Keep smoke test suites small so CI runs stay fast and affordable.
 
-Check for a fact, such as "Monday", and not for a whole sentence. The model will word it differently next time.
+## Evaluations
 
-## On a build server
+Evaluations live in `tests/evals/` and run with `harnest test . --evals`. They score agent responses across curated conversations using deterministic checks or model judges. See [Evaluations](/harnest/build/evaluations) for dataset formats and scoring options.
+
+## Run in CI
 
 ```bash
-harnest env sync . --profile development --frozen
 harnest test .
-harnest env sync . --frozen
-harnest compile . --output dist/support
+harnest compile . --output ./dist/agent --format executable
 ```
 
-This needs no model and no keys. Add `--smoke` and `--evals` to a separate job that has them.
+This CI job requires no model API keys. Run `harnest test . --smoke` and `harnest test . --evals` in a separate job that provides test credentials.
 
 <CardGroup cols={2}>
   <Card title="Evaluations" icon="clipboard-check" href="/harnest/build/evaluations">
-    Score the answers with examples of your own.
+    Score agent responses against expected facts and tool calls.
   </Card>
   <Card title="Compile and package" icon="box-archive" href="/harnest/build/compile">
-    Build what you deploy.
+    Build a self-contained native executable for production.
   </Card>
 </CardGroup>

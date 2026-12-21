@@ -2,96 +2,96 @@
 icon: "wrench"
 title: "Agent Tools"
 sidebarTitle: "Overview"
-description: "Let an agent read data and take action."
+description: "Let an agent read data and take action using Go, TypeScript, Python, WASM, or MCP tools."
 ---
 
-A model can only write text. A tool is a function it can ask you to run, so it can look up an order, send an email, or open a page. The model picks the tool and fills in the arguments. Your code does the work and returns the result, and the model uses it to answer.
+A model can only generate text. A tool is a function it can ask your agent to run—to look up an order, call an internal API, or trigger an action in the user's browser. The model chooses the tool and supplies arguments; your code executes the work and returns the result.
 
-A good tool is small and does one thing. The model chooses tools by reading their names and descriptions, so write those for a reader who knows nothing about your system.
+A good tool is small and focused. The model picks tools using their names, descriptions, and input schemas, so write those for a reader who has never seen your code.
 
 ## Write your first tool
 
-Add a file to `tools/`. Give the function the same name as the file.
+Place a file in `tools/`. Harnest discovers it automatically when the exported unit name matches the file name:
 
 <CodeGroup>
 
+```go tools/lookup_order.go
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+type LookupOrderInput struct {
+	OrderID string `json:"order_id" desc:"Exact order ID, such as A-100."`
+}
+
+// Look up an order by its ID when the customer asks about its status.
+var LookupOrder = harnest.NewTool(func(ctx *harnest.Ctx, in LookupOrderInput) (any, error) {
+	if in.OrderID == "A-100" {
+		return map[string]any{"id": "A-100", "status": "delivered", "total": 42.0}, nil
+	}
+	return map[string]any{"error": "No order has that ID."}, nil
+})
+```
+
+```typescript tools/lookup_order.ts
+import { s, tool } from "@harnest/unit";
+
+export default tool({
+  description: "Look up an order by its ID when the customer asks about its status.",
+  input: {
+    order_id: s.string().describe("Exact order ID, such as A-100."),
+  },
+  run(_ctx, input) {
+    if (input.order_id === "A-100") {
+      return { id: "A-100", status: "delivered", total: 42.0 };
+    }
+    return { error: "No order has that ID." };
+  },
+});
+```
+
 ```python tools/lookup_order.py
-from harnest.agent import tool
-from harnest.lib.orders import find_order
+from unit import tool
 
-@tool
-async def lookup_order(order_id: str) -> dict:
-    """Look up an order by its ID when the customer asks about its status.
 
-    Args:
-        order_id: The exact ID the customer gave, such as A-100.
-    """
-    order = await find_order(order_id)
-    if order is None:
-        return {"error": "No order has that ID."}
-    return order.model_dump()
-```
-
-```python lib/orders.py
-from harnest.models.orders import Order
-
-ORDERS = {"A-100": Order(id="A-100", status="delivered", total=42.0)}
-
-async def find_order(order_id: str) -> Order | None:
-    """Replace this with a call to your order system."""
-    return ORDERS.get(order_id)
-```
-
-```python models/orders.py
-from pydantic import BaseModel
-
-class Order(BaseModel):
-    id: str
-    status: str
-    total: float
-```
-
-```python tests/unit/test_lookup_order.py
-import asyncio
-
-def test_unknown_order(tools):
-    result = asyncio.run(tools["lookup_order"](order_id="missing"))
-    assert result == {"error": "No order has that ID."}
+@tool(description="Look up an order by its ID when the customer asks about its status.")
+def lookup_order(order_id: str) -> dict:
+    if order_id == "A-100":
+        return {"id": "A-100", "status": "delivered", "total": 42.0}
+    return {"error": "No order has that ID."}
 ```
 
 </CodeGroup>
 
-That is all. There is no list of tools to update. To create the file from a template, run `harnest add tool lookup-order` in the agent folder.
+Run `harnest add tool lookup-order` (with `--lang go`, `--lang ts`, `--lang js`, or `--lang py`) to scaffold a starter file, then run `harnest units sync` if you add a new language.
 
 ## Where a tool can run
 
-Most tools run on your server. Some cannot: only the user's browser can open a tab, and only your Go service may know how to price an order. Harnest supports each case, and the model sees them all the same way.
-
-| Tool | Runs in | Use it for |
+| Tool type | Runs in | Use it for |
 |---|---|---|
-| [`@tool`](/harnest/build/agent-tools/server-tools) | Your agent server | Most work: databases, APIs, business rules |
-| [`@durable.tool`](/harnest/runtime/durable-execution) | Your agent server | Work that waits for hours, or must not repeat after a crash |
-| [`@client_tool`](/harnest/build/agent-tools/client-tools) | The user's browser, desktop, or phone | Opening pages, reading the screen, using device features |
-| [Go, JavaScript, or TypeScript](/harnest/build/agent-tools/multi-language) (Beta) | A process beside the agent | Code you already have in another language |
-| [MCP tool](/harnest/build/mcp-client) | Another server | Tools that someone else hosts |
+| [Server tools](/harnest/build/agent-tools/server-tools) | Your agent binary (Go/WASM) or unit subprocess (TS/Python) | Databases, internal APIs, business logic |
+| [Durable tools](/harnest/runtime/durable-execution) | Same, with `.Durable()` / `durable: true` | Long waits or work that must survive restarts |
+| [Client tools](/harnest/build/agent-tools/client-tools) | The user's browser, desktop, or mobile app | Opening tabs, reading local state, device APIs |
+| [Private input](/harnest/build/agent-tools/private-input) | Client form delivered directly to your tool handler | Passwords, OTPs, and API tokens hidden from the model |
+| [MCP tools](/harnest/build/mcp-client) | A remote MCP server | Third-party or shared internal tool servers |
 
 ## Keep people in control
 
-A tool that only reads data is safe to call freely. One that deletes, pays, or sends should ask first. Add [human approval](/harnest/build/human-in-the-loop) to pause the agent until someone agrees.
+Read-only tools are safe to run automatically. Tools that delete data, issue refunds, or modify production state should ask first. Add [human approval](/harnest/build/human-in-the-loop) to pause the turn until someone approves or denies the exact arguments.
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Write server tools" icon="server" href="/harnest/build/agent-tools/server-tools">
-    Validate results, read the current user, and use credentials.
+    Validate inputs and outputs, read caller identity, and gate tools by permission.
   </Card>
-  <Card title="Ask a person first" icon="user-check" href="/harnest/build/human-in-the-loop">
-    Pause before a risky action.
+  <Card title="Require human approval" icon="user-check" href="/harnest/build/human-in-the-loop">
+    Pause before irreversible actions and control what happens on denial.
   </Card>
-  <Card title="Use another language" icon="code" href="/harnest/build/agent-tools/multi-language">
-    Write tools in Go, JavaScript, or TypeScript.
+  <Card title="Multi-language tools" icon="code" href="/harnest/build/agent-tools/multi-language">
+    Mix Go, TypeScript, JavaScript, stdlib Python, and WASM units in one project.
   </Card>
   <Card title="Run untrusted code" icon="box" href="/harnest/build/sandboxing">
-    Give generated Python an isolated place to run.
+    Isolate generated code and shell commands inside a sandbox.
   </Card>
 </CardGroup>

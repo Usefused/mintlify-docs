@@ -2,45 +2,45 @@
 icon: "brackets-curly"
 title: "Structured input and output"
 sidebarTitle: "Structured output"
-description: "Get validated data back instead of free text."
+description: "Validate incoming requests and return typed JSON instead of free text."
 ---
 
-By default an agent takes text and returns text. When another program reads the answer, you usually want fields instead: a category, a priority, a list of IDs. Give the agent a Pydantic model, and Harnest asks the model for that shape, checks the answer, and returns it as JSON.
+By default an agent accepts text and returns text. When another service reads the answer, structured fields—such as a category, priority, or list of IDs—are much safer to handle. Give your agent JSON Schemas for `InputSchema` and `OutputSchema` (or derive them automatically from Go structs with `harnest.SchemaFor[T]()`), and Harnest validates both incoming requests and model responses.
 
-You can do the same for input, so a request with a missing field is refused before the model runs.
+## Return typed data in Go
 
-## Return typed data
+```go agent.go
+package main
 
-<CodeGroup>
-
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-from harnest.models.triage import Ticket, Triage
-
-root_agent = Agent(
-    name="triage",
-    model=LiteLLMModel.from_openai_environment(),
-    input_schema=Ticket,
-    output_schema=Triage,
-    history="turn",
+import (
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
+
+type Ticket struct {
+	Subject string `json:"subject" desc:"Short subject line from the ticket."`
+	Body    string `json:"body" desc:"Full message sent by the customer."`
+}
+
+type Triage struct {
+	Team    string `json:"team" enum:"billing,support,sales" desc:"Owning team for this ticket."`
+	Urgent  bool   `json:"urgent" desc:"True when the customer cannot use the product."`
+	Summary string `json:"summary" desc:"One sentence for the person picking this up."`
+}
+
+func main() {
+	root := harnest.NewAgent(harnest.AgentConfig{
+		Name:         "triage",
+		Model:        harnest.FromOpenAIEnvironment(),
+		History:      harnest.HistoryTurn,
+		InputSchema:  harnest.SchemaFor[Ticket](),
+		OutputSchema: harnest.SchemaFor[Triage](),
+	})
+
+	_ = harnest.RunApp(root, nil)
+}
 ```
 
-```python models/triage.py
-from typing import Literal
-
-from pydantic import BaseModel, Field
-
-class Ticket(BaseModel):
-    subject: str
-    body: str
-
-class Triage(BaseModel):
-    team: Literal["billing", "support", "sales"]
-    urgent: bool = Field(description="True when the customer cannot use the product.")
-    summary: str = Field(description="One sentence for the person who picks this up.")
-```
+Send a structured request to the compiled or served agent:
 
 ```bash Request
 curl -sS http://127.0.0.1:1907/responses \
@@ -48,16 +48,12 @@ curl -sS http://127.0.0.1:1907/responses \
   -d '{"input": {"subject": "Charged twice", "body": "I see two payments for May."}}'
 ```
 
-</CodeGroup>
+Read the validated JSON object from `result` in the response. Writing clear `desc:"..."` tags pays off: the model sees those field descriptions as guidance when filling each field.
 
-Read the validated object from `result` in the response. `Field(description=...)` is worth writing: the model reads it, so it works like a small instruction for that field.
+## Enforce output policy
 
-The schemas also appear in the generated OpenAPI document, so clients in other languages get the same types. They apply to JSON, SSE, and WebSocket requests.
+Use `harnest.RegisterOutputPolicy(policy)` or `AgentConfig.OutputPolicy` to control how Harnest validates, retries, and exposes metadata on structured outputs across JSON, SSE, and WebSocket responses.
 
-## Validate media
+## Validate media inputs
 
-Input models can contain images, audio, and files. See [Accept multimodal data](/harnest/build/models-and-libraries/typed-multimodal-contracts).
-
-## Include framework details
-
-Add a [`FrameworkMetadata[...]`](/harnest/reference/api/structured#frameworkmetadata) field only when the caller needs native details about the turn. Harnest fills that field in. The model never sees it.
+Input schemas can reference uploaded images, audio, and files. See [Accept multimodal data](/harnest/build/models-and-libraries/typed-multimodal-contracts) and the [Go SDK reference](/harnest/reference/api/go-sdk).

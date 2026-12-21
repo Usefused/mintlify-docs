@@ -1,0 +1,226 @@
+---
+title: "Python SDK reference"
+sidebarTitle: "Python SDK"
+description: "Complete API reference for the zero-dependency Python harnest and unit SDKs, including Runtime, RunResult, SidecarClient, and UnitContext."
+icon: "code"
+---
+
+The Python SDK has zero third-party dependencies and installs offline directly from the `harnest` binary with `harnest sdk install python`. It provides:
+
+- Top-level `harnest` package re-exporting all `unit` authoring APIs plus `Runtime`, `RunResult`, `SidecarClient`, `SidecarError`, `resolve_sidecar_binary`, and governance types (`GovernanceCore`, `ApprovalRequest`, `ApprovalRequiredError`, `PolicyDeniedError`, `ApprovalHandler`).
+- Lazy-loaded framework governance submodules `harnest.adk` and `harnest.langgraph` (documented in [Governance and SidecarProtocol v1](/harnest/reference/api/governance)).
+- Stdlib-only `unit` package for standalone worker files under `tools/`, `tasks/`, `cron/`, and `hooks/`.
+
+## App authoring (`Agent`, `Graph`, `Model`, `lifecycle`)
+
+`Agent`, `Graph`, `Model`, and `lifecycle` register declarations in an in-memory registry that `build_app_description(root=None)` serializes to `harnest.dev/ir/v1` for `describe.app` and embedded `Runtime` execution. Call `reset_app_registry()` to clear declarations between isolated tests.
+
+Constants: `START = "START"`, `END = "END"`, `LIFECYCLE_PHASES` (frozenset of all 27 canonical phases), `REDACTED_CREDENTIAL_VALUE = "[REDACTED]"`.
+
+### `Model`
+
+```python
+Model(
+    name: str = "default",
+    *,
+    provider: str = "openai_compatible",
+    model: str = "gpt-4o",
+    api_style: str = "chat_completions",
+    base_url_env: str = "OPENAI_BASE_URL",
+    api_key_env: str = "OPENAI_API_KEY",
+    model_env: str = "OPENAI_MODEL",
+    temperature: float | None = None,
+    max_output_tokens: int | None = None,
+)
+```
+
+Stores environment-variable names only (never raw secrets). Exposes `.to_ir() -> dict[str, Any]`.
+
+### `Agent`
+
+```python
+Agent(
+    name: str,
+    *,
+    instructions: str = "",
+    model: Model | str = "default",
+    description: str | None = None,
+    tools: Iterable[Any] | None = None,
+    subagents: Iterable[Agent | str] | None = None,
+    mcp_servers: Iterable[str] | None = None,
+    skills: Iterable[str] | None = None,
+    sandboxes: Iterable[str] | None = None,
+    permissions: Iterable[str] | None = None,
+    hooks: Mapping[str, Iterable[Any]] | None = None,
+    max_steps: int | None = None,
+    output_schema: dict[str, Any] | None = None,
+)
+```
+
+Accepts string tool names, `UnitDefinition` objects, or plain callables in `tools` and `hooks`. If a referenced `model` ID is not yet registered, Harnest creates a default `Model(model_id)` automatically. Exposes `.to_ir() -> dict[str, Any]`.
+
+### `Graph`
+
+```python
+Graph(
+    name: str,
+    *,
+    description: str | None = None,
+    max_concurrency: int | None = None,
+    output_schema: dict[str, Any] | None = None,
+)
+```
+
+Chainable builder methods:
+
+| Method | Signature | Description |
+| --- | --- | --- |
+| `add_agent` | `add_agent(node_id: str, target: Agent \| str) -> Graph` | Adds an agent node. |
+| `add_unit` | `add_unit(node_id: str, target: Any) -> Graph` | Adds a tool/unit function node. |
+| `add_join` | `add_join(node_id: str) -> Graph` | Adds a fan-in join synchronization barrier. |
+| `add_edge` | `add_edge(source: str, target: str, *, route: Any = None) -> Graph` | Connects nodes with an optional route guard. |
+| `to_ir` | `to_ir() -> dict[str, Any]` | Serializes to a `harnest.dev/ir/v1` graph dict. |
+
+### `lifecycle`
+
+Register app-wide hooks for any of the 27 canonical phases using either `@lifecycle.on(phase, ...)` or attribute access `@lifecycle.<phase>` / `@lifecycle.<phase>(order=0, name=None, description=None, timeout_seconds=None)`. Duplicate registrations for the same unit name in a phase are ignored.
+
+## Unit decorators (`tool`, `task`, `cron`, `hook`)
+
+Each decorator works bare (`@tool`), as a factory (`@tool(description="...")`), or as a direct call (`tool(fn, ...)`), returning a `UnitDefinition`.
+
+| Decorator | Key keyword arguments |
+| --- | --- |
+| `tool` | `name`, `description`, `input` (JSON Schema dict), `run`, `on_resume`, `approval`, `on_deny` (`"tell_model"` or `"end_run"`), `client_tool=False`, `permission`, `private_input=False`, `approval_timeout_seconds`, `client_tool_timeout_seconds`, `durable=False`, `timeout_seconds`. |
+| `task` | `name`, `description`, `input`, `run`, `queue="default"`, `max_retries=3` (`0..100`), `durable=False`, `timeout_seconds`. |
+| `cron` | `name`, `description`, `run`, `schedule` (required 5-field UTC expression), `queue="default"`, `max_retries=3`, `durable=False`, `timeout_seconds`. |
+| `hook` | `name`, `description`, `input`, `run`, `durable=False`, `timeout_seconds`. Never exposed to models. |
+
+Use `serve_protocol(units, *, stdin=None, stdout=None, app_description=None)` to run a worker loop over NDJSON stdin/stdout.
+
+### Errors and suspension
+
+| Symbol | Purpose |
+| --- | --- |
+| `HostError(message, kind="error", op="")` | Raised when a reverse host callback fails. |
+| `RetryableError(message)` / `retryable(error)` | Marks an error transient (`retryable=True`). |
+| `Suspension(message, state=None)` | Returned or raised to pause execution pending human approval with opaque JSON state. |
+| `Credential(value)` | Redacted secret wrapper; `str()` and `repr()` return `"[REDACTED]"`, `reveal()` returns the raw value. |
+
+## `UnitContext` and context proxies
+
+Every unit handler receives `(ctx: UnitContext, input: dict[str, Any])`.
+
+Metadata attributes: `unit`, `invocation_id`, `call_id`, `session_id`, `framework`, `agent_name`, `parent_agent_name`, `depth`, `is_root`, `idempotency_key` (derived from `invocation_id:call_id` when omitted), `metadata`, `principal`, `deadline_ms`, `effects`, `cancelled`.
+
+Core methods on `UnitContext`:
+
+- `log(level, message)` — writes formatted line to `stderr`.
+- `defer_task(task, input=None, *, queue=None, delay_ms=None)` — appends a deferred task effect applied if the call succeeds.
+- `emit_ui(event)` — appends a UI event effect applied if the call succeeds.
+- `request_approval(message, state=None) -> Suspension` — pauses execution for human approval.
+- `async request_approval_live(message, *, input=None, state=None)` — sends an inline `approval.request` reverse call.
+- `async resource(name)` — fetches an invocation-scoped resource (`resource.get`).
+- `async client_tool(name, input=None)` — invokes a client-hosted tool (`client_tool.request`).
+- `storage(name) -> StorageHandle` — dynamic method proxy dispatching `storage.call`.
+- `mcp(server) -> MCPHandle` — proxy with `async call(tool, args=None)`, `async read_resource(uri)`, `async get_prompt(name, args=None)`.
+- `call_host_sync(op, args)` — thread-safe sync bridge onto the active event loop.
+
+### Proxy attributes on `UnitContext`
+
+| Attribute | Class | Async methods |
+| --- | --- | --- |
+| `ctx.tools` | `ToolsProxy` | `call(name, input=None)` |
+| `ctx.sandboxes` | `SandboxesProxy` | `ctx.sandboxes[name].run(code, files=None)` (or attribute access) |
+| `ctx.assets` | `AssetsProxy` | `get(asset_id)`, `put(data, *, mime_type="application/octet-stream", filename="", id="")` |
+| `ctx.credentials` | `CredentialsProxy` | `get(name, *, scopes=None)`, `resolve(name, *, scopes=None) -> Credential` |
+| `ctx.state` | `StateProxy` | `namespace(prefix)`, `get(key=None)`, `set(key, value)`, `update(updates)`, `delete(key)`, `server_get(key)`, `server_set(key, value)`, `server_delete(key)`, `server_snapshot()` |
+| `ctx.journal` | `JournalProxy` | `get(key)`, `put(key, value)` |
+| `ctx.memory` | `MemoryProxy` | `search(scope, prefix="", limit=0)`, `store(scope, key, value)` |
+| `ctx.skills` | `SkillsProxy` | `list()`, `load(id, version="")`, `load_resource(id, path)`, `record_outcome(successful)`, `propose(name, reason="")` |
+| `ctx.tasks` | `TasksProxy` | `defer(task, input=None, *, queue="", delay_ms=0)` |
+| `ctx.ui` | `UIProxy` | `emit(event)` |
+
+## Embedded `Runtime` and `RunResult`
+
+`Runtime` runs a native Harnest `Agent` or `Graph` inside `harnest sidecar` (`loop.init`, `loop.run`, `loop.resume`) while keeping your Python closures live in memory via reverse `unit.invoke` calls.
+
+```python
+import asyncio
+from harnest import Agent, Runtime, tool
+
+@tool(description="Look up an order status.")
+async def lookup_order(ctx, payload):
+    return {"id": payload["order_id"], "status": "shipped"}
+
+support = Agent("support", instructions="Answer order questions.", tools=[lookup_order])
+
+async def main():
+    async with Runtime(support) as rt:
+        res = await rt.run("Where is order A-100?", session_id="s1")
+        print(res.status, res.text)
+
+asyncio.run(main())
+```
+
+### `Runtime`
+
+```python
+Runtime(
+    app_root: Agent | Graph,
+    *,
+    pack: str | os.PathLike[str] | list[str | os.PathLike[str]] | None = None,
+    binary: str | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+)
+```
+
+| Method | Signature / behavior |
+| --- | --- |
+| `client` | Property returning the underlying `SidecarClient`. |
+| `start()` | Spawns the sidecar and sends `loop.init` once per event loop. |
+| `run(input, *, session_id="", run_id="", on_event=None)` | Executes one turn (`loop.run`) and returns `RunResult`. |
+| `stream(input, *, session_id="", run_id="")` | Async iterator yielding live event frames followed by `{"type": "turn.done", "data": ...}`. |
+| `resume(continuation_id, *, session_id="", run_id="", reason="approval", approved=None, state=None, payload=None, on_event=None)` | Resumes a suspended turn (`loop.resume`) and returns `RunResult`. |
+| `close()` | Closes the sidecar process (also supported via `async with Runtime(...)`). |
+
+### `RunResult`
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `status` | `str` | required | `"done"`, `"suspend"`, or `"failed"`. |
+| `text` | `str` | `""` | Final assistant text. |
+| `output` | `Any` | `None` | Structured output value when present. |
+| `state_delta` | `dict[str, Any]` | `{}` | Public session state mutations produced by the turn. |
+| `suspend` | `dict[str, Any] \| None` | `None` | Suspension metadata when `status == "suspend"`. |
+| `error_code` | `str` | `""` | Machine-readable failure code. |
+| `error_message` | `str` | `""` | Human-readable failure detail. |
+| `metadata` | `dict[str, Any]` | `{}` | Additional result metadata. |
+
+Classmethod: `RunResult.from_wire(raw) -> RunResult`.
+
+## `SidecarClient`, `SidecarError`, and `resolve_sidecar_binary`
+
+`SidecarClient` multiplexes `SidecarProtocol v1` NDJSON frames over isolated `stdin`/`stdout` pipes and cleans up subprocesses automatically on interpreter exit.
+
+```python
+SidecarClient(
+    *,
+    pack: str | os.PathLike[str] | list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...] | None = None,
+    binary: str | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+    on_call: ReverseCallHandler | None = None,
+)
+```
+
+| Symbol | Details |
+| --- | --- |
+| `start()` | Lazily spawns `<binary> sidecar [--pack ...] [--cwd ...]` on the active event loop. |
+| `request(op, params=None, *, on_event=None)` | Sends one envelope (`v: 1`), streams events to `on_event`, and resolves the result. |
+| `hello()` | Calls `sidecar.hello` and returns pack metadata and `pack_tools`. |
+| `set_call_handler(handler)` | Registers or replaces the async reverse `unit.invoke` handler. |
+| `close()` | Sends `sidecar.shutdown`, closes stdin, waits gracefully, then terminates if needed. |
+| `SidecarError(code, message)` | Raised on structured RPC errors or unexpected sidecar exit (attributes: `.code`, `.message`). |
+| `resolve_sidecar_binary(explicit=None)` | Resolves in order: explicit arg → `HARNEST_BINARY` env → stamped `_sidecar_binary.DEFAULT_BINARY` → bundled `bin/harnest` → `PATH`. |

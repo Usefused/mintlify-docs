@@ -5,199 +5,201 @@ sidebarTitle: "Storage and limits"
 description: "Choose where unfinished work is kept, and how much of it runs at once."
 ---
 
-Durable agents, tools, tasks, and schedules write down how far they have come, so that they can continue after a restart. This page is about where they write it.
+Durable agents, tools, tasks, and schedules record progress so they can resume after a restart or wait for an external decision. This page explains where that progress lives and how to control execution limits.
 
-Without any setup, they write it into the memory of the server. That is fine while you develop. But a restart erases it, so for real use you need a database.
+With zero configuration, Harnest uses its built-in in-memory or SQLite defaults. In-memory storage disappears on restart, so configure SQLite for single-server deployments or register shared persistent stores before deploying multiple replicas.
 
-You need two things, and one does not replace the other: a database, from this page, and code that is [marked as durable](/harnest/runtime/durable-execution#choose-what-to-recover).
+You need both pieces to recover unfinished work: persistent storage from this page and code marked as [durable](/harnest/runtime/durable-execution#choose-what-to-recover).
 
 ## Choose a provider
 
 <Tabs>
-  <Tab title="SQLite">
-    A file on disk. Good for one server.
+  <Tab title="Built-in SQLite">
+    A single file on disk with zero external dependencies. Ideal for single-server deployments.
 
-    ```python lifecycle/durability.py
-    from harnest import lifecycle
-    from harnest.durability import SQLiteDurabilityStore
-
-
-    @lifecycle.storage.durability
-    def durability():
-        return SQLiteDurabilityStore("/var/lib/my-agent/work.db")
-    ```
-
-    In a container, put the file on a volume. Otherwise it disappears with the container.
+    In a container, mount the SQLite database directory on a persistent volume so pending waits and run statuses survive container restarts.
   </Tab>
-  <Tab title="PostgreSQL">
-    For more than one server. All of them use the same database.
+  <Tab title="PostgreSQL (Session + Journal)">
+    For multi-replica deployments backed by PostgreSQL, import the opt-in `sdk/go/stores/postgres` module for session records, checkpoints, and durable step journals:
 
-    ```python lifecycle/durability.py
-    import os
+    ```go lifecycle/storage.go
+    package lifecycle
 
-    from harnest import lifecycle
-    from harnest.durability import PostgresDurabilityStore
+    import (
+    	"context"
+    	"os"
 
+    	"github.com/usefused/harnest/sdk/go/harnest"
+    	"github.com/usefused/harnest/sdk/go/stores/postgres"
+    )
 
-    @lifecycle.storage.durability
-    def durability():
-        return PostgresDurabilityStore(os.environ["DATABASE_URL"])
-    ```
-  </Tab>
-  <Tab title="Redis">
-    For more than one server, if you run Redis already.
-
-    ```python lifecycle/durability.py
-    import os
-
-    from harnest import lifecycle
-    from harnest.durability import RedisDurabilityStore
-
-
-    @lifecycle.storage.durability
-    def durability():
-        return RedisDurabilityStore(os.environ["REDIS_URL"], prefix="support")
-    ```
-
-    Turn on persistence, and do not let Redis delete keys when memory is full. Give each agent its own `prefix`.
-  </Tab>
-</Tabs>
-
-## Share a Python provider
-
-With PostgreSQL or Redis, one store can hold conversations too. Put both decorators on one function, and Harnest opens one connection pool:
-
-<Tabs>
-  <Tab title="PostgreSQL">
-    ```python lifecycle/storage.py
-    import os
-
-    from harnest import lifecycle
-    from harnest.store import PostgresStore
-
-
-    @lifecycle.storage.sessions
-    @lifecycle.storage.durability
-    def storage():
-        return PostgresStore(os.environ["DATABASE_URL"])
+    func RegisterPostgres(ctx context.Context, reg *harnest.Registry) (*postgres.Store, error) {
+    	store, err := postgres.New(ctx, postgres.Config{
+    		DSN:          os.Getenv("DATABASE_URL"),
+    		TablePrefix:  "harnest_",
+    		CreateSchema: true,
+    	})
+    	if err != nil {
+    		return nil, err
+    	}
+    	reg.RegisterSessionStore(store)
+    	return store, nil
+    }
     ```
   </Tab>
-  <Tab title="Redis">
-    ```python lifecycle/storage.py
-    import os
+  <Tab title="Redis (Session + Journal)">
+    If you already run Redis with persistence enabled, import the opt-in `sdk/go/stores/redis` module:
 
-    from harnest import lifecycle
-    from harnest.store import RedisStore
+    ```go lifecycle/storage.go
+    package lifecycle
 
+    import (
+    	"os"
 
-    @lifecycle.storage.sessions
-    @lifecycle.storage.durability
-    def storage():
-        return RedisStore(os.environ["REDIS_URL"])
+    	"github.com/usefused/harnest/sdk/go/harnest"
+    	"github.com/usefused/harnest/sdk/go/stores/redis"
+    )
+
+    func RegisterRedis(reg *harnest.Registry) (*redis.Store, error) {
+    	store, err := redis.New(os.Getenv("REDIS_URL"), "support")
+    	if err != nil {
+    		return nil, err
+    	}
+    	reg.RegisterSessionStore(store)
+    	return store, nil
+    }
     ```
+
+    Enable Redis persistence (AOF or RDB) and avoid eviction policies that drop keys under memory pressure. Give each agent its own prefix.
   </Tab>
 </Tabs>
 
 ## Control task execution
 
-Your mail service allows 20 messages a minute, and a customer imports 5,000 orders. Without limits, the workers send as fast as they can, and the service blocks you. Set the limits on the [task](/harnest/build/queued-tasks):
+When downstream services have strict rate limits, configure retries, queues, timeouts, and durability directly on each task unit:
 
 <CodeGroup>
 
-```python tasks/send_receipt.py
-from harnest import durable
-from harnest.lib.mail import send
+```typescript tasks/send_receipt.ts
+import { s, task } from "@harnest/unit";
 
-
-@durable.task(
-    timeout=30,
-    max_retries=2,
-    concurrency_key="mail",
-    concurrency_limit=4,
-    rate_limit=(20, 60),
-    priority=5,
-)
-async def send_receipt(order_id: str) -> str:
-    """Send the receipt of an order."""
-    await send(order_id, idempotency_key=order_id)
-    return "sent"
+export default task({
+  description: "Send the receipt for an order.",
+  queue: "mail",
+  maxRetries: 2,
+  timeoutSeconds: 30,
+  durable: true,
+  input: {
+    order_id: s.string().describe("Order identifier used as an idempotency key."),
+  },
+  async run(ctx, { order_id }) {
+    ctx.log("info", `sending receipt for ${order_id}`);
+    // Call your mail provider with ctx.idempotencyKey so retries stay safe.
+    return { status: "sent", order_id };
+  },
+});
 ```
 
-```python lib/mail.py
-async def send(order_id: str, *, idempotency_key: str) -> None:
-    """Send an email with your mail service."""
+```python tasks/send_receipt.py
+from unit import UnitContext, task
+
+
+@task(
+    description="Send the receipt for an order.",
+    queue="mail",
+    max_retries=2,
+    timeout_seconds=30,
+    durable=True,
+)
+async def send_receipt(ctx: UnitContext, order_id: str) -> dict:
+    ctx.log("info", f"sending receipt for {order_id}")
+    return {"status": "sent", "order_id": order_id}
 ```
 
 </CodeGroup>
 
 | Setting | In this example |
 |---|---|
-| `timeout` | Each try may take 30 seconds |
-| `max_retries` | After a failure, it tries two more times |
-| `concurrency_limit` | At most 4 run at the same time |
-| `rate_limit` | At most 20 start in 60 seconds. A single number means per second |
-| `concurrency_key` | All tasks with the key `mail` share these limits. Give them the same numbers |
-| `priority` | When several wait, the higher number goes first |
-
-With one of the databases above, the limits apply to all your servers together. In memory, they apply to each server by itself.
-
-For a normal `def` function, a timeout only stops waiting. The function itself keeps running until it is done. Use `async def` where you can.
+| `queue` | Routes work to the `mail` queue so you can isolate slow or rate-limited jobs. |
+| `timeoutSeconds` / `timeout_seconds` | Each attempt may take at most 30 seconds. |
+| `maxRetries` / `max_retries` | Retries a failing attempt up to 2 times. |
+| `durable` | Persists progress so retries and restarts resume safely. |
+| `ctx.idempotencyKey` | Stable key across retries so external APIs do not double-execute. |
 
 ## Protect stored values
 
-The saved work can contain private things: what a tool returned, or what the model wrote. If your rules require it, encrypt it before it is stored:
+Saved checkpoints and journal entries can contain tool outputs or model prompts. Register a `harnest.DurabilityCodec` in Go to encrypt values before they are written to storage and decrypt them on read:
 
-```python lifecycle/encryption.py
-import json
-import os
+```go lifecycle/codec.go
+package lifecycle
 
-from cryptography.fernet import Fernet
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/json"
+	"io"
 
-from harnest import lifecycle
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
+type AESCodec struct {
+	aead cipher.AEAD
+}
 
-class Encryption:
-    def __init__(self, key: str) -> None:
-        self._fernet = Fernet(key)
+func NewAESCodec(key []byte) (*AESCodec, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return &AESCodec{aead: aead}, nil
+}
 
-    async def encode(self, kind, key, value):
-        return {"v": 1, "data": self._fernet.encrypt(json.dumps(value).encode()).decode()}
+func (c *AESCodec) Encode(v any) ([]byte, error) {
+	plain, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, c.aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	return c.aead.Seal(nonce, nonce, plain, nil), nil
+}
 
-    async def decode(self, kind, key, value):
-        return json.loads(self._fernet.decrypt(value["data"].encode()))
+func (c *AESCodec) Decode(data []byte, target any) error {
+	ns := c.aead.NonceSize()
+	plain, err := c.aead.Open(nil, data[:ns], data[ns:], nil)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(plain, target)
+}
 
-
-@lifecycle.storage.durability_codec
-def encryption() -> Encryption:
-    return Encryption(os.environ["STORAGE_KEY"])
+func RegisterCodec(reg *harnest.Registry, key []byte) error {
+	codec, err := NewAESCodec(key)
+	if err != nil {
+		return err
+	}
+	reg.RegisterDurabilityCodec(codec)
+	return nil
+}
 ```
 
-Add `cryptography` to your `pyproject.toml`. `"v": 1` says which key was used, so that you can change keys later. The values are encrypted. Names, times, and the status are not, because Harnest searches by them.
+Metadata such as run IDs, timestamps, and statuses remain unencrypted so stores can query and expire records efficiently.
 
-## Implement a provider
+## Implement a custom durability store
 
-If you must use another database, write a class for it. How much it has to do depends on what you use:
+To store run statuses, pending continuation waits, leases, and A2A tasks in another database, implement one of the Go durability interfaces and call `harnest.RegisterDurabilityStore(store)`:
 
-| Base class in `harnest.durability` | Enough for |
+| Go interface in `sdk/go/harnest` | Enough for |
 |---|---|
-| `DurabilityStore` | Remembering the results of steps |
-| `LeasedDurabilityStore` | Also tasks, waits, and continuing after a restart |
-| `ControlledDurabilityStore` | Also the limits above, across servers |
+| `DurabilityStore` | Run statuses, active continuation waits, basic leases (`AcquireLease` / `ReleaseLease`), and A2A task records. |
+| `LeasedDurabilityStore` | Adds `RenewLease`, `GetLeaseOwner`, `SaveSignal`, and `ConsumeSignal` for `WaitForSignal` and `SendSignal`. |
+| `DurabilityCodec` | Custom encoding or encryption for checkpoint and journal payloads. |
 
-### Test a custom adapter
-
-Harnest has a set of tests that your class must pass. They check the difficult cases, such as two servers that take the same job:
-
-```python tests/unit/test_store.py
-import unittest
-
-from harnest.lib.my_store import MyStore
-from harnest.testing import DurabilityStoreConformanceMixin
-
-
-class MyStoreTests(DurabilityStoreConformanceMixin, unittest.IsolatedAsyncioTestCase):
-    async def make_store(self):
-        return MyStore("a-new-empty-test-database")
-```
-
-See the [durability reference](/harnest/reference/api/durability) for the methods.
+See the [Go SDK reference](/harnest/reference/api/go-sdk) for exact method signatures and record types.

@@ -1,0 +1,228 @@
+---
+icon: "upload"
+title: "Upload files"
+sidebarTitle: "Upload files"
+description: "Send large photos, recordings, and any other file to your agent."
+---
+
+A photo from a phone is often 3 MB or more. If you put it inside the message, the server refuses it, because a message may have only 1 MB. That is enough for a photo of about 750 KB.
+
+For anything larger, upload the file first. Then send the message with a reference to it.
+
+## Send a photo
+
+<Steps>
+  <Step title="Let the agent accept a photo">
+    The model sees the photo once. With `Stored()` on the field, it can [open the photo again](/harnest/build/models-and-libraries/store-and-retrieve-media#what-the-model-sees) when the user asks about it later.
+
+    <CodeGroup>
+
+    ```python models/parcel.py
+    from typing import Annotated
+
+    from pydantic import BaseModel
+
+    from harnest.assets import Stored
+    from harnest.content import Image, ImageConstraints
+
+    Photo = Annotated[
+        Image,
+        ImageConstraints(
+            media_types=frozenset({"image/jpeg", "image/png"}),
+            max_bytes=5 * 1024 * 1024,
+        ),
+        Stored(),
+    ]
+
+
+    class ParcelReport(BaseModel):
+        question: str
+        photo: Photo
+    ```
+
+    ```python agent.py
+    from harnest.agent import Agent
+    from harnest.model import LiteLLMModel
+    from harnest.models.parcel import ParcelReport
+
+    root_agent = Agent(
+        name="parcels",
+        model=LiteLLMModel.from_openai_environment(),
+        input_schema=ParcelReport,
+    )
+    ```
+
+    </CodeGroup>
+  </Step>
+  <Step title="Upload it, then ask">
+    Start a conversation, upload the file to it, and put the answer to the upload into your message. You do not need to change it.
+
+    <CodeGroup>
+
+    ```javascript Browser
+    // file comes from <input type="file">
+    async function askAboutPhoto(file, question) {
+      const session = await post("/sessions", JSON.stringify({}));
+      const photo = await post(`/sessions/${session.id}/assets`, file, file.type);
+      return post(
+        "/responses",
+        JSON.stringify({ sessionId: session.id, input: { question, photo } }),
+      );
+    }
+
+    async function post(path, body, type = "application/json") {
+      const response = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": type },
+        body,
+      });
+      if (!response.ok) throw new Error((await response.json()).detail);
+      return response.json();
+    }
+    ```
+
+    ```python Python
+    from pathlib import Path
+
+    import httpx
+
+    with httpx.Client(base_url="http://127.0.0.1:1907", timeout=60) as server:
+        session = server.post("/sessions", json={}).json()
+
+        photo = server.post(
+            f"/sessions/{session['id']}/assets",
+            content=Path("parcel.jpg").read_bytes(),
+            headers={"Content-Type": "image/jpeg"},
+        ).raise_for_status().json()
+
+        answer = server.post(
+            "/responses",
+            json={
+                "sessionId": session["id"],
+                "input": {"question": "Is this parcel damaged?", "photo": photo},
+            },
+        ).json()
+        print(answer["outputText"])
+    ```
+
+    ```bash curl
+    URL=http://127.0.0.1:1907
+
+    SESSION=$(curl -s -X POST $URL/sessions \
+      -H "Content-Type: application/json" -d '{}' | jq -r .id)
+
+    PHOTO=$(curl -s -X POST $URL/sessions/$SESSION/assets \
+      -H "Content-Type: image/jpeg" --data-binary @parcel.jpg)
+
+    jq -n --arg session "$SESSION" --argjson photo "$PHOTO" \
+      '{sessionId: $session, input: {question: "Is this parcel damaged?", photo: $photo}}' |
+      curl -s $URL/responses -H "Content-Type: application/json" -d @-
+    ```
+
+    </CodeGroup>
+  </Step>
+</Steps>
+
+Send the bytes of the file as the body, not a form. `Content-Type` says what it is. If your server has [sign-in](/harnest/runtime/authentication-and-credentials), add the same `Authorization` header to all three requests.
+
+## What you can upload
+
+Any file of up to 10 MB. The type of your field says who reads it:
+
+| Field | Who reads it | Formats |
+|---|---|---|
+| [`Image`](/harnest/reference/api/overview) | The model | JPEG, PNG, GIF, WebP |
+| [`Audio`](/harnest/reference/api/overview) | The model | MP3, WAV, M4A, WebM |
+| [`Video`](/harnest/reference/api/overview) | The model | MP4, WebM |
+| [`File`](/harnest/reference/api/overview) | The model, for PDFs and images. Otherwise [your own code](#handle-any-file-with-your-own-code) | Any |
+
+Check that your model understands the format. Not every model can listen to audio or watch a video.
+
+Harnest looks inside the formats that it knows, so a program renamed to `.png` is refused. It also refuses pictures with more than 16 million pixels, and WAV, M4A, and MP4 files longer than 5 minutes. It cannot tell how long an MP3 or WebM file is. If you set a maximum length on the field, those two are refused.
+
+The limits of your field, such as `max_bytes`, are checked when you send the message. The upload itself does not know them.
+
+## Handle any file with your own code
+
+Your users may send a spreadsheet, a Word document, or a voice note that your model cannot hear. Accept it with a `File` field, and write a [tool](/harnest/build/agent-tools/server-tools) that reads it.
+
+<CodeGroup>
+
+```python models/message.py
+from typing import Annotated
+
+from pydantic import BaseModel
+
+from harnest.assets import Stored
+from harnest.content import File, FileConstraints
+
+
+class Message(BaseModel):
+    question: str
+    file: Annotated[
+        File,
+        FileConstraints(media_types=frozenset({"audio/mpeg", "text/csv"})),
+        Stored(),
+    ]
+```
+
+```python tools/transcribe.py
+import litellm
+
+from harnest import context
+from harnest.agent import tool
+
+
+@tool
+async def transcribe(asset_id: str) -> str:
+    """Turn a voice note (audio/mpeg) into text."""
+    audio = await context.assets.get(asset_id)
+    result = await litellm.atranscription(
+        model="whisper-1", file=("voice-note.mp3", audio)
+    )
+    return result.text
+```
+
+```python tools/read_table.py
+import csv
+import io
+
+from harnest import context
+from harnest.agent import tool
+
+
+@tool
+async def read_table(asset_id: str) -> list[dict]:
+    """Read the rows of a table (text/csv)."""
+    data = await context.assets.get(asset_id)
+    return list(csv.DictReader(io.StringIO(data.decode())))
+```
+
+</CodeGroup>
+
+The model does not get the file. It gets a note with the type, the size, and the `asset_id`. It picks the right tool from your descriptions, passes the ID on, and answers with what the tool returns. So say in each description which type the tool reads.
+
+- **Extra libraries.** Go tools can import any module in `go.mod`. Python folder units use only the standard library; move heavy processing into Go or an external service. To run an untrusted script, use a [sandbox](/harnest/build/sandboxing).
+- **The ID is safe to pass on.** `context.assets` opens only files of this user and this conversation.
+- **Check the content yourself.** Harnest does not look inside formats that it does not know.
+- **Keep `Stored()`.** A file inside a message is otherwise gone before your tool runs. Files that you upload are always saved.
+
+If you do not know the type of a file, upload it as `application/octet-stream`. Harnest then finds out the type if it can. This also works for a recording of more than 5 minutes that only your tool reads.
+
+## When something goes wrong
+
+| Status | When | What to do |
+|---|---|---|
+| `413` | The file has more than 10 MB | Make it smaller |
+| `415` | `Content-Type` is missing or does not fit the file. Or the file is too long, or has too many pixels | Send the real type, or make the file smaller |
+| `404` | The conversation does not exist, or belongs to someone else | Create it first |
+| `400` on the message | The file breaks a limit of your field, or is no longer there | Tell the user what you accept |
+
+## Small files without an upload
+
+For a small picture, such as an icon or a signature, you can [put it inside the message](/harnest/build/models-and-libraries/typed-multimodal-contracts#accept-a-photo). To allow larger messages, raise [`maxRequestBytes`](/harnest/runtime/serving/server-configuration).
+
+## Reference
+
+- **HTTP:** [upload, download, and delete a file](/harnest/reference/http-api#files)
+- **API reference:** [overview](/harnest/reference/api/overview) and [Go SDK](/harnest/reference/api/go-sdk) (see `RegisterAssetStore`)

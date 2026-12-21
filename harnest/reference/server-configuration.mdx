@@ -1,41 +1,55 @@
 ---
 title: "Server configuration reference"
 sidebarTitle: "Server settings"
-description: "Server defaults and configuration properties."
+description: "All fields of ServerRuntimeSpec under server: in config.yaml and ServerConfig in the Go SDK."
 icon: "sliders"
 ---
 
-Write these under `server:` in `config.yaml`. To learn when to change them, see [configure the server](/harnest/runtime/serving/server-configuration).
+Configure HTTP surfaces, concurrency, request limits, TLS, and CORS under `server:` in `config.yaml`, or pass a `harnest.ServerConfig` to `harnest.RegisterServerConfig(...)` in Go. To learn when to change each option, see [Configure the server](/harnest/runtime/serving/server-configuration).
 
 ```yaml config.yaml
 server:
   live: true
+  a2a: true
   http:
+    host: 127.0.0.1
     port: 8080
+    maxConcurrentRequests: 32
 ```
-
-A compiled agent reads the same settings from its `server.yaml`.
 
 ## Server properties
 
-All property paths below are relative to `server` in `config.yaml`.
+These fields map directly to `ServerRuntimeSpec` in `agent-ir.json` (`internal/agentir/types.go`).
 
-| Property | Controls | Default |
-|---|---|---|
-| `live` | Enable WebSocket connections | `false` |
-| `agui` | Expose `POST /agui` and advertise the AG-UI transport | `true` |
-| `openapi` | Expose API documentation and JSON/YAML spec resources | `true` |
-| `agentPrincipal` | Require runtime grants for built-in and custom agent invocations | `optional` |
-| `http.host` | Bind host | `127.0.0.1` |
-| `http.port` | Bind port | `1907` |
-| `http.allowRemote` | Consent for a non-loopback bind | `false` |
-| `http.requestTimeoutSeconds` | Request timeout in seconds | `300` |
-| `http.maxConcurrentRequests` | Active in-process requests (`1`–`100000`) | `8` |
-| `limits.maxRequestBytes` | HTTP body and WebSocket frame size | `1MiB` |
-| `playground.enabled` | Allow the UI supplied by local `harnest serve`; does not add UI to deployments | `true` |
+| Field (`config.yaml` / IR) | Type | Default | Description |
+| --- | --- | --- | --- |
+| `a2a` | boolean | `false` | Expose A2A Agent Card, JSON-RPC 2.0, and HTTP binding routes. |
+| `agui` | boolean | `true` | Expose `POST /agui` and advertise the AG-UI transport. |
+| `live` | boolean | `false` | Enable bidirectional WebSocket sessions at `GET /live`. |
+| `openapi` | boolean | `true` | Expose `/openapi.json`, `/openapi.yaml`, `/docs`, and `/redoc`. |
+| `playground` | boolean | `true` | Serve the embedded local Playground UI and `/_harnest/*` dev routes during `harnest serve`. |
+| `http.host` (`host`) | string | `"127.0.0.1"` | TCP bind host. |
+| `http.port` (`port`) | integer | `1907` | TCP bind port. |
+| `http.allowRemote` (`allowRemote`) | boolean | `false` | Explicit opt-in required before binding to a non-loopback address. |
+| `http.requestTimeoutSeconds` (`requestTimeoutSeconds`) | number | `300` | Deadline in seconds for non-streaming requests. |
+| `http.maxConcurrentRequests` (`maxConcurrentRequests`) | integer | `8` | Maximum active in-process requests (`1`–`100000`). Excess callers receive `503` when queued callers cancel or time out. |
+| `limits.maxRequestBytes` (`maxRequestBytes`) | integer | `1048576` (1 MiB) | Maximum HTTP body and WebSocket frame size in bytes. |
+| `agentPrincipal` | string | `"optional"` | Set to `"required"` to require runtime principal grants on invocations. |
+| `feedback` | boolean | `false` | Enable response feedback and inbox review endpoints. |
+| `onlineEval` | boolean | `false` | Enable online evaluation endpoints (`HEAD/GET /evaluations/online`). |
+| `protectedStatePrefixes` | string[] | `[]` | Session state key prefixes that clients cannot write via `POST /sessions` or `PATCH /sessions/{id}`. |
+| `tls.certFile` | string | unset | Path to PEM server certificate (requires `tls.keyFile`; supports `${VAR}`). |
+| `tls.keyFile` | string | unset | Path to PEM server private key (requires `tls.certFile`; supports `${VAR}`). |
+| `tls.caCerts` | string | unset | Path to PEM CA bundle for client certificate verification (supports `${VAR}`). |
+| `tls.clientAuth` | string | `"none"` | Client certificate policy: `none`, `optional`, or `required` (requires `tls.caCerts`). |
+| `cors.allowedOrigins` | string[] | `[]` | Permitted cross-origin `Origin` values. |
+| `cors.allowedMethods` | string[] | `[]` | Permitted CORS HTTP methods. |
+| `cors.allowedHeaders` | string[] | `[]` | Permitted CORS request headers. |
+| `cors.allowCredentials` | boolean | `false` | Emit `Access-Control-Allow-Credentials: true`. |
+| `cors.maxAgeSeconds` | integer | `0` | Preflight cache duration (`Access-Control-Max-Age`). |
 
-Unknown fields, invalid types, and out-of-range values fail during compilation. Omit a field to inherit its default; `null` does not mean “use the default.”
+Unknown fields, invalid types, and out-of-range values fail during compilation. Omit optional fields to inherit their defaults rather than setting them to `null`.
 
-When you set `agentPrincipal: required`, custom HTTP routes must pass `agent_principal=` to [`AgentInvoker`](/harnest/reference/api/http#agentinvoker). To keep using `/responses`, live, AG-UI, or A2A, define [`@lifecycle.http.agent_principal`](/harnest/runtime/agent-runtime-principals#example) before enabling the setting. Without that hook these routes refuse new invocations.
+## Requiring runtime agent principals
 
-In advanced ADK mode, native clients can still invoke the agent through `/run`, `/run_sse`, and (when live is enabled) `/run_live`. These endpoints bypass Harnest’s grant hook even with `agentPrincipal: required`. Enforce any permission policy for native clients separately.
+When you set `agentPrincipal: required`, `goruntime` rejects new invocations on `/responses`, `/live`, `/agui`, and A2A unless an `http_agent_principal` lifecycle hook grants an `AgentRuntimePrincipal` (via `harnest.HTTPAgentRuntimePrincipal` in Go or `@lifecycle.http_agent_principal` in Python). See [Go SDK reference](/harnest/reference/api/go-sdk#agentruntimeprincipal) and [Agent runtime principals](/harnest/runtime/agent-runtime-principals).
