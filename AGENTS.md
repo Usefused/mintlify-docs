@@ -35,7 +35,7 @@
 - Use `CodeGroup` whenever an example needs more than one file. Title each tab with its path, such as `tools/lookup_order.py` or `tools/lookup_order.go`. Include every file the example needs, or say which ones the reader supplies. Also use it for the same request in several languages, and for a request with its response.
 - Use `Tabs` for alternatives where each choice needs its own explanation.
 - After an example, point out what is not obvious: why a name matters, what happens at runtime, or what breaks if a line is missing.
-- Describe current APIs directly. Keep rename comparisons, removed APIs, and "previously X, now Y" narration in migration guides or release notes.
+- Describe current APIs directly without rename comparisons, removed APIs, or "previously X, now Y" narration.
 - Keep implementation diaries out of product documentation: no accounts of patches applied, internal fixes, review iterations, tests added, or checks performed while developing a feature. Document the resulting behavior and user-facing verification steps where useful.
 - Treat developer experience as a review gate for every Harnest page. Could a new user reach a working result from this page alone, without guessing?
 
@@ -67,10 +67,10 @@ The Harnest sidebar is organized by feature. Each main feature is a category.
 - Harnest uses a pure-Go compiler, `agent-ir.json`, and `goruntime` with polyglot unit SDKs (Go, TypeScript/JavaScript, Python stdlib, and WASM) plus `SidecarProtocol v1` for embedded runtimes and in-app ADK/LangGraph governance.
 - The **SDK and CLI** reference lives directly under `harnest/reference/api/`:
   - `overview.mdx` — SDK and CLI overview linking all five references.
-  - `go-sdk.mdx` — `sdk/go/harnest`, `sdk/go/unit`, and `sdk/go/stores/{postgres,redis}`.
-  - `python-sdk.mdx` — `harnest` and stdlib `unit` SDKs, `Runtime`, `RunResult`, `SidecarClient`, and `resolve_sidecar_binary`.
+  - `go-sdk.mdx` — `sdk/go/harnest`, `sdk/go/unit`, `sdk/go/pack` (`pack.go`), `harnest.dev/harnest/embedded`, and `sdk/go/stores/{postgres,redis}`.
+  - `python-sdk.mdx` — `harnest` and stdlib `unit` SDKs, unified `Runtime` / `govern`, `pack.py` (`GovernancePack`), `RunResult`, `SidecarClient`, and `resolve_sidecar_binary`.
   - `node-sdk.mdx` — `@harnest/unit` (`s.*`, `tool`, `task`, `cron`, `hook`, `agent`, `graph`, `model`, `lifecycle`, `Ctx`, `Runtime`, `SidecarClient`).
-  - `governance.mdx` — `pack.yaml` `governance:` schema, `harnest.adk.govern`, `HarnestPlugin`, `harnest.langgraph.govern`, `GovernanceCore`, and `SidecarProtocol v1`.
+  - `governance.mdx` — `pack.yaml` `governance:` schema, `pack.py` (`GovernancePack`), unified `harnest.govern`, `harnest.adk.govern`, `HarnestPlugin`, `harnest.langgraph.govern`, `GovernanceCore`, and `SidecarProtocol v1`.
   - `cli.mdx` — public `harnest` CLI subcommands and flags (note that `harnest sidecar` is intentionally hidden/internal).
 - Edit those `.mdx` files directly from the Go, Python, and Node source code and live `harnest --help` output. Verify changes with:
   - `HARNEST_SOURCE=/path/to/Harnest-loop python3 scripts/test_harnest_reference.py`
