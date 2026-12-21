@@ -8,9 +8,49 @@ icon: "code"
 Use the Go SDK to author native Harnest agents, deterministic workflow graphs, models, tools, tasks, cron jobs, lifecycle hooks, extensions, and custom storage providers. All core packages depend only on the Go standard library; database adapters live in separate Go submodules under `sdk/go/stores/`.
 
 - App authoring & runtime bridge: `github.com/usefused/harnest/sdk/go/harnest`
+- In-process Go embedding: `harnest.dev/harnest/embedded`
+- Company project packs (`pack.go`): `github.com/usefused/harnest/sdk/go/pack`
 - Unit worker SDK: `github.com/usefused/harnest/sdk/go/unit`
 - PostgreSQL session store: `github.com/usefused/harnest/sdk/go/stores/postgres`
 - Redis session store: `github.com/usefused/harnest/sdk/go/stores/redis`
+
+## In-process embedding (`harnest.dev/harnest/embedded`)
+
+Boots Go-authored Harnest Loop applications directly inside a Go host process with isolated `harnest.Registry` instances, zero subprocesses, and zero TCP sockets.
+
+| Symbol | Signature / role |
+| --- | --- |
+| `Start(ctx, root, opts) (*Runtime, error)` | Initializes `root` in-process, applies optional `Options.Packs` non-relaxably, and returns a live `*Runtime`. |
+| `Options` | `Registry *harnest.Registry`, `Name`, `BaseDir`, `MaxConcurrency`, `MaxBodyBytes`, `RequestTimeout`, `ProtectedStatePrefixes []string`, `Packs []string`, `Logger`, `HTTPClient`. |
+| `(*Runtime).Run(ctx, req, emit)` | Invokes the entrypoint directly in memory (`RunRequest` → `RunResult{RunID, SessionID, Status, OutputText, Output, ErrorCode, ErrorMessage}`). |
+| `(*Runtime).Resume(ctx, req, emit)` | Continues a suspended turn (`ResumeRequest` with `Approved` or `ToolOutput`). |
+| `(*Runtime).Handler()` | Returns the wrapped in-process `http.Handler` (panic recovery, body limits, non-streaming timeouts). |
+| `(*Runtime).RoundTripper()` | Returns an in-memory `http.RoundTripper` targeting the runtime handler with zero TCP sockets. |
+| `(*Runtime).ToolNames()` | Returns sorted tool names registered in the compiled IR. |
+| `(*Runtime).Close()` | Idempotently releases runtime resources and any temporary pack staging directory. |
+| `NewHandlerRoundTripper(h)` | Wraps any `http.Handler` as an in-memory `http.RoundTripper`. |
+
+## Company packs (`sdk/go/pack`)
+
+Zero-dependency Go library for authoring `pack.go` project lifecycle hooks, custom branded CLI subcommands, coding-IDE skills, and Python package declarations. Harnest compiles `pack.go` offline against the embedded Go SDK and precompiles it into `_prebuilt_pack_runner` inside stamped binaries.
+
+| Symbol | Signature / role |
+| --- | --- |
+| `WritePolicy` | `IfMissing` (`"if_missing"`, default) or `Managed` (`"managed"`, updates/deletes only when ownership SHA-256 digest matches). |
+| `Config` | `SchemaVersion int`, `TemplatesDir string`, `Skills []string`, `Packages []string`, `Options []OptionSpec`. |
+| `OptionSpec` | `Name`, `Description`, `Required bool`, `Default`, `Choices []string`. |
+| `New(cfg Config) *Pack` | Constructs a pack definition (`SchemaVersion` defaults to `1`). |
+| `(*Pack).Initialize(fn)` | Registers `func(*Context) (*ChangePlan, error)` executed during `init --pack`. |
+| `(*Pack).Migration(from, to, fn)` | Registers a version upgrade hook executed during `upgrade` (shortest BFS path). |
+| `(*Pack).Command(name, help, fn)` | Registers `func(*CommandContext) error` exposed via `pack run` and stamped branded binaries. |
+| `(*Pack).AddSkills(paths...)` | Appends pack-relative coding-IDE skill folders containing `SKILL.md`. |
+| `(*Pack).AddPackages(specs...)` | Appends PEP 508 requirements or pack-relative `.whl` / directory paths. |
+| `Plan(items...) *ChangePlan` | Flattens `Operation` values and nested `*ChangePlan` values in order. |
+| `(*Context).Files()` | `WriteText`, `FromTemplate`, `FromFile`, `Delete` (all accept optional `WritePolicy`). |
+| `(*Context).YAML()` | `Set(path, key, value, policy...)`, `RenameKey(path, source, destination, policy...)`. |
+| `(*Context).Option(name)` | Returns the validated option value for `name`. |
+| `CommandContext` | `Args []string`, `PackDir`, `WorkDir`, `Stdin`, `Stdout`, `Stderr`. |
+| `Run(p *Pack)` | Executes the pack runner protocol (`--describe`, `--plan-init`, `--plan-migrate`, `--run-command`). |
 
 ## Entrypoint and bridge (`sdk/go/harnest`)
 

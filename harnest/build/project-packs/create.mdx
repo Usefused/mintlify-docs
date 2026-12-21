@@ -11,6 +11,8 @@ In this guide you build a pack named `acme`. It blocks destructive tools, requir
   <Step title="Scaffold the pack folder">
     ```bash
     harnest pack init acme --output ./acme-pack
+    # Or include a starter pure-Go pack.go with Initialize, Migration, and Command hooks:
+    harnest pack init acme --go --output ./acme-pack
     ```
 
     This creates a starter `pack.yaml`:
@@ -152,9 +154,59 @@ In this guide you build a pack named `acme`. It blocks destructive tools, requir
     ./dist/acme compile ./sales --output ./out
     ```
 
-    You can also attach the raw pack folder during development with `--pack ./acme-pack`, or load it from Python and Node using `Runtime`, `harnest.adk.govern`, or `harnest.langgraph.govern`.
+    You can also attach the raw pack folder during development with `--pack ./acme-pack`, run custom `pack.go` commands with `harnest pack run --pack ./acme-pack <command>`, or load it from Python and Node using `Runtime`, `harnest.govern`, `harnest.adk.govern`, or `harnest.langgraph.govern`.
   </Step>
 </Steps>
+
+## Optional: add `pack.go` (project lifecycle & commands)
+
+Add a `pack.go` file (or pass `--go` to `harnest pack init`) to scaffold defaults during `init`, ship ownership-safe upgrades via `upgrade`, register branded CLI subcommands, and declare coding-IDE skills or Python packages in Go:
+
+```go acme-pack/pack.go
+package main
+
+import (
+	"fmt"
+	hpack "github.com/usefused/harnest/sdk/go/pack"
+)
+
+var Pack = hpack.New(hpack.Config{
+	SchemaVersion: 2,
+	TemplatesDir:  "templates",
+	Skills:        []string{"skills/acme-standards"},
+	Options:       []hpack.OptionSpec{{Name: "team", Required: true}},
+}).Initialize(func(ctx *hpack.Context) (*hpack.ChangePlan, error) {
+	return hpack.Plan(
+		ctx.YAML().Set("acme.yaml", []string{"team"}, ctx.Option("team"), hpack.Managed),
+		ctx.Files().FromTemplate(".github/workflows/ci.yml", "ci-v1.yml", hpack.Managed),
+	), nil
+}).Migration(1, 2, func(ctx *hpack.Context) (*hpack.ChangePlan, error) {
+	return hpack.Plan(
+		ctx.Files().FromTemplate(".github/workflows/ci.yml", "ci-v2.yml", hpack.Managed),
+	), nil
+}).Command("whoami", "Print pack identity", func(ctx *hpack.CommandContext) error {
+	_, err := fmt.Fprintln(ctx.Stdout, "acme")
+	return err
+})
+```
+
+Test it directly with `harnest init ./sales --pack ./acme-pack --option team=payments --dry-run` and `harnest pack run --pack ./acme-pack whoami`.
+
+## Optional: add `pack.py` (ADK & LangGraph in-process governance)
+
+For existing Python Google ADK and LangGraph apps, add a `pack.py` beside `pack.yaml` exporting a `GovernancePack` (alias `Pack`) to attach in-process plugins, callbacks, middleware, and required Python packages:
+
+```python acme-pack/pack.py
+from harnest import GovernancePack
+
+pack = GovernancePack(packages=["pydantic>=2.0"])
+
+@pack.adk_plugin
+def corp_adk_plugin(ctx):
+    return CorpAuditPlugin(pack_name=ctx.pack_name)
+```
+
+When a Python app runs via `harnest.Runtime(app_or_graph, pack="./acme-pack")` or `harnest.govern(...)`, Harnest verifies `packages`, loads `pack.py`, and pins pack plugins ahead of user plugins automatically.
 
 <CardGroup cols={2}>
   <Card title="Governance rules" icon="shield" href="/harnest/build/project-packs/governance">

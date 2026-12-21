@@ -5,9 +5,21 @@ sidebarTitle: "ADK and LangGraph"
 description: "Keep running your existing Google ADK or LangGraph Python app and enforce Harnest Pack governance, approvals, model policies, and redaction in place."
 ---
 
-If your team already runs a Python app built on Google ADK or LangGraph, you do not need to rewrite it or hand it over to a wrapper CLI. You keep your existing Python entrypoint, virtual environment, runners, plugins, and callbacks. Harnest attaches Pack governance directly inside your app through `harnest.adk.govern` and `harnest.langgraph.govern`.
+If your team already runs a Python app built on Google ADK or LangGraph, you do not need to rewrite it or hand it over to a wrapper CLI. You keep your existing Python entrypoint, virtual environment, runners, plugins, and callbacks. Harnest attaches Pack governance directly inside your app through unified `harnest.govern(...)` / `harnest.Runtime(...)` (which delegate to `harnest.adk.govern` and `harnest.langgraph.govern`). This integration is strictly for governing existing ADK/LangGraph apps—not for authoring new Harnest agents with ADK or LangGraph as the loop.
 
-When you call `govern(...)`, Harnest enforces rules from one or more [Packs](/harnest/studio/packs) (`pack.yaml` `governance:` policies, Pack-owned `hooks/`, and Pack-contributed `tools/` and `skills/`). The installed `harnest` binary is located automatically—you never need to start a separate daemon or run `harnest sidecar` manually.
+When you call `govern(...)` or `Runtime(...)`, Harnest enforces rules from one or more [Packs](/harnest/build/project-packs) (`pack.yaml` `governance:` policies, `packages:`, optional in-process `pack.py` plugins/callbacks/middleware, Pack-owned `hooks/`, and Pack-contributed `tools/` and `skills/`). The installed `harnest` binary is located automatically—you never need to start a separate daemon or run `harnest sidecar` manually.
+
+```python Unified entry point
+from harnest import Runtime, govern
+
+# Attach in place and keep calling your own ADK Runner or LangGraph graph:
+govern(app_or_graph, pack="./company-pack")
+
+# Or use Runtime(...) (shares the exact same govern() code path):
+async with Runtime(app_or_graph, pack="./company-pack") as rt:
+    result = await rt.run("Refund order ORD-42")
+    print(result.text)
+```
 
 ## Install the Python SDK offline
 
@@ -40,8 +52,9 @@ govern(app, pack="./company-pack")
 
 What `harnest.adk.govern` does:
 
-- **Pins `HarnestPlugin` at `plugins[0]`** ahead of every user `BasePlugin` and `LlmAgent` callback, so Pack policies cannot be bypassed or reordered by later `register_plugin()` calls on a `Runner`.
+- **Pins `[HarnestPlugin, *pack_py_adk_plugins, *user_plugins]` first** ahead of every user `BasePlugin` and `LlmAgent` callback, so Pack policies cannot be bypassed or reordered by later `register_plugin()` calls on a `Runner`.
 - **Promotes a bare agent** into a governed `App` if you pass a `BaseAgent` or `LlmAgent` directly.
+- **Delegates `require_approval` to ADK's native `ToolContext.request_confirmation`** pause/resume flow when no in-process `approval_handler` is configured.
 - **Applies `before_model` policy replies**, including `model_override`, `hide_tools` (removing declarations from the request while keeping lookup intact so hallucinated calls still hit denial checks), and `system_directives`.
 - **Redacts tool results in place** for dict payloads in `after_tool_callback` and returns `None`, so your own plugins and `LlmAgent` `after_tool_callbacks` still run—and only ever see the redacted dict.
 - **Exposes Pack-contributed tools** automatically on the first model call (set `expose_pack_tools=False` to opt out).
@@ -71,10 +84,36 @@ result = await graph.ainvoke({"messages": [("user", "Refund order ORD-42")]}, co
 
 What `harnest.langgraph.govern` does:
 
-- **Wraps `ToolNode` tools** idempotently so Pack `deny`, `requireApproval`, `modified_args`, and `rewritten_result` rules run around every tool execution.
+- **Wraps `ToolNode` tools** idempotently (unwrapping `ToolCall` envelopes and returning `ToolMessage` denials) so Pack `deny`, `requireApproval`, `modified_args`, and `rewritten_result` rules run around every tool execution.
+- **Instruments reachable `BaseChatModel._agenerate` instances** so `model_override`, `hide_tools`, `system_directives`, and `after_model` text rewrites apply directly on the wire without double-firing callbacks.
 - **Injects an `AsyncCallbackHandler`** ahead of existing callbacks on `ainvoke`, `astream`, and `astream_events` to enforce `before_model` / `after_model` policies and cover non-`ToolNode` tool calls without overwriting your callbacks.
 - **Uses `langgraph.types.interrupt()` automatically** when a `requireApproval` rule triggers inside a checkpointed run, so you can resume through LangGraph's standard interrupt flow.
 - **Falls back to `approval_handler` or `ApprovalRequiredError`** outside checkpointed runs.
+
+## Company `pack.py` plugins and required `packages`
+
+Platform teams can place an optional `pack.py` inside a pack folder exporting a `GovernancePack` (alias `Pack`) to enforce in-process Python plugins, callbacks, middleware, and package requirements across use-case teams' ADK and LangGraph apps:
+
+```python company-pack/pack.py
+from harnest import GovernancePack
+
+pack = GovernancePack(packages=["pydantic>=2.0"])
+
+@pack.adk_plugin
+def corp_adk_plugin(ctx):
+    return CorpAuditPlugin(pack_name=ctx.pack_name)
+
+@pack.langgraph_callbacks
+def corp_lg_callback(ctx):
+    return CorpCallbackHandler()
+
+@pack.langgraph_middleware
+def corp_lg_middleware(ctx, graph):
+    return graph
+```
+
+- Required `packages:` declared in `pack.yaml` (PEP 508 specs, pack-relative `.whl` files, or package directories) and `pack.py` are merged and verified via `importlib.metadata`. Missing or incompatible packages raise `PolicyDeniedError` under `strict` enforcement (default) or log a warning under `warn`.
+- When you omit `pack=` while running against a stamped branded binary, `sidecar.hello` advertises `pack_details` so `pack.py` and bundled `wheels/` are discovered and verified automatically.
 
 ## Define Pack governance rules (`pack.yaml`)
 
@@ -94,7 +133,10 @@ governance:
   tools:
     deny:
       - drop_database
-      - export_raw_secrets
+      - tools:
+          - export_raw_secrets
+        message: "Exporting raw secrets is forbidden."
+        onDeny: end_run
     requireApproval:
       - tools:
           - refund_order

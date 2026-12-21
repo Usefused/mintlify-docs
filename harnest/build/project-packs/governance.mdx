@@ -34,6 +34,10 @@ governance:
     deny:
       - delete_*
       - drop_table
+      - tools:
+          - wipe_ledger
+        message: "Ledger wipe is permanently blocked."
+        onDeny: end_run
     requireApproval:
       - tools:
           - pay_*
@@ -75,7 +79,7 @@ governance:
 
 Tool names are matched using case-sensitive glob patterns (`path.Match` syntax). Harnest evaluates tool rules in strict precedence order:
 
-1. **`deny` always wins.** Any tool matching `governance.tools.deny` is blocked, even if it also matches `allow` or `requireApproval`. Harnest also hides denied tools from the model during `before_model`.
+1. **`deny` always wins.** Any tool matching `governance.tools.deny` (or `denyRules`) is blocked, even if it also matches `allow` or `requireApproval`. Plain string globs default to `tell_model`; rule objects (`{tools/tool, message, onDeny}`) let you set `onDeny: end_run` to terminate the turn immediately even when `before_model` hides the tool schema.
 2. **Non-empty `allow` blocks everything else.** If `governance.tools.allow` contains one or more patterns, any tool that does not match is denied.
 3. **`requireApproval` pauses matching calls.** When a tool matches an approval rule, Harnest asks for human confirmation with `message` before running the tool. Set `onDeny` to `tell_model` (the default, which returns a denial message to the model) or `end_run` (which stops the run immediately).
 4. **Otherwise, the call is allowed.**
@@ -215,28 +219,32 @@ The exact same pack folder enforces identical rules whether you run a folder age
     ```python adk_app.py
     from google.adk.agents import LlmAgent
     from google.adk.apps import App
-    import harnest.adk
+    from harnest import Runtime, govern
 
     root = LlmAgent(name="sales", model="gpt-4o", instruction="Help the sales team.")
     app = App(name="sales_app", root_agent=root)
 
-    # Pins the Harnest governance plugin at plugins[0].
-    app = harnest.adk.govern(app, pack="./acme-gov")
+    # Pin [HarnestPlugin, *pack_py_adk_plugins, *user_plugins] in place (also works via Runtime(app, pack=...)).
+    app = govern(app, pack="./acme-gov")
     ```
   </Tab>
   <Tab title="LangGraph">
     ```python graph_app.py
     from langgraph.graph import StateGraph
-    import harnest.langgraph
+    from harnest import Runtime, govern
 
     builder = StateGraph(dict)
     # ... add nodes and edges ...
 
-    # Wraps either an uncompiled StateGraph or a CompiledStateGraph.
-    graph = harnest.langgraph.govern(builder, pack="./acme-gov").compile()
+    # Wrap either an uncompiled StateGraph or a CompiledStateGraph (also works via Runtime(builder, pack=...)).
+    graph = govern(builder, pack="./acme-gov").compile()
     ```
   </Tab>
 </Tabs>
+
+<Note>
+  For existing Python ADK and LangGraph apps, you can also include a `pack.py` exporting a `GovernancePack` (`@pack.adk_plugin`, `@pack.langgraph_callbacks`, `@pack.langgraph_middleware`, `require_package(...)`) and declare required `packages:` in `pack.yaml`. Under `strict` enforcement, missing or incompatible packages raise `PolicyDeniedError` before the first turn.
+</Note>
 
 <Tip>
   If you installed the Python or Node SDK from a stamped company binary (`./dist/acme-harnest sdk install python`), the SDK automatically uses the embedded pack—even when you omit `pack=`.

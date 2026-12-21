@@ -7,8 +7,8 @@ icon: "code"
 
 The Python SDK has zero third-party dependencies and installs offline directly from the `harnest` binary with `harnest sdk install python`. It provides:
 
-- Top-level `harnest` package re-exporting all `unit` authoring APIs plus `Runtime`, `RunResult`, `SidecarClient`, `SidecarError`, `resolve_sidecar_binary`, and governance types (`GovernanceCore`, `ApprovalRequest`, `ApprovalRequiredError`, `PolicyDeniedError`, `ApprovalHandler`).
-- Lazy-loaded framework governance submodules `harnest.adk` and `harnest.langgraph` (documented in [Governance and SidecarProtocol v1](/harnest/reference/api/governance)).
+- Top-level `harnest` package re-exporting all `unit` authoring APIs plus `Runtime`, `RunResult`, `govern`, `SidecarClient`, `SidecarError`, `resolve_sidecar_binary`, governance types (`GovernanceCore`, `ApprovalRequest`, `ApprovalRequiredError`, `PolicyDeniedError`, `ApprovalHandler`), and lazy-exported `pack.py` helpers (`GovernancePack`, `Pack`, `PackContext`).
+- Lazy-loaded framework governance submodules `harnest.adk`, `harnest.langgraph`, and `harnest.pack` (documented in [Governance and SidecarProtocol v1](/harnest/reference/api/governance)).
 - Stdlib-only `unit` package for standalone worker files under `tools/`, `tasks/`, `cron/`, and `hooks/`.
 
 ## App authoring (`Agent`, `Graph`, `Model`, `lifecycle`)
@@ -105,6 +105,7 @@ Use `serve_protocol(units, *, stdin=None, stdout=None, app_description=None)` to
 | `HostError(message, kind="error", op="")` | Raised when a reverse host callback fails. |
 | `RetryableError(message)` / `retryable(error)` | Marks an error transient (`retryable=True`). |
 | `Suspension(message, state=None)` | Returned or raised to pause execution pending human approval with opaque JSON state. |
+| `ResumeDecision(dict)` | Passed to `on_resume(ctx, decision)` supporting both dict keys and `.approved`, `.reason`, `.state` attributes. |
 | `Credential(value)` | Redacted secret wrapper; `str()` and `repr()` return `"[REDACTED]"`, `reveal()` returns the raw value. |
 
 ## `UnitContext` and context proxies
@@ -141,49 +142,57 @@ Core methods on `UnitContext`:
 | `ctx.tasks` | `TasksProxy` | `defer(task, input=None, *, queue="", delay_ms=0)` |
 | `ctx.ui` | `UIProxy` | `emit(event)` |
 
-## Embedded `Runtime` and `RunResult`
+## Unified `Runtime`, `govern`, and `RunResult`
 
-`Runtime` runs a native Harnest `Agent` or `Graph` inside `harnest sidecar` (`loop.init`, `loop.run`, `loop.resume`) while keeping your Python closures live in memory via reverse `unit.invoke` calls.
+`Runtime` runs a native Harnest `Agent` or `Graph` inside `harnest sidecar` (`loop.init`, `loop.run`, `loop.resume`, `loop.host_call`) while keeping your Python closures live in memory via reverse `unit.invoke`/`unit.resume` calls. When passed an existing Google ADK `App`/`Runner`/`BaseAgent` or LangGraph `StateGraph`/`CompiledStateGraph`, `Runtime` delegates directly to `govern(...)` so both entry points share one code path.
 
 ```python
-import asyncio
-from harnest import Agent, Runtime, tool
-
-@tool(description="Look up an order status.")
-async def lookup_order(ctx, payload):
-    return {"id": payload["order_id"], "status": "shipped"}
-
-support = Agent("support", instructions="Answer order questions.", tools=[lookup_order])
-
-async def main():
-    async with Runtime(support) as rt:
-        res = await rt.run("Where is order A-100?", session_id="s1")
-        print(res.status, res.text)
-
-asyncio.run(main())
+govern(
+    target: Any,
+    *,
+    pack: str | os.PathLike[str] | list[str | os.PathLike[str]] | None = None,
+    approval_handler: ApprovalHandler | None = None,
+    expose_pack_tools: bool = True,
+    binary: str | None = None,
+) -> Any
 ```
 
 ### `Runtime`
 
 ```python
 Runtime(
-    app_root: Agent | Graph,
+    app_root: Any,  # Agent | Graph | ADK App/Runner/BaseAgent | LangGraph StateGraph/CompiledStateGraph
     *,
     pack: str | os.PathLike[str] | list[str | os.PathLike[str]] | None = None,
+    approval_handler: ApprovalHandler | None = None,
+    expose_pack_tools: bool = True,
     binary: str | None = None,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
 )
 ```
 
-| Method | Signature / behavior |
+| Member | Signature / behavior |
 | --- | --- |
+| `framework` | Property returning `"harnest"`, `"adk"`, or `"langgraph"`. |
+| `governed` / `target` / `app` / `graph` | Properties returning the governed ADK/LangGraph target (or native `Agent`/`Graph`). |
+| `core` | Property returning the attached `GovernanceCore` for ADK/LangGraph targets. |
 | `client` | Property returning the underlying `SidecarClient`. |
-| `start()` | Spawns the sidecar and sends `loop.init` once per event loop. |
-| `run(input, *, session_id="", run_id="", on_event=None)` | Executes one turn (`loop.run`) and returns `RunResult`. |
+| `start()` | Sends `loop.init` (native) or caches `sidecar.hello` and applies stamped-binary `pack.py` packs (ADK/LangGraph). |
+| `run(input, *, session_id="", run_id="", user_id="user", config=None, on_event=None)` | Executes one turn across native Go loop, ADK `Runner`/`InMemoryRunner`, or compiled LangGraph graph and returns `RunResult`. |
 | `stream(input, *, session_id="", run_id="")` | Async iterator yielding live event frames followed by `{"type": "turn.done", "data": ...}`. |
 | `resume(continuation_id, *, session_id="", run_id="", reason="approval", approved=None, state=None, payload=None, on_event=None)` | Resumes a suspended turn (`loop.resume`) and returns `RunResult`. |
-| `close()` | Closes the sidecar process (also supported via `async with Runtime(...)`). |
+| `close()` | Closes the sidecar process and any owned ADK runner (also supported via `async with Runtime(...)`). |
+
+## Company `pack.py` helpers (`harnest.pack`)
+
+Lazy-exported from `harnest` (`GovernancePack`, `Pack`, `PackContext`) so native-only bundles omitting `pack.py` still import cleanly.
+
+| Symbol | Details |
+| --- | --- |
+| `GovernancePack` (`Pack`) | Constructor: `(packages=None, enforcement="", adk_plugins=None, langgraph_callbacks=None, langgraph_middleware=None)`. Methods/decorators: `require_package(*specs)`, `@adk_plugin` / `add_adk_plugin`, `@langgraph_callbacks` / `add_langgraph_callback`, `@langgraph_middleware` / `add_langgraph_middleware`. |
+| `PackContext` | Frozen dataclass: `pack_name`, `pack_dir`, `framework`, `agent_name`, `core`, `wheels_dir`. |
+| `load_python_pack` / `verify_pack_packages` | Stdlib-only loaders verifying PEP 508, local `.whl`, and package-dir requirements via `importlib.metadata` (`strict` raises `PolicyDeniedError`, `warn` logs). |
 
 ### `RunResult`
 

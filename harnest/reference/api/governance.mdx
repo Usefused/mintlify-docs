@@ -16,6 +16,11 @@ apiVersion: harnest.dev/pack/v1
 name: enterprise-guardrails
 version: 1.0.0
 title: Enterprise Guardrails
+description: Company governance, packages, and coding-IDE skills.
+skills:
+  - skills/corp-standards
+packages:
+  - pydantic>=2.0
 governance:
   enforcement: strict
   auth:
@@ -28,6 +33,10 @@ governance:
       - lookup_order
     deny:
       - drop_table
+      - tools:
+          - wipe_ledger
+        message: "Ledger wipe is blocked."
+        onDeny: end_run
     requireApproval:
       - tools:
           - refund_order
@@ -68,9 +77,9 @@ governance:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `enforcement` | `string` | Governance enforcement mode (defaults to `"strict"` in summaries). |
+| `enforcement` | `string` | Governance enforcement mode (`"strict"` default or `"warn"`). |
 | `auth` | `AuthRuntimeSpec` | `mode`, `tokenEnv`, `headerName`, `jwksUrlEnv`, `requiredClaims`, `requirePQ`. |
-| `tools` | `ToolGovernanceSpec` | `allow: string[]`, `deny: string[]`, `requireApproval: { tools, message?, onDeny? }[]`. |
+| `tools` | `ToolGovernanceSpec` | `allow: string[]`, `deny: (string \| {tools/tool, message?, onDeny?})[]`, `denyRules`, `requireApproval: { tools, message?, onDeny? }[]`. |
 | `models` | `ModelGovernanceSpec` | `allowedProviders: string[]`, `allowedModels: string[]`, `tokenPolicy: { maxInputTokens?, maxOutputTokens?, maxTotalTokens?, onExceed?, keepRecentTurns?, maxToolResultChars?, dryRun? }`. |
 | `output` | `OutputPolicySpec` | `toolActivity`, `subagentMessages`, `thinking`, `decisionResults`, `agentMetadata`, `agentMetadataMode`, `persistRawAgentMetadata`. |
 | `data` | `DataGovernanceSpec` | `protectedStatePrefixes: string[]`, `permissions: { networkOutbound?, filesystemReadOnly?, filesystemReadWrite? }`. |
@@ -88,9 +97,18 @@ governance:
 | `timeoutSeconds` | `int` | Per-hook execution timeout. |
 | `description` | `string` | Operator-facing summary. |
 
-## In-app Python governance (`harnest.adk` and `harnest.langgraph`)
+## In-app Python governance (`harnest.govern`, `harnest.adk`, `harnest.langgraph`, `harnest.pack`)
 
-Both submodules are lazy-loaded only when explicitly imported so the core `harnest` package keeps zero third-party dependencies.
+Top-level `harnest.govern(target, ...)` and `harnest.Runtime(target, ...)` dispatch directly to `harnest.adk.govern` or `harnest.langgraph.govern`. All framework submodules and `harnest.pack` are lazy-loaded only when used so core `harnest` keeps zero third-party dependencies.
+
+### `pack.py` (`GovernancePack`)
+
+Place an optional `pack.py` beside `pack.yaml` exporting `pack = GovernancePack(...)` (alias `Pack`):
+
+- `@pack.adk_plugin` / `add_adk_plugin(...)` — ADK `BasePlugin` instances or factories pinned as `[HarnestPlugin, *pack_plugins, *user_plugins]`.
+- `@pack.langgraph_callbacks` / `add_langgraph_callback(...)` — LangChain callbacks injected ahead of user callbacks.
+- `@pack.langgraph_middleware` / `add_langgraph_middleware(...)` — LangGraph `(graph)` or `(ctx, graph)` hooks.
+- `require_package(*specs)` — merged with `pack.yaml` `packages:` and verified via `importlib.metadata` (`strict` raises `PolicyDeniedError`, `warn` logs).
 
 ### `harnest.adk.govern` and `HarnestPlugin`
 
@@ -168,7 +186,7 @@ When `on_deny == "tell_model"` (the default), `before_tool` returns `{"error": r
 
 | Op | Request highlights | Reply / effect |
 | --- | --- | --- |
-| `sidecar.hello` | none | `version`, `cli_version`, `has_governance`, `packs`, `pack_tools`. |
+| `sidecar.hello` | none | `version`, `cli_version`, `has_governance`, `packs`, `pack_details` (`name`, `version`, `dir`, `digest`, `enforcement`, `packages`, `has_pack_py`, `wheels_dir`), `pack_tools`. |
 | `sidecar.ping` | none | Liveness acknowledgment. |
 | `sidecar.shutdown` | none | Graceful exit. |
 | `policy.before_invoke` / `policy.after_invoke` | `framework`, `agent_name`, `run_id`, `session_id`, `input`/`output`, `text`, `error`, `principal` | `decision`, `reason`, `short_circuit_text`, `rewritten_input`, `rewritten_output`. |
@@ -177,7 +195,8 @@ When `on_deny == "tell_model"` (the default), `before_tool` returns `{"error": r
 | `policy.before_model` | `provider`, `model`, `tools`, `session_id` | `decision`, `reason`, `model_override`, `hide_tools`, `system_directives`. |
 | `policy.after_model` | `provider`, `model`, `input_tokens`, `output_tokens`, `text`, `session_id` | `decision`, `reason`, `rewritten_output`. |
 | `pack.tool_call` | `name`, `args`, `call_id`, `session_id` | Executes a pack-contributed tool and returns its output. |
-| `loop.init` | `app` (`describe.app` IR JSON), `units`, `base_dir` | Initializes an embedded `goruntime` loop bound to reverse `unit.invoke` calls. |
+| `loop.init` | `app` (`describe.app` IR JSON), `units`, `base_dir` | Initializes an embedded `goruntime` loop bound to reverse `unit.invoke`/`unit.resume` calls. |
 | `loop.run` | `input`, `session_id`, `run_id`, `stream`, `principal` | Streams optional `EventFrame` items and returns terminal `RunResult`. |
 | `loop.resume` | `continuation_id`, `session_id`, `run_id`, `reason`, `approved`, `state`, `payload`, `stream` | Resumes a suspended loop turn and returns `RunResult`. |
 | `loop.cancel` | `run_id` | Cancels an in-flight embedded turn. |
+| `loop.host_call` | `run_id`, `call_id`, `session_id`, `op`, `args` | Dispatches a unit protocol v1 host helper op (`state.*`, `memory.*`, `journal.*`, `credentials.*`) from a live host closure. |
