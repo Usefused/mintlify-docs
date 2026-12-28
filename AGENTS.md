@@ -68,9 +68,9 @@ The Harnest sidebar is organized by feature. Each main feature is a category.
 - The **SDK and CLI** reference lives directly under `harnest/reference/api/`:
   - `overview.mdx` — SDK and CLI overview linking all five references.
   - `go-sdk.mdx` — `sdk/go/harnest`, `sdk/go/unit`, `sdk/go/pack` (`pack.go`), `harnest.dev/harnest/embedded`, and `sdk/go/stores/{postgres,redis}`.
-  - `python-sdk.mdx` — `harnest` and stdlib `unit` SDKs, unified `Runtime` / `govern`, `pack.py` (`GovernancePack`), `RunResult`, `SidecarClient`, and `resolve_sidecar_binary`.
-  - `node-sdk.mdx` — `@harnest/unit` (`s.*`, `tool`, `task`, `cron`, `hook`, `agent`, `graph`, `model`, `lifecycle`, `Ctx`, `Runtime`, `SidecarClient`).
-  - `governance.mdx` — `pack.yaml` `governance:` schema, `pack.py` (`GovernancePack`), unified `harnest.govern`, `harnest.adk.govern`, `HarnestPlugin`, `harnest.langgraph.govern`, `GovernanceCore`, and `SidecarProtocol v1`.
+  - `python-sdk.mdx` — `harnest.sdk` (folder units, apps, unified `Runtime` / `govern`, `RunResult`, `SidecarClient`, and `resolve_sidecar_binary`).
+  - `node-sdk.mdx` — `@harnest/sdk` (`s.*`, `tool`, `task`, `cron`, `hook`, `agent`, `graph`, `model`, `lifecycle`, `Ctx`, `Runtime`, `SidecarClient`).
+  - `governance.mdx` — `pack.yaml` `governance:` schema, `pack.py` (`GovernancePack`), unified `harnest.sdk.govern`, `harnest.adk.govern`, `HarnestPlugin`, `harnest.langgraph.govern`, `GovernanceCore`, and `SidecarProtocol v1`.
   - `cli.mdx` — public `harnest` CLI subcommands and flags (note that `harnest sidecar` is intentionally hidden/internal).
 - Edit those `.mdx` files directly from the Go, Python, and Node source code and live `harnest --help` output. Verify changes with:
   - `HARNEST_SOURCE=/path/to/Harnest-loop python3 scripts/test_harnest_reference.py`

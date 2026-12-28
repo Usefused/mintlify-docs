@@ -75,8 +75,8 @@ export const HarnestProjectExplorer = () => {
       {
         "title": "TypeScript",
         "path": "tools/lookup_order.ts",
-        "description": "TypeScript tools use @harnest/unit with typed schema builders.",
-        "code": "import { tool, s } from \"@harnest/unit\";\n\nexport default tool({\n  description: \"Look up order status by ID.\",\n  input: { orderId: s.string(\"Order identifier\") },\n  async run(_ctx, { orderId }) {\n    return { orderId, status: \"shipped\" };\n  },\n});",
+        "description": "TypeScript tools use @harnest/sdk with typed schema builders.",
+        "code": "import { tool, s } from \"@harnest/sdk\";\n\nexport default tool({\n  description: \"Look up order status by ID.\",\n  input: { orderId: s.string(\"Order identifier\") },\n  async run(_ctx, { orderId }) {\n    return { orderId, status: \"shipped\" };\n  },\n});",
         "language": "typescript",
         "example": true,
         "href": "/harnest/build/agent-tools"
@@ -84,8 +84,8 @@ export const HarnestProjectExplorer = () => {
       {
         "title": "Python",
         "path": "tools/lookup_order.py",
-        "description": "Python tools run on host python3 using the stdlib-only unit SDK — no virtualenv or wheels required.",
-        "code": "from unit import tool\n\n\n@tool\ndef lookup_order(order_id: str) -> dict:\n    \"\"\"Look up order status by ID.\"\"\"\n    return {\"order_id\": order_id, \"status\": \"shipped\"}",
+        "description": "Python tools run on host Python 3.13+ using the stdlib-only harnest.sdk — no virtualenv or wheels required.",
+        "code": "from harnest.sdk import tool\n\n\n@tool\ndef lookup_order(order_id: str) -> dict:\n    \"\"\"Look up order status by ID.\"\"\"\n    return {\"order_id\": order_id, \"status\": \"shipped\"}",
         "language": "python",
         "example": true,
         "href": "/harnest/build/agent-tools"
@@ -96,7 +96,7 @@ export const HarnestProjectExplorer = () => {
     "label": "tasks/",
     "path": "tasks/prepare_report.ts",
     "description": "Background tasks written in Go, TypeScript, or Python. Queue them from tools or hooks with ctx.deferTask.",
-    "code": "import { task, s } from \"@harnest/unit\";\n\nexport default task({\n  description: \"Prepare a report in the background.\",\n  queue: \"reports\",\n  maxRetries: 3,\n  input: { subject: s.string(\"Report subject\") },\n  async run(_ctx, { subject }) {\n    return { subject, status: \"ready\" };\n  },\n});",
+    "code": "import { task, s } from \"@harnest/sdk\";\n\nexport default task({\n  description: \"Prepare a report in the background.\",\n  queue: \"reports\",\n  maxRetries: 3,\n  input: { subject: s.string(\"Report subject\") },\n  async run(_ctx, { subject }) {\n    return { subject, status: \"ready\" };\n  },\n});",
     "language": "typescript",
     "optional": true,
     "href": "/harnest/build/queued-tasks",
@@ -106,8 +106,8 @@ export const HarnestProjectExplorer = () => {
       {
         "title": "Python",
         "path": "tasks/prepare_report.py",
-        "description": "Python background tasks use the stdlib-only unit SDK.",
-        "code": "from unit import task\n\n\n@task(queue=\"reports\", max_retries=3)\ndef prepare_report(subject: str) -> dict:\n    \"\"\"Prepare a report result without external side effects.\"\"\"\n    return {\"subject\": subject, \"status\": \"ready\"}",
+        "description": "Python background tasks use the stdlib-only harnest.sdk.",
+        "code": "from harnest.sdk import task\n\n\n@task(queue=\"reports\", max_retries=3)\ndef prepare_report(subject: str) -> dict:\n    \"\"\"Prepare a report result without external side effects.\"\"\"\n    return {\"subject\": subject, \"status\": \"ready\"}",
         "language": "python",
         "example": true,
         "href": "/harnest/build/queued-tasks"
@@ -118,7 +118,7 @@ export const HarnestProjectExplorer = () => {
     "label": "cron/",
     "path": "cron/daily_report.ts",
     "description": "Five-column UTC cron schedules implemented in Go, TypeScript, or Python.",
-    "code": "import { cron } from \"@harnest/unit\";\n\nexport default cron({\n  description: \"Prepare a report on weekday mornings at 09:00 UTC.\",\n  schedule: \"0 9 * * 1-5\",\n  queue: \"reports\",\n  maxRetries: 3,\n  async run() {\n    return { status: \"ready\" };\n  },\n});",
+    "code": "import { cron } from \"@harnest/sdk\";\n\nexport default cron({\n  description: \"Prepare a report on weekday mornings at 09:00 UTC.\",\n  schedule: \"0 9 * * 1-5\",\n  queue: \"reports\",\n  maxRetries: 3,\n  async run() {\n    return { status: \"ready\" };\n  },\n});",
     "language": "typescript",
     "optional": true,
     "href": "/harnest/build/scheduled-tasks",
@@ -128,8 +128,8 @@ export const HarnestProjectExplorer = () => {
       {
         "title": "Python",
         "path": "cron/daily_report.py",
-        "description": "Python cron jobs run on host python3 with zero extra dependencies.",
-        "code": "from unit import cron\n\n\n@cron(\"0 9 * * 1-5\", queue=\"reports\", max_retries=3)\ndef daily_report() -> dict:\n    \"\"\"Prepare a report on weekday mornings at 09:00 UTC.\"\"\"\n    return {\"status\": \"ready\"}",
+        "description": "Python cron jobs run on host Python 3.13+ with zero extra dependencies.",
+        "code": "from harnest.sdk import cron\n\n\n@cron(\"0 9 * * 1-5\", queue=\"reports\", max_retries=3)\ndef daily_report() -> dict:\n    \"\"\"Prepare a report on weekday mornings at 09:00 UTC.\"\"\"\n    return {\"status\": \"ready\"}",
         "language": "python",
         "example": true,
         "href": "/harnest/build/scheduled-tasks"
@@ -160,7 +160,7 @@ export const HarnestProjectExplorer = () => {
     "label": "lifecycle/",
     "path": "lifecycle/redact_tool_output.py",
     "description": "Add lifecycle hooks in Go, TypeScript, or Python to inspect or transform model and tool calls on every request.",
-    "code": "from unit import lifecycle\n\n\n@lifecycle.after_tool\ndef redact_tool_output(ctx, request):\n    \"\"\"Remove sensitive tokens from tool output before it reaches the model.\"\"\"\n    return {\"result\": request.get(\"result\")}",
+    "code": "from harnest.sdk import lifecycle\n\n\n@lifecycle.after_tool\ndef redact_tool_output(ctx, request):\n    \"\"\"Remove sensitive tokens from tool output before it reaches the model.\"\"\"\n    return {\"result\": request.get(\"result\")}",
     "language": "python",
     "optional": true,
     "href": "/harnest/runtime/lifecycle",
@@ -170,8 +170,8 @@ export const HarnestProjectExplorer = () => {
       {
         "title": "TypeScript hook",
         "path": "lifecycle/audit_model.ts",
-        "description": "Use @harnest/unit lifecycle helpers for typed TypeScript hooks.",
-        "code": "import { lifecycle } from \"@harnest/unit\";\n\nexport default lifecycle.beforeModel(async (ctx, request) => {\n  ctx.log(\"info\", `calling model ${request.model ?? \"default\"}`);\n  return {};\n});",
+        "description": "Use @harnest/sdk lifecycle helpers for typed TypeScript hooks.",
+        "code": "import { lifecycle } from \"@harnest/sdk\";\n\nexport default lifecycle.beforeModel(async (ctx, request) => {\n  ctx.log(\"info\", `calling model ${request.model ?? \"default\"}`);\n  return {};\n});",
         "language": "typescript",
         "example": true,
         "href": "/harnest/runtime/lifecycle"
