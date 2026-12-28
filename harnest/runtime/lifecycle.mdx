@@ -7,7 +7,7 @@ description: "Run your own code at fixed points: when the server starts, and aro
 
 Some rules should run every time, regardless of what the model chooses. Block a sensitive tool outside business hours. Log every request. Strip email addresses from tool outputs. A prompt asks nicely; a lifecycle hook is code, so it always executes.
 
-You can write lifecycle hooks in Go inside `lifecycle/*.go` using `sdk/go/harnest`, or as polyglot hooks inside `lifecycle/` synced with `harnest units sync` using `@harnest/sdk`, Python `harnest.sdk`, or Go `harnest.NewHook`. Hooks also cover your SubAgents.
+You can write lifecycle hooks, runtime providers, and background features in Go, Python, or TypeScript inside `lifecycle/` using the unified `lifecycle` entry point (`harnest.Lifecycle` in Go, `lifecycle` in Python and TypeScript). Filenames in `lifecycle/` are purely organizational — the registrations inside each file determine what it does. Hooks also cover your SubAgents.
 
 ## Where you can add code
 
@@ -44,8 +44,8 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-func RegisterLifecycle(reg *harnest.Registry) {
-	reg.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+func init() {
+	harnest.Lifecycle.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
 		hour := time.Now().UTC().Hour()
 		if tc.ToolName == "refund_order" && (hour < 9 || hour >= 17) {
 			tc.Finish(map[string]any{
@@ -55,7 +55,7 @@ func RegisterLifecycle(reg *harnest.Registry) {
 		return nil
 	})
 
-	reg.RegisterOutputPolicy(harnest.OutputPolicy{
+	harnest.Lifecycle.OutputPolicy(harnest.OutputPolicy{
 		ToolActivity: false,
 	})
 }
@@ -64,7 +64,7 @@ func RegisterLifecycle(reg *harnest.Registry) {
 ```typescript lifecycle/office_hours.ts
 import { lifecycle } from "@harnest/sdk";
 
-export default lifecycle.beforeTool({
+lifecycle.beforeTool({
   description: "Block refunds outside 09:00-17:00 UTC.",
   async run(_ctx, request) {
     const hour = new Date().getUTCHours();
@@ -78,15 +78,17 @@ export default lifecycle.beforeTool({
     return {};
   },
 });
+
+lifecycle.outputPolicy({ toolActivity: false });
 ```
 
 ```python lifecycle/office_hours.py
 from datetime import datetime, timezone
-from harnest.sdk import hook
+from harnest.sdk import lifecycle
 
 
-@hook(description="Block refunds outside 09:00-17:00 UTC.")
-async def office_hours(ctx, request: dict) -> dict:
+@lifecycle.before_tool
+async def block_after_hours(ctx, request: dict) -> dict:
     hour = datetime.now(timezone.utc).hour
     if request.get("tool_name") == "refund_order" and not (9 <= hour < 17):
         return {
@@ -95,6 +97,9 @@ async def office_hours(ctx, request: dict) -> dict:
             }
         }
     return {}
+
+
+lifecycle.output_policy({"tool_activity": False})
 ```
 
 </CodeGroup>

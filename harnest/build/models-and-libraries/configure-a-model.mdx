@@ -65,6 +65,75 @@ spec:
   Never put API keys in `config.yaml` or source code. Pass secrets as environment variables or via a credential provider at runtime. Harnest does not read `.env` files automatically.
 </Warning>
 
+## Use a custom LLM package (LiteLLM or internal SDK)
+
+If you prefer to call models through LiteLLM, an internal company wrapper, or a custom routing library instead of Harnest's built-in HTTP clients, register a custom model provider in `lifecycle/` using `lifecycle.modelProvider` (`harnest.Lifecycle.ModelProvider` in Go) and point `spec.model.provider` (or `model({ provider: ... })`) at that name.
+
+Filenames inside `lifecycle/` are purely organizational — the `modelProvider` registration determines which provider name the file serves.
+
+<CodeGroup>
+
+```python lifecycle/llm_gateway.py
+import litellm
+from harnest.sdk import lifecycle
+
+
+@lifecycle.model_provider("litellm")
+async def call_litellm(ctx, req):
+    response = await litellm.acompletion(
+        model=req.get("model_id"),
+        messages=req.get("messages", []),
+        tools=req.get("tools") or None,
+    )
+    msg = response.choices[0].message
+    text = msg.content or ""
+    if text:
+        await ctx.model_delta(text)
+    return {"text": text}
+```
+
+```typescript lifecycle/llm_gateway.ts
+import { lifecycle } from "@harnest/sdk";
+import { callCompanyLLM } from "../lib/company-llm";
+
+lifecycle.modelProvider("company", async (ctx, req) => {
+  const res = await callCompanyLLM({
+    model: req.model_id,
+    messages: req.messages ?? [],
+    tools: req.tools,
+  });
+  if (res.text) {
+    await ctx.modelDelta(res.text);
+  }
+  return { text: res.text, tool_calls: res.toolCalls, usage: res.usage };
+});
+```
+
+```go lifecycle/llm_gateway.go
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+func init() {
+	harnest.Lifecycle.ModelProvider("company", func(ctx *harnest.Ctx, req harnest.ModelProviderRequest) (harnest.ModelStreamResult, error) {
+		text := "response from company SDK"
+		_ = ctx.ModelDelta(text, "text.delta")
+		return harnest.ModelStreamResult{Text: text}, nil
+	})
+}
+```
+
+</CodeGroup>
+
+Then select that provider in `config.yaml` (or `model({ provider: "litellm", model: "gpt-4o" })`):
+
+```yaml config.yaml
+spec:
+  model:
+    provider: litellm
+    name: gpt-4o
+```
+
 ## Configure providers in Go
 
 In Go-authored projects (`--lang go`), use `github.com/usefused/harnest/sdk/go/harnest`:
@@ -89,7 +158,7 @@ In Go-authored projects (`--lang go`), use `github.com/usefused/harnest/sdk/go/h
     ```
   </Tab>
   <Tab title="Custom provider & lifecycle">
-    Implement `harnest.ModelLifecycle` (embedding `BaseModelLifecycle` to override only `CreateTransport`, `BeforeRequest`, `AfterResponse`, `OnError`, or `Close`) to attach custom TLS, headers, or observability hooks. Register entirely custom backends with `harnest.RegisterModelProvider(name, provider)`.
+    Use `harnest.Lifecycle.ModelProvider(name, fn)` and `harnest.Lifecycle.ModelLifecycle(modelID, hooks)` for portable request/response/error/close hooks across compiled and embedded runtimes, or implement `harnest.ModelLifecycle` (embedding `BaseModelLifecycle`) and `harnest.RegisterModelProvider(name, provider)` for custom Go `http.Client` mTLS transports.
   </Tab>
 </Tabs>
 
