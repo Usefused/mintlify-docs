@@ -1,103 +1,163 @@
 ---
-icon: "user-check"
 title: "Require human approval"
 sidebarTitle: "Approvals"
 description: "Pause before a tool runs so a person can approve or deny the exact action."
 ---
 
-An approval pauses the agent before an irreversible action runs. You write the prompt shown to the reviewer, and the tool executes only if they approve.
+An approval pauses the agent before an irreversible tool runs so a human reviewer can approve or deny the exact action and arguments. Declare the reviewer prompt directly on the tool definition across Go, Python, and TypeScript:
 
-Attach approval directly on the tool definition across Go, TypeScript, and Python units:
+<CodeGroup dropdown>
 
-<CodeGroup>
-
-```go tools/close_account.go (native Go)
+```go tools/close_account.go icon="golang"
 package tools
 
 import "github.com/usefused/harnest/sdk/go/harnest"
 
+// CloseAccountInput identifies the customer account to close.
 type CloseAccountInput struct {
 	AccountID string `json:"account_id" desc:"Account identifier to close."`
 }
 
-// Close an account when the customer asks for it.
-var CloseAccount = harnest.NewTool(func(ctx *harnest.Ctx, in CloseAccountInput) (any, error) {
+// CloseAccount closes an account after a human approves the request.
+var CloseAccount = harnest.NewTool(func(_ *harnest.Ctx, in CloseAccountInput) (any, error) {
 	return map[string]string{"closed": in.AccountID}, nil
 }).
 	Approval("Close account {account_id}?").
 	ApprovalTimeout(600).
-	OnDeny("tell_model")
+	OnDeny("end_run")
 ```
 
-```go tools/close_account.go (unit SDK)
-package tools
-
-import "github.com/usefused/harnest/sdk/go/unit"
-
-type CloseAccountInput struct {
-	AccountID string `json:"account_id" desc:"Account identifier to close."`
-}
-
-// Close an account when the customer asks for it.
-var CloseAccount = unit.Tool(func(ctx *unit.Ctx, in CloseAccountInput) (any, error) {
-	return map[string]string{"closed": in.AccountID}, nil
-}).
-	Approval("Close account {account_id}?").
-	EndRunOnDeny()
-```
-
-```typescript tools/close_account.ts
-import { s, tool } from "@harnest/sdk";
-
-export default tool({
-  description: "Close an account when the customer asks for it.",
-  input: { account_id: s.string() },
-  approval: "Close account {account_id}?",
-  onDeny: "end_run",
-  async run(_ctx, input) {
-    return { closed: input.account_id };
-  },
-});
-```
-
-```python tools/close_account.py
+```python tools/close_account.py icon="python"
 from harnest.sdk import tool
 
 
 @tool(
     description="Close an account when the customer asks for it.",
     approval="Close account {account_id}?",
+    approval_timeout_seconds=600,
     on_deny="end_run",
 )
-def close_account(account_id: str) -> dict:
+def close_account(account_id: str) -> dict[str, str]:
+    """Close the specified account after human approval."""
     return {"closed": account_id}
+```
+
+```ts tools/close_account.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Close an account when the customer asks for it.",
+  input: { account_id: s.string("Account identifier to close.") },
+  approval: "Close account {account_id}?",
+  approvalTimeoutSeconds: 600,
+  onDeny: "end_run",
+  // Return confirmation once the reviewer approves the account closure.
+  async run(_ctx, input) {
+    return { closed: input.account_id };
+  },
+});
 ```
 
 </CodeGroup>
 
 Write approval messages for someone who has not read the conversation. `"Close account acc_123?"` gives enough context to decide; `"Approve tool call?"` does not.
 
+---
+
 ## What an approval covers
 
 Approvals are bound to one user, one session, one run, and a hash of the exact arguments. If the model retries the same tool with different arguments, Harnest requires a new approval.
+
+---
 
 ## What happens after the decision
 
 | Decision | Result |
 |---|---|
 | **Approve** | The tool runs and the turn continues |
-| **Deny (`"tell_model"`)** | The tool does not run; the model is informed and explains the outcome to the user |
-| **Deny (`"end_run"` / `.EndRunOnDeny()`)** | The tool does not run; the run ends immediately with status `denied` |
-| **Timeout** | The tool does not run and the run ends (default is 15 minutes; override with `.ApprovalTimeout(seconds)`) |
+| **Deny (`"tell_model"`, default)** | The tool does not run; the model is informed and explains the outcome to the user |
+| **Deny (`"end_run"`)** | The tool does not run; the run ends immediately with status `denied` |
+| **Timeout** | The tool does not run and the run ends (default is 15 minutes) |
 
-## Approval modifiers in Go
+---
 
-On any `*harnest.ToolDef` (created via `harnest.Tool`, `harnest.NewTool`, or `harnest.ClientTool`):
+## Approval options across SDKs
 
-- `.Approval(prompt)` — template string interpolated with tool arguments.
-- `.ApprovalTimeout(seconds)` — expiration window for waiting on a reviewer.
-- `.OnDeny("tell_model" | "end_run")` — choose whether the model responds or the run stops.
-- `.EndRunOnDeny()` — shorthand for `.OnDeny("end_run")`.
+Configure static pre-call approvals or dynamic mid-call approvals (`OnResume` / `on_resume` / `onResume`) with aligned options across Go, Python, and TypeScript:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// All approval options on *harnest.ToolDef (folder harnest.NewTool or inline harnest.Tool):
+var CloseAccount = harnest.NewTool(func(ctx *harnest.Ctx, in CloseAccountInput) (any, error) {
+	return map[string]string{"closed": in.AccountID}, nil
+}).
+	Approval("Close account {account_id}?").        // optional — reviewer prompt; {field} interpolates input args
+	ApprovalTimeout(600).                           // optional — wait TTL in seconds (default: 900 / 15m)
+	OnDeny("tell_model").                           // optional — "tell_model" (default) or "end_run"
+	EndRunOnDeny().                                 // optional — shorthand for .OnDeny("end_run")
+	OnResume(func(ctx *harnest.Ctx, d harnest.Resumption) (any, error) { // optional — resumes mid-call ctx.RequestApproval
+		// Complete the action only when the reviewer approved the dynamic prompt.
+		if !d.Approved {
+			return map[string]any{"closed": false, "reason": d.Reason}, nil
+		}
+		return map[string]any{"closed": true, "state": d.State}, nil
+	})
+```
+
+```python Python icon="python" expandable
+from harnest.sdk import ResumeDecision, UnitContext, tool
+
+
+def handle_resume(ctx: UnitContext, decision: ResumeDecision) -> dict[str, object]:
+    """Handle completion after a mid-call ctx.request_approval pause."""
+    # Complete the action only when the reviewer approved the dynamic prompt.
+    if not decision.approved:
+        return {"closed": False, "reason": decision.reason}
+    return {"closed": True, "state": decision.state}
+
+
+# All approval options on @tool(...):
+@tool(
+    description="Close an account when the customer asks for it.",
+    approval="Close account {account_id}?", # optional — reviewer prompt; {field} interpolates input args
+    approval_timeout_seconds=600,           # optional — wait TTL in seconds (default: 900 / 15m)
+    on_deny="tell_model",                   # optional — "tell_model" (default) or "end_run"
+    on_resume=handle_resume,                # optional — resumes mid-call ctx.request_approval
+)
+def close_account(account_id: str) -> dict[str, str]:
+    """Close the specified account after human approval."""
+    return {"closed": account_id}
+```
+
+```ts TypeScript icon="js" expandable
+import { s, tool } from "@harnest/sdk";
+
+// All approval options on tool({ ... }):
+export default tool({
+  description: "Close an account when the customer asks for it.",
+  input: { account_id: s.string("Account identifier to close.") },
+  approval: "Close account {account_id}?", // optional — reviewer prompt; {field} interpolates input args
+  approvalTimeoutSeconds: 600,             // optional — wait TTL in seconds (default: 900 / 15m)
+  onDeny: "tell_model",                    // optional — "tell_model" (default) or "end_run"
+  // Return confirmation once the reviewer approves the account closure.
+  async run(_ctx, input) {
+    return { closed: input.account_id };
+  },
+  // optional — resumes mid-call ctx.requestApproval(message, state)
+  async onResume(_ctx, decision) {
+    // Complete the action only when the reviewer approved the dynamic prompt.
+    if (!decision.approved) {
+      return { closed: false, reason: decision.reason };
+    }
+    return { closed: true, state: decision.state };
+  },
+});
+```
+
+</CodeGroup>
+
+---
 
 ## Approve MCP tools
 

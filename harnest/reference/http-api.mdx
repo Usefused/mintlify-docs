@@ -1,5 +1,4 @@
 ---
-icon: "code"
 title: "HTTP API reference"
 sidebarTitle: "HTTP API"
 description: "Every route served by the pure-Go Harnest runtime, with request and response fields."
@@ -8,6 +7,8 @@ description: "Every route served by the pure-Go Harnest runtime, with request an
 This page documents every HTTP and WebSocket route served by Harnest's native Go runtime (`goruntime`). To learn how to run the server, start with [Serve an agent](/harnest/runtime/serving).
 
 Your agent may register additional custom routes or typed input and output schemas. Open `/docs` or `/redoc` on a running server to inspect its generated API docs, or fetch `/openapi.json` or `/openapi.yaml` to generate a client.
+
+---
 
 ## Send a message
 
@@ -92,106 +93,184 @@ data: {"type": "response.completed", "sequence": 4, "responseId": "resp_3836bfb2
 
 ### Response request
 
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `input` | string or object | Yes | The message. Agents with an [input schema](/harnest/build/agents/structured-output) expect an object matching that schema. |
-| `sessionId` | string | No | Continue an existing session. Omit to create a new one. Missing or cross-user IDs return `404`. |
-| `stream` | boolean | No | `true` returns server-sent events. Defaults to `false`. |
-| `metadata` | object | No | Caller-supplied labels. Not used for authentication or access control. |
+```jsonc title="POST /responses request body — all fields" expandable
+{
+  "input": "Where is order A-100?", // required — string or object (matching inputSchema if declared)
+  "sessionId": "f3b43705",          // optional — continue existing session (omit to create new; missing or cross-user ID returns 404)
+  "stream": false,                  // optional — true returns server-sent events (default: false)
+  "metadata": { "channel": "web" }  // optional — caller-supplied labels (never used for auth or access control)
+}
+```
+
+Agents with an [input schema](/harnest/build/agents/structured-output) expect an object matching that schema in `input`.
 
 ### Response object
 
-| Field | Type | Description |
-| --- | --- | --- |
-| `id` | string | ID of this run. Use it to poll status, replay events, cancel, or submit feedback. |
-| `sessionId` | string | The conversation session ID. |
-| `status` | string | `completed`, `requires_action`, `in_progress`, `failed`, `denied`, or `cancelled`. |
-| `outputText` | string | Final assistant text. Empty while suspended on `requires_action`. |
-| `output` | array | Ordered activity items. See [activity frames](#activity-frames). |
-| `result` | object | Validated structured output when the agent declares an [output schema](/harnest/build/agents/structured-output). |
-| `requiredAction` | object | Present when `status` is `requires_action`. |
-| `usage` | object | Aggregated provider token counts when reported. |
-| `metadata` | object | The metadata labels supplied on the request. |
+```jsonc title="Response object — all fields" expandable
+{
+  "id": "resp_3836bfb2",            // string — run ID (use to poll status, replay events, cancel, or submit feedback)
+  "sessionId": "f3b43705",          // string — owning conversation session ID
+  "status": "completed",            // string — "completed", "requires_action", "in_progress", "failed", "denied", or "cancelled"
+  "outputText": "Order delivered.", // string — final assistant text (empty while suspended on requires_action)
+  "output": [],                     // array  — ordered activity items (see Activity frames below)
+  "result": {},                     // object — validated structured output when the agent declares an output schema
+  "requiredAction": {},             // object — present when status is "requires_action" (see Required action below)
+  "usage": {},                      // object — aggregated provider token counts when reported
+  "metadata": {}                    // object — metadata labels supplied on the request
+}
+```
 
 ### Required action
 
-| Field | Present for | Description |
-| --- | --- | --- |
-| `type` | All | `human_approval` or `client_tool`. |
-| `id` | All | Continuation ID sent to `/approvals/{id}` or `/client-tools/{id}`. |
-| `callId` | All | The waiting run ID. |
-| `expiresAt` | All | Expiration timestamp (RFC 3339). Default TTL is 900s for approvals and 300s for client tools unless overridden by the tool's timeout. |
-| `action`, `message` | Approvals | Protected action name and prompt to show the approver. |
-| `name`, `arguments` | Client tools | Client-hosted tool name and JSON arguments. |
-| `privateInput`, `inputSchema` | [Private input](/harnest/build/agent-tools/private-input) | Form schema for one-shot private fields excluded from durable history. |
+Present on the response object when `status` is `"requires_action"`.
+
+```jsonc title="RequiredAction object — approvals, client tools & private input" expandable
+{
+  // Present for all required actions:
+  "type": "human_approval",                 // "human_approval" or "client_tool"
+  "id": "approval_89e2bb8f",                // continuation ID sent to /approvals/{id} or /client-tools/{id}
+  "callId": "resp_7fb54e9f",                // waiting run ID
+  "expiresAt": "2026-12-17T17:22:12+00:00", // RFC 3339 expiration (default TTL: 900s approvals, 300s client tools)
+
+  // Present for approvals (type == "human_approval"):
+  "action": "tool:refund_order",            // protected action name
+  "message": "Refund order A-100?",         // prompt to show the approver
+
+  // Present for client tools (type == "client_tool"):
+  "name": "browser_open",                   // client-hosted tool name
+  "arguments": { "url": "https://..." },    // JSON arguments for the client tool
+
+  // Present for private-input client tools (/harnest/build/agent-tools/private-input):
+  "privateInput": true,                     // flags one-shot private input excluded from durable history
+  "inputSchema": { "type": "object" }       // form JSON Schema for collecting private fields
+}
+```
+
+---
 
 ## Core routes
 
-| Method and path | Purpose |
-| --- | --- |
-| `GET /healthz` | Check process health. |
-| `GET /agent` | Read agent identity, advertised endpoints, and read-only governance summary. |
-| `POST /responses` | Run a turn (JSON or SSE). |
-| `GET /responses/{id}?sessionId=...` | Read the latest response status or recover terminal output. |
-| `POST /responses/{id}/cancel` | Cancel an active run or revoke pending continuation waits. |
-| `GET /responses/{id}/events?sessionId=...&after=17` | Replay retained SSE frames after `after` (or all retained frames when omitted) and follow live events. |
-| `GET /responses/{id}/steps?sessionId=...` | List up to 100 completed step names and `completedAt` timestamps. Send `nextCursor` as `cursor` for the next page. |
-| `POST /responses/{id}/signals/{name}?sessionId=...` | Deliver an external signal payload such as `{"payload": {"verified": true}}` to a waiting run. |
-| `POST /approvals/{id}` | Submit a strict single-key body `{"decision": "approve"}` or `{"decision": "deny"}`. |
-| `POST /client-tools/{id}` | Submit a strict single-key body `{"output": ...}` validated against any declared private-input schema. |
-| `POST /sessions` | Create a session (optional `id`, `state`, `plugins`, `ttlSeconds`, `hidden`; rejects `_harnest*` state keys with `400`). |
-| `GET /sessions` | List visible, non-expired sessions (hooks can opt in to hidden sessions via `before_list_sessions`). |
-| `GET/PATCH/DELETE /sessions/{id}` | Read, update (`stateDelta` rejects `_harnest*` keys with `400`), or delete a session. Responses omit `server_state`. |
-| `GET /sessions/{id}/messages` | Read the session transcript. |
-| `POST /sessions/{id}/assets` | Upload a binary session asset. See [Files](#files). |
-| `HEAD/GET/DELETE /sessions/{id}/assets/{assetId}` | Check metadata, download (supports `Range`), or delete a session asset. |
-| `WS /live` | Run a bidirectional WebSocket session when `server.live: true`. |
-| `POST /agui` | Stream AG-UI events over the shared response pipeline when `server.agui: true`. |
-| `GET /openapi.json` | Download the generated OpenAPI 3 specification (when `server.openapi: true`). |
-| `GET /openapi.yaml` | Download the generated OpenAPI specification in YAML (when `server.openapi: true`). |
-| `GET /docs`, `GET /redoc` | Browse interactive API documentation (when `server.openapi: true`). |
+All core HTTP, SSE, WebSocket, session, asset, continuation, and OpenAPI routes mounted by `goruntime`. See [Reconnect behavior](/harnest/runtime/durable-execution/recover-and-reconnect#reconnect-to-a-stream) and [Sessions](/harnest/runtime/session-storage#store-session-scoped-data) for stream replay and state-scoping details.
+
+```text title="21 core HTTP, SSE, WebSocket & OpenAPI routes" expandable
+# Health & discovery:
+GET    /healthz                                        # process health check
+GET    /agent                                          # agent identity, advertised endpoints & governance summary
+
+# Runs, streaming, steps & signals:
+POST   /responses                                      # run a turn (JSON or SSE stream)
+GET    /responses/{id}?sessionId=...                   # read latest response status or recover terminal output
+POST   /responses/{id}/cancel                          # cancel active run or revoke pending continuation waits
+GET    /responses/{id}/events?sessionId=...&after=17   # replay retained SSE frames after sequence & follow live stream
+GET    /responses/{id}/steps?sessionId=...             # list up to 100 buffered step records (paginate with nextCursor)
+POST   /responses/{id}/signals/{name}?sessionId=...    # deliver {"payload": ...} to a live waiter (409 if none)
+
+# Human approvals & client-hosted tools:
+POST   /approvals/{id}                                 # strict body: {"decision": "approve"} or {"decision": "deny"}
+POST   /client-tools/{id}                              # strict body: {"output": ...} (validated for private_input)
+
+# Sessions & assets:
+POST   /sessions                                       # create session (id, state, plugins, ttlSeconds, hidden; rejects _harnest*)
+GET    /sessions                                       # list visible, non-expired sessions
+GET    /sessions/{id}                                  # read session metadata & public state (omits server-private state)
+PATCH  /sessions/{id}                                  # patch public state with {"stateDelta": {...}}
+DELETE /sessions/{id}                                  # delete session and reclaim its stored assets
+GET    /sessions/{id}/messages                         # read paginated session transcript
+POST   /sessions/{id}/assets                           # upload binary asset (up to 10 MB; see Files below)
+HEAD   /sessions/{id}/assets/{assetId}                 # read asset Content-Type & Content-Length headers
+GET    /sessions/{id}/assets/{assetId}                 # download full asset (200) or byte Range (206)
+DELETE /sessions/{id}/assets/{assetId}                 # delete session asset (204)
+
+# Realtime, AG-UI & OpenAPI:
+WS     /live                                           # bidirectional WebSocket session (server.live: true)
+POST   /agui                                           # AG-UI event stream (server.agui: true)
+GET    /openapi.json                                   # generated OpenAPI 3 specification (server.openapi: true)
+GET    /openapi.yaml                                   # generated OpenAPI 3 YAML specification (server.openapi: true)
+GET    /docs                                           # interactive Swagger UI (server.openapi: true)
+GET    /redoc                                          # interactive ReDoc UI (server.openapi: true)
+```
+
+---
 
 ## Feedback and online evaluation routes
 
-| Method and path | Purpose |
-| --- | --- |
-| `GET/PUT/DELETE /responses/{responseId}/feedback` | Read, submit, or remove feedback on a response. |
-| `GET /sessions/{sessionId}/feedback` | List feedback submitted within a session. |
-| `HEAD/GET /feedback/inbox` | Check reviewer access and page through feedback awaiting review. |
-| `GET/PUT /feedback/inbox/{responseId}` | Read or resolve a feedback inbox item. |
-| `HEAD/GET /evaluations/online` | Check review access and page through online evaluation scores and pending assignments. |
+Mounted when response feedback (`server.feedback`, `spec.storage.feedback`, or feedback hooks) or online evaluation (`server.onlineEval`) is enabled.
+
+```text title="5 feedback & online evaluation routes"
+GET|PUT|DELETE /responses/{responseId}/feedback  # read, submit, or delete feedback on a response
+GET            /sessions/{sessionId}/feedback    # list feedback submitted within a session
+HEAD|GET       /feedback/inbox                   # check reviewer access and paginate pending feedback
+GET|PUT        /feedback/inbox/{responseId}      # read or resolve a feedback inbox item
+HEAD|GET       /evaluations/online               # check reviewer access and paginate online eval scores/assignments
+```
+
+---
+
+## MCP OAuth routes
+
+Mounted automatically when one or more remote `streamable_http` or `sse` MCP servers declare an `oauth:` configuration. All routes except the browser callback require an authenticated caller and isolate stored tokens per user.
+
+```text title="6 MCP OAuth 2.1 (PKCE) routes"
+GET    /mcp/oauth/status                 # list token-free OAuth connection status for all OAuth MCP servers (?server= filter)
+GET    /mcp/{server}/oauth/status        # get connection status, expiry, scopes, and startPath for one server
+POST   /mcp/{server}/oauth/start         # start PKCE S256 flow; optional JSON body {"returnUrl", "scopes"} -> {"authorizationUrl", "state", "expiresAt"}
+GET    /mcp/{server}/oauth/callback      # browser OAuth callback (?code=...&state=...); exchanges code and redirects to returnUrl
+DELETE /mcp/{server}/oauth               # disconnect authenticated user from this MCP server and delete stored tokens
+POST   /mcp/{server}/oauth/disconnect    # POST alias for disconnecting the authenticated user
+```
+
+---
 
 ## A2A protocol routes
 
-When `server.a2a: true` is enabled, the server exposes Agent2Agent discovery, JSON-RPC 2.0, and HTTP binding routes:
+When `server.a2a: true` is enabled, the server exposes Agent2Agent discovery, JSON-RPC 2.0, and HTTP binding routes.
 
-| Method and path | Purpose |
-| --- | --- |
-| `GET /.well-known/agent-card.json` | Serve the A2A Agent Card derived from `agent-card.yaml` and runtime capabilities. |
-| `POST /` (or configured RPC path) | Handle A2A JSON-RPC 2.0 methods (`message/send`, `message/stream`, `tasks/get`, `tasks/list`, `tasks/cancel`, `tasks/resubscribe`). |
-| `POST <base>/message:send` | Send a synchronous A2A message over HTTP. |
-| `POST <base>/message:stream` | Stream an A2A message over SSE. |
-| `GET <base>/tasks` | List A2A tasks visible to the caller. |
-| `GET <base>/tasks/{taskAction}` | Fetch or subscribe to an A2A task. |
-| `POST <base>/tasks/{taskAction}` | Execute an A2A task action such as cancel. |
+```text title="7 A2A protocol routes"
+GET  /.well-known/agent-card.json   # A2A Agent Card derived from agent-card.yaml & runtime capabilities
+POST /                              # A2A JSON-RPC 2.0 (message/send, message/stream, tasks/get|list|cancel|resubscribe)
+POST <base>/message:send            # send a synchronous A2A message over HTTP
+POST <base>/message:stream          # stream an A2A message over SSE
+GET  <base>/tasks                   # list A2A tasks visible to the caller
+GET  <base>/tasks/{taskAction}      # fetch or subscribe to an A2A task
+POST <base>/tasks/{taskAction}      # execute an A2A task action (e.g. cancel)
+```
+
+---
 
 ## Local Playground and dev routes
 
-When `server.playground: true` (default for local `harnest serve`), the runtime mounts:
+When `server.playground.enabled: true` (default for local `harnest serve`), the runtime mounts the embedded Playground UI, traces, evals, [Work API](/harnest/build/queued-tasks), skill learning, authoring, Studio, MCP, and connector endpoints.
 
-| Method and path | Purpose |
-| --- | --- |
-| `GET /` and `GET /_harnest/{asset...}` | Serve the embedded Playground UI and static assets. |
-| `GET /_harnest/generation` | Read the active compiled generation metadata (useful with `--reload`). |
-| `GET /_harnest/traces`, `GET /_harnest/traces/{traceId}` | Inspect recent local traces. |
-| `GET /_harnest/evals`, `POST /_harnest/evals/run` | List and run offline evaluation sets from the Playground. |
-| `GET /_harnest/work` | Read background task and cron capabilities. |
-| `GET /_harnest/work/tasks`, `GET /_harnest/work/tasks/{identity}`, `POST /_harnest/work/tasks/{identity}/cancel` | List, inspect, and cancel background tasks. |
-| `GET/POST /_harnest/work/crons`, `GET/PATCH/DELETE /_harnest/work/crons/{identity}`, `POST /_harnest/work/crons/{identity}/status` | Manage dynamic and static cron schedules. |
+```text title="13 local Playground, Work API & dev routes" expandable
+# Playground UI, hot-reload, traces & offline evals:
+GET      /                                               # embedded Playground UI
+GET      /_harnest/{asset...}                            # Playground static assets
+GET      /_harnest/generation                            # active compiled generation metadata (--reload)
+GET      /_harnest/traces, /_harnest/traces/{traceId}    # inspect recent local traces
+GET|POST /_harnest/evals, /_harnest/evals/run            # list and execute offline evaluation sets
+
+# Background tasks, fixed crons & dynamic schedules (Work API):
+GET      /_harnest/work                                  # background task and cron capabilities
+GET      /_harnest/work/tasks                            # list background jobs
+GET|POST /_harnest/work/tasks/{id}, .../cancel           # inspect or cancel a pending/running background job
+GET|POST /_harnest/work/crons                            # list fixed/managed crons or register a schedule
+GET|PATCH|DELETE /_harnest/work/crons/{id}, .../status   # inspect, update, delete, or check cron status
+GET|POST /_harnest/work/dynamic-crons                    # list or register live dynamic cron schedules
+PUT|DELETE|POST /_harnest/work/dynamic-crons/{id}[/pause|/resume] # update, pause, resume, or delete dynamic crons
+
+# Learned skills, workspace authoring, Studio, MCP & connectors:
+GET|POST /_harnest/skills/learning[/{id}[/approve|reject|rollback|retire]] # inspect, propose & review learned skills
+GET|PUT|POST|DELETE /_harnest/authoring[/document|/form|/mcp]              # workspace authoring endpoints (--reload)
+GET|POST /_harnest/studio[/source|/mcp/query]            # Studio projection, source reads & MCP catalog queries
+GET|POST /_harnest/mcp[/{name}]                          # list configured MCP servers & invoke locally
+GET|POST /_harnest/connectors[/servers|/services|/add|/create|/token|/oauth/start|/oauth/disconnect] # local connectors
+```
+
+---
 
 ## Files
 
-Assets belong to a single session and user. See [Upload files](/harnest/build/models-and-libraries/upload-files) for a guide.
+Assets belong to a single session and user. See [Accept & upload files](/harnest/build/models-and-libraries/typed-multimodal-contracts) for a guide.
 
 <CodeGroup>
 
@@ -230,68 +309,76 @@ Range: bytes=0-1023
 
 </CodeGroup>
 
-| Route | Response |
-| --- | --- |
-| `POST /sessions/{id}/assets` | `201` with the file object below. Accepts raw file bytes up to 10 MB. |
-| `GET /sessions/{id}/assets/{assetId}` | `200` with the full file, or `206` with the requested byte `Range`. Unknown media types return `Content-Disposition: attachment`. |
-| `HEAD /sessions/{id}/assets/{assetId}` | `200` with `Content-Type` and `Content-Length` headers only. |
-| `DELETE /sessions/{id}/assets/{assetId}` | `204` with no body. |
+```text title="Asset routes & responses"
+POST   /sessions/{id}/assets            # 201 with File object below (accepts raw bytes up to 10 MB)
+GET    /sessions/{id}/assets/{assetId}  # 200 full file or 206 byte Range (unknown media types set Content-Disposition: attachment)
+HEAD   /sessions/{id}/assets/{assetId}  # 200 with Content-Type and Content-Length headers only
+DELETE /sessions/{id}/assets/{assetId}  # 204 with no body
+```
 
 ### File object
 
-| Field | Type | Description |
-| --- | --- | --- |
-| `assetId` | string | Unique file ID used in subsequent messages. |
-| `mediaType` | string | Media type detected from the uploaded bytes. |
-| `sizeBytes` | integer | Size in bytes. |
-| `width`, `height` | integer | Dimensions in pixels for images and videos. |
-| `frameCount` | integer | Frame count for images (`> 1` for animated images). |
-| `durationSeconds` | number | Duration for WAV, M4A, and MP4 media. |
-| `channels`, `sampleRateHz` | integer | Audio stream metadata for WAV files. |
-| `pageCount` | integer | Page count for PDF documents when available. |
+```jsonc title="File object — all fields returned by POST /sessions/{id}/assets" expandable
+{
+  "assetId": "asset_MU_9Z8VJBu44576zBD7qDPCPJmtk91Cg", // string  — unique file ID used in subsequent messages
+  "mediaType": "image/jpeg",                           // string  — media type detected from uploaded bytes
+  "sizeBytes": 1502023,                                // integer — file size in bytes
+  "width": 1000,                                       // integer — pixel width (images and videos)
+  "height": 1500,                                      // integer — pixel height (images and videos)
+  "frameCount": 1,                                     // integer — frame count for images (> 1 for animated images)
+  "durationSeconds": 12.5,                             // number  — duration for WAV, M4A, and MP4 media
+  "channels": 2,                                       // integer — audio channel count (WAV files)
+  "sampleRateHz": 44100,                               // integer — audio sample rate in Hz (WAV files)
+  "pageCount": 4                                       // integer — page count for PDF documents when available
+}
+```
+
+---
 
 ## Errors
 
-Errors return a JSON object with a `detail` string:
+Errors return a JSON object with a `detail` string (`{"detail": "Session not found"}`).
 
-```json
-{"detail": "Session not found"}
+```text title="HTTP error status codes" expandable
+400  # missing field, wrong type, invalid cursor, invalid continuation payload, or reserved _harnest* state key
+401  # authentication rejected the caller
+403  # caller lacks permission for the operation
+404  # ID does not exist or belongs to a different user
+409  # continuation was already consumed, expired, or cancelled (or no live signal waiter)
+412  # concurrent modification conflict — re-read and retry
+413  # request body exceeds maxRequestBytes (default 1 MiB) or asset exceeds 10 MB
+415  # missing/mismatched Content-Type or unsupported media dimensions/duration
+416  # invalid Range header for asset download
+422  # unprocessable content (e.g. unknown feedback reason code)
+503  # server busy (all concurrent request slots in use) or caller disconnected while queued
 ```
 
-| Status | Typical cause |
-| --- | --- |
-| `400` | Missing field, wrong type, invalid cursor, invalid continuation payload, or reserved `_harnest*` state key. |
-| `401` | Authentication rejected the caller. |
-| `403` | The caller lacks permission for the operation. |
-| `404` | The ID does not exist or belongs to a different user. |
-| `409` | The continuation was already consumed, expired, or cancelled. |
-| `412` | Concurrent modification conflict; re-read and retry. |
-| `413` | Request body exceeds `maxRequestBytes` (default 1 MiB) or asset exceeds 10 MB. |
-| `415` | Missing or mismatched `Content-Type`, or unsupported media dimensions/duration. |
-| `416` | Invalid `Range` header for asset download. |
-| `422` | Unprocessable content, such as an unknown feedback reason code. |
-| `503` | Server busy (all concurrent request slots in use) or caller disconnected while queued. |
+---
 
 ## Activity frames
 
-| Activity | JSON `output` item | SSE / WebSocket frame |
-| --- | --- | --- |
-| Assistant answer text | `message` | `response.text.delta` |
-| Opted-in provider reasoning text | `thinking` | `response.thinking.delta` |
-| Agent or graph-node lifecycle | `agent_activity` | `response.agent_activity` |
-| Model metadata and token usage | `agent_metadata` | `response.agent_metadata` |
-| Typed decision outcome | `decision_result` | `response.decision_result` |
-| Tool invocation | `tool_call` | `response.tool_call` |
-| Tool completion | `tool_result` | `response.tool_result` |
+`thinking`, `agent_metadata`, `subagent_messages`, and `decision_result` are controlled by `OutputPolicy` (see [output policy](/harnest/runtime/lifecycle/output-policy), [Go SDK](/harnest/reference/api/go-sdk#outputpolicy), [Python SDK](/harnest/reference/api/python-sdk#configuration-types), and [Node / TS SDK](/harnest/reference/api/node-sdk#unified-lifecycle)). By default, Harnest omits thinking text, raw provider metadata, subagent narration, and decision events from public responses.
 
-`thinking`, `agent_metadata`, `subagent_messages`, and `decision_result` are controlled by `OutputPolicy` (see [Go SDK](/harnest/reference/api/go-sdk#outputpolicy) and [output policy](/harnest/runtime/lifecycle/output-policy)). By default, Harnest omits thinking text, raw provider metadata, subagent narration, and decision events from public responses.
+```text title="JSON output items & matching SSE / WebSocket frames"
+# JSON output item  -> SSE / WebSocket frame      # Purpose
+message             -> response.text.delta        # assistant answer text
+thinking            -> response.thinking.delta    # opted-in provider reasoning text
+agent_activity      -> response.agent_activity    # agent or graph-node lifecycle
+agent_metadata      -> response.agent_metadata    # model metadata and token usage
+decision_result     -> response.decision_result   # typed decision outcome
+tool_call           -> response.tool_call         # tool invocation
+tool_result         -> response.tool_result       # tool completion
+```
+
+---
 
 ## Pagination
 
-| Property | Value |
-| --- | --- |
-| Default limit | 100 |
-| Accepted limit | `1..100` |
-| Next page | Pass `nextCursor` back unchanged as `cursor` |
-| Final page | `nextCursor` is `null` |
-| Scope | Authenticated user; transcript cursors also bind to the session |
+List endpoints accept `limit` and `cursor` query parameters and return `nextCursor`.
+
+```text title="Pagination defaults & rules"
+limit       = 100   # default (accepted range: 1..100)
+cursor      = ""    # pass previous response's nextCursor back unchanged
+nextCursor  = null  # null signals the final page
+scope       = user  # scoped to authenticated user; transcript cursors also bind to session
+```

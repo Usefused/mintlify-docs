@@ -1,44 +1,137 @@
 ---
-icon: "user-secret"
 title: "Ask for private input"
 sidebarTitle: "Private input"
-description: "Collect a password, one-time code, or API token without exposing it to the model."
+description: "Collect a password, one-time code, or API token in the client without exposing it to the model."
 ---
 
-Sometimes a tool needs a secret only the user has, such as a password, an OTP code, or a personal API token. If the user pastes it into chat, the model sees it and it enters conversation history. Private input avoids that: your app renders a dedicated form and submits the secret directly to the tool handler.
+A private input tool is a [client tool](/harnest/build/agent-tools/client-tools) that collects sensitive values—passwords, one-time codes, or personal API tokens—through a dedicated client form so secrets never enter chat messages, model prompts, history, checkpoints, or telemetry. No server handler runs: your client handles the secret and resumes the turn, and Harnest passes only a canned confirmation string (such as `"connected"`) to the model.
 
-The model receives only the canned response message you configure in advance (for example, `"connected"`).
+---
 
-## Declare private input in Go
+## How it works
 
-Use `harnest.PrivateInput[In](name, description)` (or chain `.PrivateInput()` and `.PrivateInputResponse(msg)` on a `*harnest.ToolDef`):
+1. **The model triggers the tool** when the conversation needs a secret (for example, *"Connect my Stripe account"*). Harnest hides the declared form fields from the model's tool schema, so the model calls the tool with `{}` rather than trying to supply secret arguments.
+2. **Harnest pauses the run** with `status: "requires_action"` and sends a `client_tool` action with `privateInput: true` and `inputSchema` (or on AG-UI, an interrupt with `reason: "private_input"` and `responseSchema`).
+3. **Your client UI collects and handles the secret** using a masked form built from `inputSchema`—for example, sending the token directly to your backend or credential store—clears the form, and posts `{ "output": ... }` to `POST /client-tools/{id}` (or AG-UI `resume`).
+4. **Harnest redacts and resumes.** Harnest validates the submitted shape against `inputSchema`, discards the payload, and hands only your configured `privateInputResponse` (default `"Private input received (redacted)."`) to the model.
 
-```go agent.go
+---
+
+## Declare a private input tool
+
+Declare the tool and its form schema in `tools/`. Setting `NewPrivateInput` / `private_input=True` / `privateInput: true` automatically marks the tool as client-hosted, so no server handler executes.
+
+<CodeGroup dropdown>
+
+```go tools/connect.go icon="golang"
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// ConnectionInput defines the fields the client form collects from the user.
 type ConnectionInput struct {
-	Service string `json:"service" desc:"Name of the external service to connect."`
-	Token   string `json:"token" desc:"Secret API token supplied directly by the user."`
+	Service string `json:"service" desc:"External service to connect."`
+	Token   string `json:"token" desc:"Secret API token entered by the user."`
 }
 
-connect := harnest.PrivateInput[ConnectionInput](
-	"connect",
-	"Connect the requested service using credentials supplied privately by the user.",
-).
-	PrivateInputResponse("connected").
-	Permission("accounts.connect").
-	OnResume(func(ctx *unit.Ctx, res unit.Resumption) (any, error) {
-		// Handle the secret without logging it or writing it to history.
-		return map[string]string{"status": "connected"}, nil
-	})
+// Connect asks the user's client to collect credentials for an external service.
+var Connect = harnest.NewPrivateInput[ConnectionInput]().
+	PrivateInputResponse("connected"). // canned text returned to the model after collection
+	Permission("accounts.connect")     // optional — require Agent Runtime Principal grant
 ```
+
+```python tools/connect.py icon="python"
+from harnest.sdk import tool
+
+
+@tool(
+    description="Ask the user to connect an external service with a private API token.",
+    private_input=True,                 # implies client_tool=True; runs on the client, never on the server
+    private_input_response="connected", # canned text returned to the model after collection
+    permission="accounts.connect",      # optional — require Agent Runtime Principal grant
+)
+def connect(service: str, token: str) -> None:
+    """Schema stub describing the fields collected by the client form."""
+    return None
+```
+
+```ts tools/connect.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Ask the user to connect an external service with a private API token.",
+  privateInput: true,                // implies clientTool: true; no server run() handler needed
+  privateInputResponse: "connected", // canned text returned to the model after collection
+  permission: "accounts.connect",    // optional — require Agent Runtime Principal grant
+  input: {
+    service: s.string("External service to connect."),
+    token: s.string("Secret API token entered by the user."),
+  },
+});
+```
+
+</CodeGroup>
+
+For inline Go tools inside `agent.go`, use `harnest.PrivateInput[ConnectionInput](name, description).PrivateInputResponse("connected")`. For languages without a built-in SDK, set `"private_input": true` in the tool's `describe.units[]` options — see the [Unit protocol reference](/harnest/reference/unit-protocol#unit-descriptors-describeunits).
+
+---
+
+## Handle the prompt in your client
+
+When a turn pauses with `requiredAction.privateInput === true`, render a masked form using `requiredAction.inputSchema`, handle the secret in your client (or send it directly to your own backend), clear the inputs, and resume the turn:
+
+<CodeGroup>
+
+```js Your client
+// Handle a private-input action without logging or saving secret fields in chat state.
+if (response.status === "requires_action" && response.requiredAction.privateInput) {
+  const action = response.requiredAction;
+  const values = await promptSecretForm(action.inputSchema); // masked UI modal; clear inputs on submit
+  await saveCredentialToBackend(values);                     // handle or store the secret outside the model
+
+  // Resume the run; Harnest validates the shape and replaces output with privateInputResponse.
+  response = await post(`/client-tools/${action.id}`, { output: values });
+}
+```
+
+```json Response payload
+{
+  "id": "resp_a1b66c68",
+  "sessionId": "851eaf97",
+  "status": "requires_action",
+  "requiredAction": {
+    "type": "client_tool",
+    "id": "ct_resp_a1b66c68_call_1",
+    "name": "connect",
+    "arguments": {},
+    "privateInput": true,
+    "inputSchema": {
+      "type": "object",
+      "required": ["service", "token"],
+      "properties": {
+        "service": { "type": "string", "description": "External service to connect." },
+        "token": { "type": "string", "description": "Secret API token entered by the user." }
+      }
+    },
+    "expiresAt": "2026-12-17T17:13:02+00:00"
+  }
+}
+```
+
+</CodeGroup>
+
+---
 
 ## Security and lifecycle guarantees
 
-- Private input is delivered directly to the handler and is excluded from model prompts, chat history, checkpoints, and telemetry.
-- Your client application and handler remain responsible for not logging, caching, or echoing the secret value.
-- Private input cannot be combined with durable restart recovery because secrets are kept out of checkpoint storage.
+- Private input is excluded from model prompts, chat history, checkpoints, and telemetry. If you omit `privateInputResponse`, Harnest returns `"Private input received (redacted)."` to the model.
+- Invalid resume payloads fail with HTTP `400` reporting schema paths only—rejected secret values are never echoed back.
+- Private input tools cannot enable durable tool replay (`Durable()` / `durable=True` / `durable: true`) so secrets never enter replay journals. Your client app remains responsible for clearing form inputs and keeping secrets out of logs or analytics.
+
+---
 
 ## Transport behavior
 
-Private input prompts reuse the same JSON, SSE, and WebSocket action channels as [client tools](/harnest/build/agent-tools/client-tools), with `privateInput: true` and `inputSchema` attached to `requiredAction`. On AG-UI, they appear as an explicit [`private_input` interrupt](/harnest/runtime/ag-ui/interactions#ask-for-something-private).
+Private input prompts use the same JSON, SSE, and WebSocket channels as [client tools](/harnest/build/agent-tools/client-tools), with `privateInput: true` and `inputSchema` attached to `requiredAction`. On AG-UI, they appear as an explicit [`private_input` interrupt](/harnest/runtime/ag-ui/interactions#ask-for-something-private) with `responseSchema`, and AG-UI rejects resuming a private input interrupt in the same request as public `messages` or `state`.
 
-See the [Go SDK reference](/harnest/reference/api/go-sdk) for the full `ToolDef` contract.
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node and TypeScript SDK reference](/harnest/reference/api/node-sdk) for the full tool options.

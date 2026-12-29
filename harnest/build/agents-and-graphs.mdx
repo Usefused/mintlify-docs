@@ -1,15 +1,16 @@
 ---
-icon: "robot"
 title: "Agents"
 sidebarTitle: "Overview"
 description: "Define an agent, give it instructions, and attach tools, SubAgents, or graphs."
 ---
 
-An agent is a model with instructions and a set of tools. You describe the job in plain language, and the model decides which tools to call and when it has enough information to answer.
+An agent pairs a model with plain-language instructions and tools so the model decides what to call and when it has enough context to answer. Start with a zero-code folder (`config.yaml` and `instructions.md`), or scaffold a code-first root (`--lang go`, `--lang python`, or `--lang ts`) when you need programmatic control over tools, graphs, stores, and lifecycle hooks.
 
-In Harnest, you can start with zero code (`config.yaml` and `instructions.md`), or scaffold a Go root agent (`harnest init my-agent --lang go`) when you want programmatic control over tools, graphs, stores, and lifecycle hooks. Folder units in `tools/`, `tasks/`, `cron/`, and `hooks/` are discovered automatically in both modes.
+---
 
 ## Create an agent
+
+Folder units in `tools/`, `tasks/`, `cron/`, and `lifecycle/` are discovered automatically in both zero-code and code-first modes.
 
 <Tabs>
   <Tab title="Zero-code (default)">
@@ -24,10 +25,11 @@ In Harnest, you can start with zero code (`config.yaml` and `instructions.md`), 
       name: support
       displayName: Support
     spec:
-      instructions: instructions.md
-      model:
-        provider: openai
-        name: gpt-5-mini
+      interfaces:
+        cli: true
+      environment:
+        OPENAI_MODEL: gpt-5-mini
+        OPENAI_BASE_URL: https://api.openai.com/v1
     ```
 
     ```markdown instructions.md
@@ -38,61 +40,65 @@ In Harnest, you can start with zero code (`config.yaml` and `instructions.md`), 
     If a tool returns an error, tell the customer what went wrong.
     ```
 
-    ```python tools/lookup_order.py
+    </CodeGroup>
+
+    Add a folder tool under `tools/` in Go, Python, or TypeScript:
+
+    <CodeGroup dropdown>
+
+    ```go tools/lookup_order.go icon="golang"
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // LookupOrderInput carries the order identifier requested by the customer.
+    type LookupOrderInput struct {
+    	OrderID string `json:"order_id" desc:"Exact order ID, such as A-100."`
+    }
+
+    // LookupOrder looks up an order by its ID when a customer asks about its status.
+    var LookupOrder = harnest.NewTool(func(_ *harnest.Ctx, in LookupOrderInput) (any, error) {
+    	// Return the order record when the ID matches a known order.
+    	if in.OrderID == "A-100" {
+    		return map[string]any{"id": "A-100", "status": "delivered", "total": 42.0}, nil
+    	}
+    	return map[string]any{"error": "No order has that ID."}, nil
+    })
+    ```
+
+    ```python tools/lookup_order.py icon="python"
     from harnest.sdk import tool
 
 
     @tool(description="Look up an order by its ID when a customer asks about its status.")
-    def lookup_order(order_id: str) -> dict:
+    def lookup_order(order_id: str) -> dict[str, object]:
+        """Look up a customer order by its exact identifier."""
+        # Return the order details when the ID matches a known record.
         if order_id == "A-100":
             return {"id": "A-100", "status": "delivered", "total": 42.0}
         return {"error": "No order has that ID."}
     ```
 
+    ```ts tools/lookup_order.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
+
+    export default tool({
+      description: "Look up an order by its ID when a customer asks about its status.",
+      input: { order_id: s.string("Exact order ID, such as A-100.") },
+      // Return the order details when the ID matches a known record.
+      async run(_ctx, { order_id }) {
+        if (order_id === "A-100") {
+          return { id: "A-100", status: "delivered", total: 42.0 };
+        }
+        return { error: "No order has that ID." };
+      },
+    });
+    ```
+
     </CodeGroup>
   </Tab>
-  <Tab title="Go root (--lang go)">
-    Scaffold with `harnest init support --lang go` to wire agents, tools, models, and stores in Go using `github.com/usefused/harnest/sdk/go/harnest`:
-
-    <CodeGroup>
-
-    ```go agent.go
-    package main
-
-    import (
-    	"context"
-
-    	"github.com/usefused/harnest/sdk/go/harnest"
-    	"github.com/usefused/harnest/sdk/go/unit"
-    )
-
-    type LookupOrderInput struct {
-    	OrderID string `json:"order_id" desc:"Exact order ID, such as A-100."`
-    }
-
-    func main() {
-    	lookup := harnest.Tool(
-    		"lookup_order",
-    		"Look up an order by its ID when a customer asks about its status.",
-    		func(ctx *unit.Ctx, in LookupOrderInput) (any, error) {
-    			if in.OrderID == "A-100" {
-    				return map[string]any{"id": "A-100", "status": "delivered", "total": 42.0}, nil
-    			}
-    			return map[string]any{"error": "No order has that ID."}, nil
-    		},
-    	)
-
-    	root := harnest.NewAgent(harnest.AgentConfig{
-    		Name:            "support",
-    		Description:     "Answers questions about orders.",
-    		InstructionFile: "instructions.md",
-    		Model:           harnest.FromOpenAIEnvironment(),
-    		Tools:           []*harnest.ToolDef{lookup},
-    	})
-
-    	_ = harnest.RunApp(root, nil)
-    }
-    ```
+  <Tab title="Code-first root (--lang go|python|ts)">
+    Scaffold with `harnest init support --lang go`, `--lang python`, or `--lang ts` to configure the root agent, history mode, output schemas, or graphs in code alongside `instructions.md`. Folder tools in `tools/` (such as `tools/lookup_order.{go,py,ts}` from the first tab) are still discovered and attached automatically:
 
     ```markdown instructions.md
     You are a support agent for an online shop.
@@ -101,57 +107,137 @@ In Harnest, you can start with zero code (`config.yaml` and `instructions.md`), 
     Ask for the order ID if they did not give one. Never guess an ID.
     ```
 
+    <CodeGroup dropdown>
+
+    ```go agent.go icon="golang"
+    package agent
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // RootAgent configures the root agent; tools/*.go, tasks/, cron/, and lifecycle/ attach automatically.
+    var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+    	Name:            "support",
+    	Description:     "Answers questions about orders.",
+    	InstructionFile: "instructions.md",
+    	Model:           harnest.FromOpenAIEnvironment(),
+    	MaxSteps:        10,
+    })
+    ```
+
+    ```python agent.py icon="python"
+    from harnest.sdk import Agent
+
+    # Folder units in tools/, tasks/, cron/, and lifecycle/ are discovered and attached automatically.
+    root_agent = Agent(
+        "support",
+        description="Answers questions about orders.",
+        instruction_file="instructions.md",
+        max_steps=10,
+    )
+    ```
+
+    ```ts agent.ts icon="js"
+    import { agent } from "@harnest/sdk";
+
+    // Folder units in tools/, tasks/, cron/, and lifecycle/ are discovered and attached automatically.
+    export default agent({
+      name: "support",
+      description: "Answers questions about orders.",
+      instructionFile: "instructions.md",
+      maxSteps: 10,
+    });
+    ```
+
     </CodeGroup>
   </Tab>
 </Tabs>
 
 A few details worth noting:
 
-- `harnest.FromOpenAIEnvironment()` reads the model and endpoint from `OPENAI_MODEL` and `OPENAI_BASE_URL`, so the same binary runs against different models per environment. See [Configure a model](/harnest/build/models-and-libraries/configure-a-model).
-- Tools placed in `tools/` (in Go, TypeScript, stdlib Python, or WASM) are registered automatically alongside any tools wired in `agent.go`.
+- By default, all three SDKs read the model and endpoint from `OPENAI_MODEL`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY` (`harnest.FromOpenAIEnvironment()` in Go, and the default `"default"` model in Python and TypeScript), so the same project runs against different models per environment. See [Configure a model](/harnest/build/models-and-libraries/configure-a-model).
+- Tools placed in `tools/` (in Go, Python, TypeScript, or WASM) are registered automatically alongside any inline tools wired in `agent.go`, `agent.py`, or `agent.ts`.
 - `harnest serve . --reload` starts the agent locally with the visual Studio playground.
+
+---
 
 ## Choose how the agent works
 
+Start with a single agent. Add a graph or SubAgents when one prompt is juggling too many distinct responsibilities.
+
+<Accordion title="Compare agent and workflow patterns">
+
 | You want | Use |
 |---|---|
-| The model to choose what happens next | `config.yaml` or `harnest.NewAgent` |
-| Your code to control step order and branching | [A graph](/harnest/build/agents/graphs) (`harnest.NewGraph`) |
-| A specialist for part of the job | [A SubAgent](/harnest/build/subagents) (`harnest.SubAgent`) |
+| The model to choose what happens next | `config.yaml` + `instructions.md`, `harnest.NewAgent`, `Agent`, or `agent()` |
+| Your code to control step order and branching | [A graph](/harnest/build/agents/graphs) (`harnest.NewGraph`, `Graph`, or `graph()`) |
+| A specialist for part of the job | [A SubAgent](/harnest/build/subagents) (`subagents/`, `harnest.SubAgent`, `Agent`, or `agent()`) |
 | Validated JSON back instead of free text | [Structured output](/harnest/build/agents/structured-output) |
-| Runs that recover after a crash | [Durable execution](/harnest/runtime/durable-execution) (`harnest.NewDurableAgent`) |
-| To run Harnest inside your own Go service | [Embedded agents](/harnest/build/embedded-agents) |
+| Resume a saved approval or client tool wait after a restart | [Durable execution](/harnest/runtime/durable-execution) |
+| To run Harnest inside your own Go, Python, or Node service | [Embedded agents](/harnest/build/embedded-agents) |
 | To add governance to an existing Python ADK or LangGraph app | [ADK and LangGraph governance](/harnest/runtime/adk-and-langgraph) |
 
-Start with a single agent. Add a graph or SubAgents when one prompt is juggling too many distinct responsibilities.
+</Accordion>
+
+---
 
 ## Decide how much the agent remembers
 
-By default, the model sees earlier messages from the same session (`harnest.HistorySession`). Set `History: harnest.HistoryTurn` for stateless single-request tasks such as ticket classification, where prior turns add cost and noise. Use `harnest.HistoryNone` when you want zero retained history.
+By default, the model sees earlier messages from the same session (`"session"` / `harnest.HistorySession`). Set history to `"turn"` (`harnest.HistoryTurn`) for stateless single-request tasks such as ticket classification, where prior turns add cost and noise. Use `"none"` (`harnest.HistoryNone`) when you want zero retained history.
 
-```go agent.go
-root := harnest.NewAgent(harnest.AgentConfig{
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// RootAgent classifies each request independently without prior session turns.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
 	Name:    "classifier",
 	Model:   harnest.FromOpenAIEnvironment(),
 	History: harnest.HistoryTurn,
 })
 ```
 
+```python agent.py icon="python"
+from harnest.sdk import Agent
+
+root_agent = Agent(
+    "classifier",
+    history="turn",
+)
+```
+
+```ts agent.ts icon="js"
+import { agent } from "@harnest/sdk";
+
+export default agent({
+  name: "classifier",
+  history: "turn",
+});
+```
+
+</CodeGroup>
+
 To remember facts across conversations, use [long-term memory](/harnest/runtime/long-term-memory). To cap token budgets and enable automatic history compaction, see [Token utilisation](/harnest/build/models-and-libraries/token-utilisation).
+
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Add tools" icon="wrench" href="/harnest/build/agent-tools">
-    Let the agent read data and take action in Go, TypeScript, Python, or WASM.
+    Let the agent read data and take action in Go, Python, TypeScript, or WASM.
   </Card>
   <Card title="Configure a model" icon="microchip" href="/harnest/build/models-and-libraries/configure-a-model">
-    Connect OpenAI-compatible endpoints, Bedrock, Vertex, Azure, or custom providers.
+    Connect OpenAI, Anthropic, Gemini, Ollama, OpenAI-compatible gateways, or custom providers (such as Bedrock, Vertex, Azure, or LiteLLM).
   </Card>
   <Card title="Graphs" icon="diagram-project" href="/harnest/build/agents/graphs">
     Coordinate steps deterministically with nodes, routes, and joins.
   </Card>
-  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk">
-    Full reference for `AgentConfig`, `NewGraph`, models, tools, and stores.
+  <Card title="SDK and CLI overview" icon="code" href="/harnest/reference/api/overview">
+    Browse the Go, Python, Node/TypeScript, governance, and CLI references.
   </Card>
 </CardGroup>
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node and TypeScript SDK reference](/harnest/reference/api/node-sdk) for the full agent APIs.

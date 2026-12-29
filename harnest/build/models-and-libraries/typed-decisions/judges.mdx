@@ -1,192 +1,398 @@
 ---
-icon: "scale-balanced"
 title: "Reuse a check with judges"
 sidebarTitle: "Reusable judges"
-description: "Write a check once. Use it to decide what the agent does, to score real answers, and in your tests."
+description: "Combine BoundJudge, DailyBudget, ThresholdPolicy, ChoicePolicy, and lifecycle/evals_improvement.* to reuse the same checks across tools, live runs, and eval tests."
 ---
 
-Suppose a good answer about invoices must explain where to find them. You want this in three places. The agent should try again if the explanation is missing. Your dashboard should show how often it is missing. And your tests should fail if a change makes it worse.
+Reuse one rubric, policy, and daily call budget across inline tools, sampled live scoring, and `harnest test --evals` so quality checks never drift apart. Harnest pairs `BoundJudge`, `DailyBudget`, `ThresholdPolicy`, and `ChoicePolicy` with `lifecycle/evals_improvement.*` across Go, Python, and TypeScript.
 
-If you write the rule three times, the three will soon disagree. A judge is the rule in one place.
+---
 
-## Write one
+## Write a reusable judge
 
-<Tabs>
-  <Tab title="With code">
-    Best when you can write the rule down. It is free and always gives the same answer.
+Bind a question template (`Predicate`, `Choice`, or `Score`) together with a shared UTC `DailyBudget` and your evaluation policies (`ThresholdPolicy` and `ChoicePolicy`) in a shared library module under `lib/`:
 
-    ```python lib/billing.py
-    from harnest.judges import Judge
+<CodeGroup dropdown>
 
+```go lib/billing_judge.go icon="golang"
+package lib
 
-    @Judge.function("invoice_steps", version="1", metered=False)
-    def invoice_steps(state) -> bool:
-        """The answer says where to find an invoice."""
-        answer = state["answer"].casefold()
-        return "billing" in answer and "invoices" in answer
-    ```
-  </Tab>
-  <Tab title="With a model">
-    For anything that needs understanding.
+import (
+	"context"
 
-    ```python lib/billing.py
-    from harnest.judges import Judge
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-    invoice_steps = Judge.llm(
-        "invoice_steps",
-        rubric=(
-            "Score 1 if the answer tells the user, step by step, "
-            "how to download an invoice. Otherwise score 0."
-        ),
-        version="1",
-    )
-    ```
+// runtimeProvider adapts harnest.Decide into a harnest.DecisionProvider for BoundJudge.
+type runtimeProvider struct{}
 
-    It uses your `OPENAI_MODEL` and `OPENAI_BASE_URL`. For another model at the same address, add `model="team/fast"`.
-  </Tab>
-</Tabs>
+// Capabilities reports support for predicate, choice, and score questions.
+func (runtimeProvider) Capabilities() harnest.DecisionCapabilities {
+	return harnest.DecisionCapabilities{
+		Kinds:          []harnest.DecisionKind{harnest.DecisionKindPredicate, harnest.DecisionKindChoice, harnest.DecisionKindScore},
+		SupportsBatch:  true,
+		SupportsScores: true,
+	}
+}
 
-The file can have any name in `lib/`. `"invoice_steps"` is the name that appears in reports. Keep it, and raise `version` when you change the rule, so that old and new scores are not mixed.
+// Decide evaluates a single DecisionRequest through the connected runtime decision model.
+func (runtimeProvider) Decide(ctx context.Context, req harnest.DecisionRequest) (harnest.DecisionResult, error) {
+	answers, err := harnest.Decide(ctx, req.Input, req)
+	if err != nil {
+		return harnest.DecisionResult{}, err
+	}
+	return answers[req.Name], nil
+}
 
-The function receives a dictionary, `state`. For scores of real answers it contains `input` and `answer`. When you call the judge yourself, it contains what you pass.
+// InvoiceQuestion defines the shared rubric reused by tools, hooks, and evals.
+var InvoiceQuestion = harnest.Score(
+	"invoice_steps",
+	"Score 0 to 1 on whether the answer explains step by step how to download an invoice.",
+	0,
+	1,
+)
 
-It can return `True` or `False`, a number from 0 to 1, or `None` if it cannot say.
-
-## Use it to decide
-
-In a [graph](/harnest/build/agents/graphs), check a draft before it is sent:
-
-```python agent.py
-from harnest.graph import START, Edge, Event, Graph
-from harnest.judges import JudgeError
-from harnest.lib.billing import invoice_steps
-
-
-def draft(question: str) -> Event:
-    return Event(output="Open Billing, then Invoices.")
-
-
-async def check(answer: str) -> Event:
-    try:
-        score = await invoice_steps.score({"answer": answer})
-    except JudgeError:
-        score = None
-    return Event(output=answer, route="send" if score == 1 else "person")
-
-
-def send(answer: str) -> Event:
-    return Event(message=answer)
-
-
-def person(answer: str) -> Event:
-    return Event(message="A colleague will answer you shortly.")
-
-
-root_agent = Graph(
-    name="invoices",
-    nodes={"draft": draft, "check": check, "send": send, "person": person},
-    edges=(
-        Edge(START, "draft"),
-        Edge("draft", "check"),
-        Edge("check", "send", route="send"),
-        Edge("check", "person", route="person"),
-    ),
+var (
+	// InvoiceBudget caps model judge calls to 500 per UTC day across this process.
+	InvoiceBudget = harnest.NewDailyBudget(500)
+	// InvoiceJudge binds the question template, runtime provider, and daily budget together.
+	InvoiceJudge = harnest.NewBoundJudge(runtimeProvider{}, InvoiceQuestion, InvoiceBudget)
+	// InvoicePass requires a score of at least 0.8 to pass automatically.
+	InvoicePass = harnest.ThresholdPolicy{Min: 0.8, Inclusive: true}
+	// InvoiceVerdict normalizes categorical labels with a safe fallback.
+	InvoiceVerdict = harnest.ChoicePolicy{Allowed: []string{"ready", "incomplete"}, Fallback: "incomplete"}
 )
 ```
 
-`JudgeError` means that the judge could not answer, for example because the model was not reachable. Decide what is safe then. `score` returns a number. Use `evaluate` to also get the original value and, if there is one, the confidence.
-
-When you call a judge yourself, *you* pay for every call, and the daily limit for scores does not apply.
-
-## Use it to score real answers
-
-```python lifecycle/quality.py
-from harnest import evals
-from harnest.lib.billing import invoice_steps
-
-
-def project(text: evals.Evidence) -> evals.Evidence | None:
-    """Only look at questions about invoices."""
-    return text if "invoice" in text.input_text.casefold() else None
-
-
-@evals.online(
-    store="quality",
-    metrics=(evals.Metric.from_judge(invoice_steps, threshold=1.0),),
-    project=project,
+```python lib/billing_judge.py icon="python"
+from harnest.sdk import (
+    BoundJudge,
+    ChoicePolicy,
+    DailyBudget,
+    ThresholdPolicy,
+    UnitContext,
+    decide,
+    score,
 )
-def invoice_quality(event: evals.Event):
-    if event.evidence is None:
-        return None
-    return evals.evaluate(metrics=["invoice_steps"], reason="invoice")
+
+# Shared rubric reused across tools, hooks, and eval judges.
+INVOICE_QUESTION = score(
+    "invoice_steps",
+    "Score 0 to 1 on whether the answer explains step by step how to download an invoice.",
+    0.0,
+    1.0,
+)
+
+# Shared UTC daily budget and decision policies.
+INVOICE_BUDGET = DailyBudget(500)
+INVOICE_PASS = ThresholdPolicy(minimum=0.8, inclusive=True)
+INVOICE_VERDICT = ChoicePolicy(allowed=("ready", "incomplete"), fallback="incomplete")
+
+
+def make_invoice_judge(ctx: UnitContext) -> BoundJudge:
+    """Create a BoundJudge wired to the active runtime decision model and shared budget."""
+
+    async def provider(req: dict) -> dict:
+        """Forward the bound question template and input to decide()."""
+        answers = await decide(ctx, req.get("input"), req)
+        return answers[req["name"]]
+
+    return BoundJudge(provider, INVOICE_QUESTION, budget=INVOICE_BUDGET)
 ```
 
-This needs a [store](/harnest/build/evaluations/online-evaluation#choose-a-store). `project` decides which text the judge may read. A judge that asks a model also needs `max_calls_per_day`. See [score answers with a model](/harnest/build/evaluations/online-evaluation/judges-and-results).
+```ts lib/billing_judge.ts icon="js"
+import {
+  BoundJudge,
+  ChoicePolicy,
+  DailyBudget,
+  ThresholdPolicy,
+  decide,
+  score,
+  type Ctx,
+  type DecisionAnswer,
+  type Question,
+} from "@harnest/sdk";
 
-## Use it in tests
+// Shared rubric reused across tools, hooks, and eval judges.
+export const invoiceQuestion = score(
+  "invoice_steps",
+  "Score 0 to 1 on whether the answer explains step by step how to download an invoice.",
+  0,
+  1,
+);
 
-<CodeGroup>
+// Shared UTC daily budget and decision policies.
+export const invoiceBudget = new DailyBudget(500);
+export const invoicePass = new ThresholdPolicy(0.8, true);
+export const invoiceVerdict = new ChoicePolicy(["ready", "incomplete"], "incomplete");
 
-```python lib/metrics.py
-from harnest.evals import metric
-from harnest.lib.billing import invoice_steps
-
-check_invoice = metric(invoice_steps)
-```
-
-```json tests/evals/test_config.json
-{
-  "criteria": {"invoice_steps": 1.0},
-  "customMetrics": {
-    "invoice_steps": {
-      "codeConfig": {"name": "harnest.lib.metrics.check_invoice"}
-    }
-  }
+/** Create a BoundJudge wired to the active runtime decision model and shared budget. */
+export function makeInvoiceJudge(ctx: Ctx): BoundJudge<DecisionAnswer> {
+  return new BoundJudge(
+    async (req) => {
+      const answers = await decide(ctx, req.input, req as Question);
+      return answers[req.name ?? invoiceQuestion.name];
+    },
+    invoiceQuestion,
+    invoiceBudget,
+  );
 }
 ```
 
 </CodeGroup>
 
-The judge scores each answer in your [eval sets](/harnest/build/evaluations/eval-sets-and-configuration).
+`DailyBudget` counts every attempt (including failed calls) and resets automatically at UTC midnight. Pass `0` for an unlimited budget.
 
-## Judge with a fixed set of answers
+---
 
-Sometimes "good" is one of several labels. `Judge.choice` asks for a label, and gives 1 if it is the one you expect:
+## Score live traffic and `harnest test --evals` in one file
 
-```python lib/billing.py
-from harnest.judges import Judge
+Register `evals_improvement` in `lifecycle/evals_improvement.*`. Harnest uses the **same** `judge` function to score sampled live turns in the background (respecting `DailyLimit` / `daily_limit` / `dailyLimit`) and every test case of `harnest test --evals` (where scores below `PassScore` / `pass_score` / `passScore` fail the case).
 
-invoice_steps = Judge.choice(
-    "invoice_steps",
-    provider=Judge(),
-    instructions="Does the answer explain how to download an invoice?",
-    options={"ready": "All steps are clear", "incomplete": "A step is missing"},
-    expected="ready",
-    version="2",
+<CodeGroup dropdown>
+
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
+
+import (
+	"context"
+	"strings"
+
+	"example.com/app/lib"
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// judgeInvoiceRun evaluates both live sampled turns and offline `harnest test --evals` cases.
+func judgeInvoiceRun(ctx context.Context, run harnest.RunToJudge) (harnest.Judgement, error) {
+	// Skip non-invoice live questions cleanly while always scoring eval test cases.
+	if run.Source == "run" && !strings.Contains(strings.ToLower(run.Request), "invoice") {
+		return harnest.Judgement{Scores: map[string]float64{}}, nil
+	}
+
+	// Combine a fast deterministic check with the model-backed BoundJudge.
+	lower := strings.ToLower(run.Answer)
+	hasBillingPath := 0.0
+	if strings.Contains(lower, "billing") && strings.Contains(lower, "invoices") {
+		hasBillingPath = 1.0
+	}
+
+	verdict, err := lib.InvoiceJudge.Evaluate(ctx, map[string]any{
+		"request": run.Request,
+		"answer":  run.Answer,
+	})
+	if err != nil {
+		return harnest.Judgement{}, err
+	}
+	modelScore := 0.0
+	if verdict.Score != nil {
+		modelScore = *verdict.Score
+	}
+
+	return harnest.Judgement{
+		Scores: map[string]float64{
+			"mentions_path": hasBillingPath,
+			"invoice_steps": modelScore,
+		},
+		Reasons: map[string]string{
+			"invoice_steps": verdict.Rationale,
+		},
+	}, nil
+}
+
+// init enables background scoring and offline eval judgment with version tracking.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		PassScore:  0.8,
+		DailyLimit: 500,
+		Version:    "invoice-v2",
+		Select:     harnest.SampleRuns(0.2),
+		Judge:      judgeInvoiceRun,
+		OnResult:   harnest.RecordScores,
+	})
+}
+```
+
+```python lifecycle/evals_improvement.py icon="python"
+from harnest.sdk import UnitContext, lifecycle, record_scores, sample_runs
+from lib.billing_judge import make_invoice_judge
+
+
+async def judge_invoice_run(ctx: UnitContext, run: dict) -> dict:
+    """Evaluate both live sampled turns and offline `harnest test --evals` cases."""
+    request = str(run.get("request", ""))
+    answer = str(run.get("answer", ""))
+    # Skip unrelated live traffic while always scoring offline eval test cases.
+    if run.get("source") == "run" and "invoice" not in request.lower():
+        return {"scores": {}}
+
+    # Combine a free deterministic rule with the shared model-backed BoundJudge.
+    lower = answer.lower()
+    has_billing_path = 1.0 if ("billing" in lower and "invoices" in lower) else 0.0
+
+    judge = make_invoice_judge(ctx)
+    verdict = await judge.evaluate({"request": request, "answer": answer})
+    model_score = float(verdict.get("score") or 0.0)
+
+    return {
+        "scores": {
+            "mentions_path": has_billing_path,
+            "invoice_steps": model_score,
+        },
+        "reasons": {
+            "invoice_steps": str(verdict.get("rationale") or ""),
+        },
+    }
+
+
+lifecycle.evals_improvement(
+    pass_score=0.8,
+    daily_limit=500,
+    version="invoice-v2",
+    select=sample_runs(0.2),
+    judge=judge_invoice_run,
+    on_result=record_scores,
 )
 ```
 
-`Judge()` is your normal model. Any [decision provider](/harnest/build/models-and-libraries/typed-decisions/providers) works here. `Judge.predicate` and `Judge.levels` do the same for the other [kinds of questions](/harnest/build/models-and-libraries/typed-decisions#three-kinds-of-questions).
+```ts lifecycle/evals_improvement.ts icon="js"
+import { lifecycle, recordScores, sampleRuns, type Ctx, type Judgement, type RunToJudge } from "@harnest/sdk";
+import { makeInvoiceJudge } from "../lib/billing_judge";
 
-Leave out `expected` if you only want the label to choose a route. The judge then cannot be used for scores.
+/** Evaluate both live sampled turns and offline `harnest test --evals` cases. */
+async function judgeInvoiceRun(ctx: Ctx, run: RunToJudge): Promise<Judgement> {
+  // Skip unrelated live traffic while always scoring offline eval test cases.
+  if (run.source === "run" && !run.request.toLowerCase().includes("invoice")) {
+    return { scores: {} };
+  }
+
+  // Combine a free deterministic rule with the shared model-backed BoundJudge.
+  const lower = run.answer.toLowerCase();
+  const hasBillingPath = lower.includes("billing") && lower.includes("invoices") ? 1 : 0;
+
+  const judge = makeInvoiceJudge(ctx);
+  const verdict = await judge.evaluate({ request: run.request, answer: run.answer });
+  const modelScore = verdict.score ?? 0;
+
+  return {
+    scores: {
+      mentions_path: hasBillingPath,
+      invoice_steps: modelScore,
+    },
+    reasons: {
+      invoice_steps: verdict.rationale ?? "",
+    },
+  };
+}
+
+lifecycle.evalsImprovement({
+  passScore: 0.8,
+  dailyLimit: 500,
+  version: "invoice-v2",
+  select: sampleRuns(0.2),
+  judge: judgeInvoiceRun,
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+### What `evals_improvement` gives you
+
+- **Zero custom judge needed for simple checks:** If you only need yes/no checks evaluated by your `DecisionModel`, omit `Judge` and pass `Checks` / `checks` (a map of check names to questions) — Harnest's built-in `JudgeRun` / `judge_run` / `judgeRun` asks every check in one batched call.
+- **Evaluator version tracking:** Raise `Version` / `version` whenever you edit your rubric so historical score series stay clearly separated from new scores.
+- **Privacy by design:** `Reasons` appear in `harnest test --evals` output to help debug failures, and are never persisted for live runs so score records never retain conversation text.
+- **Shared database budget:** `DailyLimit` / `daily_limit` / `dailyLimit` is enforced across all servers sharing the configured evals store. Runs past the limit are recorded with status `"budget"`.
+
+---
 
 ## Score a decision you already have
 
-If your agent makes a [typed decision](/harnest/build/models-and-libraries/typed-decisions), you can measure it on questions where you know the right answer:
+You can also run the exact same `BoundJudge` and `ThresholdPolicy` inline inside a tool or hook before replying to a user, so bad drafts are caught before they are sent:
 
-```python lib/triage_score.py
-from harnest.judges import DecisionJudge
-from harnest.lib.triage import DECISIONS
+<CodeGroup dropdown>
 
-BILLING = DecisionJudge(DECISIONS, "triage", question="team", expected="billing")
+```go tools/check_invoice_draft.go icon="golang"
+package tools
+
+import (
+	"example.com/app/lib"
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+type DraftInput struct {
+	Draft string `json:"draft" desc:"Draft billing answer to verify before sending"`
+}
+
+// Verify that a draft billing answer meets the shared invoice_steps threshold.
+var CheckInvoiceDraft = harnest.NewTool(func(ctx *harnest.Ctx, in DraftInput) (any, error) {
+	verdict, err := lib.InvoiceJudge.Evaluate(ctx, map[string]any{"answer": in.Draft})
+	// Fail safely toward manual review if the judge call or daily budget fails.
+	if err != nil || verdict.Score == nil {
+		return map[string]any{"approved": false, "action": "review"}, nil
+	}
+	passed := lib.InvoicePass.Allows(*verdict.Score)
+	return map[string]any{"approved": passed, "score": *verdict.Score}, nil
+})
 ```
 
-`BILLING` gives 1 when the decision is `billing`. Use it only for examples that really belong to billing. On ordinary traffic, it tells you how often the model *says* billing, and not how often it is right.
+```python tools/check_invoice_draft.py icon="python"
+from harnest.sdk import UnitContext, tool
+from lib.billing_judge import INVOICE_PASS, make_invoice_judge
 
-## Change the judge without changing code
 
-Give the judge a name in `config.yaml` and choose between versions there, or for a single run with `--eval-judge`. See [choose between two judges](/harnest/build/evaluations/components#choose-between-two-judges).
+@tool
+async def check_invoice_draft(ctx: UnitContext, draft: str) -> dict:
+    """Verify that a draft billing answer meets the shared invoice_steps threshold."""
+    judge = make_invoice_judge(ctx)
+    try:
+        verdict = await judge.evaluate({"answer": draft})
+    except Exception:
+        # Fail safely toward manual review if the judge call or daily budget fails.
+        return {"approved": False, "action": "review"}
+    score_val = float(verdict.get("score") or 0.0)
+    return {"approved": INVOICE_PASS.allows(score_val), "score": score_val}
+```
 
-## Limits
+```ts tools/check_invoice_draft.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+import { invoicePass, makeInvoiceJudge } from "../lib/billing_judge";
 
-A model judge has 10 seconds and 64 tokens for its answer by default. Increase `timeout_seconds` and `max_tokens` (up to 2,048) if you ask for more at once. See the [Go SDK reference](/harnest/reference/api/go-sdk) for `NewJudge`, `NewBoundJudge`, and `NewDailyBudget`, or the [API overview](/harnest/reference/api/overview).
+export default tool({
+  description: "Verify that a draft billing answer meets the shared invoice_steps threshold.",
+  input: {
+    draft: s.string("Draft billing answer to verify before sending"),
+  },
+  /** Score the draft using the shared BoundJudge and check it against ThresholdPolicy. */
+  async run(ctx, { draft }) {
+    const judge = makeInvoiceJudge(ctx);
+    try {
+      const verdict = await judge.evaluate({ answer: draft });
+      const scoreVal = verdict.score ?? 0;
+      return { approved: invoicePass.allows(scoreVal), score: scoreVal };
+    } catch {
+      // Fail safely toward manual review if the judge call or daily budget fails.
+      return { approved: false, action: "review" };
+    }
+  },
+});
+```
+
+</CodeGroup>
+
+Remember to connect a [decision model](/harnest/build/models-and-libraries/typed-decisions#connect-a-decision-model) (or a [custom provider](/harnest/build/models-and-libraries/typed-decisions/providers)) before running model-backed judges.
+
+---
+
+## Reference
+
+<CardGroup cols={3}>
+  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk">
+    `NewBoundJudge`, `NewDailyBudget`, `ThresholdPolicy`, `ChoicePolicy`, and `Lifecycle.EvalsImprovement`.
+  </Card>
+  <Card title="Python SDK reference" icon="code" href="/harnest/reference/api/python-sdk">
+    `BoundJudge`, `DailyBudget`, `ThresholdPolicy`, `ChoicePolicy`, and `lifecycle.evals_improvement`.
+  </Card>
+  <Card title="Node / TS SDK reference" icon="code" href="/harnest/reference/api/node-sdk">
+    `BoundJudge`, `DailyBudget`, `ThresholdPolicy`, `ChoicePolicy`, and `lifecycle.evalsImprovement`.
+  </Card>
+</CardGroup>

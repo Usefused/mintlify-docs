@@ -1,28 +1,82 @@
 ---
-icon: "comments"
 title: "AG-UI"
 sidebarTitle: "Overview"
 description: "Put your agent in your own web app, with live answers, approvals, and tools that run in the browser."
 ---
 
-A chat box that shows an answer is easy. A good agent interface does more. It shows the answer as it is written and says what the agent is doing. It asks "Refund this order?" with two buttons. It opens the right page when the agent wants to show something.
+Every Harnest agent exposes [AG-UI](https://docs.ag-ui.com) at `POST /agui` out of the box—streaming live answers, tool progress, approval prompts, and browser-executed tools directly to your web app. Connect ready-made UI kits such as [CopilotKit](https://www.copilotkit.ai) or `@ag-ui/client` without designing a custom event protocol.
 
-Each of these needs a message between the agent and the browser. [AG-UI](https://docs.ag-ui.com) is an open standard for those messages. Harnest speaks it, so you can use a ready-made interface such as [CopilotKit](https://www.copilotkit.ai), or the small AG-UI JavaScript library, and you do not have to design your own messages.
-
-Every Harnest agent offers AG-UI at `POST /agui` out of the box.
-
-## When to use it
-
-| You are building | Use |
-|---|---|
-| A web app where people talk to the agent | **AG-UI** |
-| A backend, a script, or a mobile app that needs an answer | The [HTTP API](/harnest/runtime/serving/neutral-api), which is simpler |
-| A connection between two agents | [A2A](/harnest/runtime/a2a) |
-| Something with images, files, or typed input | The [HTTP API](/harnest/runtime/serving/neutral-api). AG-UI accepts only text here |
+---
 
 ## See it work
 
-Start an agent, then run this small client with Node.js:
+Add a tool that emits custom progress events, start the server, and stream events from a Node.js client.
+
+First, add the `search_orders` tool to your agent project:
+
+<CodeGroup dropdown>
+
+```go tools/search_orders.go icon="golang"
+// Package tools defines the search_orders tool with custom AG-UI progress events.
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// SearchOrdersInput identifies the customer whose orders should be searched.
+type SearchOrdersInput struct {
+	Customer string `json:"customer" desc:"Customer name."`
+}
+
+// SearchOrders emits a progress event to AG-UI clients before returning results.
+var SearchOrders = harnest.NewTool(func(ctx *harnest.Ctx, in SearchOrdersInput) (any, error) {
+	err := ctx.EmitUI(ctx, map[string]any{
+		"name":  "app.progress",
+		"value": map[string]any{"message": "Searching orders for " + in.Customer, "percent": 50},
+	})
+	// Abort if the custom UI event could not be delivered to the host stream.
+	if err != nil {
+		return nil, err
+	}
+	return "2 orders found", nil
+}).WithDescription("Find the orders of a customer.")
+```
+
+```python tools/search_orders.py icon="python"
+from harnest.sdk import UnitContext, tool
+
+
+@tool(description="Find the orders of a customer.")
+async def search_orders(ctx: UnitContext, customer: str) -> str:
+    """Emit a custom progress update before returning the customer's order count."""
+    await ctx.ui.emit({
+        "name": "app.progress",
+        "value": {"message": f"Searching orders for {customer}", "percent": 50},
+    })
+    return "2 orders found"
+```
+
+```ts tools/search_orders.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Find the orders of a customer.",
+  input: {
+    customer: s.string().describe("Customer name."),
+  },
+  /** Emit a custom progress update before returning the customer's order count. */
+  async run(ctx, { customer }) {
+    await ctx.ui.emit({
+      name: "app.progress",
+      value: { message: `Searching orders for ${customer}`, percent: 50 },
+    });
+    return "2 orders found";
+  },
+});
+```
+
+</CodeGroup>
+
+Then connect to `POST /agui` from a client:
 
 <CodeGroup>
 
@@ -44,43 +98,13 @@ await agent.runAgent({}, {
   onTextMessageContentEvent: ({ event }) => process.stdout.write(event.delta),
   onToolCallStartEvent: ({ event }) => console.log(`[calling ${event.toolCallName}]`),
   onCustomEvent: ({ event }) => {
+    // Print progress updates emitted by the server tool.
     if (event.name === 'app.progress') console.log(`${event.value.percent}% ${event.value.message}`);
   },
   onRunErrorEvent: ({ event }) => console.error(event.message),
 });
 
 console.log('\n', agent.messages.length, 'messages');
-```
-
-```typescript tools/search_orders.ts
-import { s, tool } from "@harnest/sdk";
-
-export default tool({
-  description: "Find the orders of a customer.",
-  input: {
-    customer: s.string().describe("Customer name."),
-  },
-  async run(ctx, { customer }) {
-    await ctx.ui.emit({
-      name: "app.progress",
-      value: { message: `Searching orders for ${customer}`, percent: 50 },
-    });
-    return "2 orders found";
-  },
-});
-```
-
-```python tools/search_orders.py
-from harnest.sdk import UnitContext, tool
-
-
-@tool(description="Find the orders of a customer.")
-async def search_orders(ctx: UnitContext, customer: str) -> str:
-    await ctx.ui.emit({
-        "name": "app.progress",
-        "value": {"message": f"Searching orders for {customer}", "percent": 50},
-    })
-    return "2 orders found"
 ```
 
 ```bash Run it
@@ -93,38 +117,59 @@ node client.mjs
 
 ```text Output
 [calling search_orders]
-50% Searching
+50% Searching orders for Ada
 Ada has 2 orders.
  4 messages
 ```
 
 </CodeGroup>
 
-The client sends one message and then receives events while the agent works. Here it uses three kinds: a tool started, the tool reported progress, and text arrived.
+The client sends one message and then receives events while the agent works—here, a tool started, the tool reported progress, and text arrived.
+
+---
+
+## When to use it
+
+| You are building | Use |
+|---|---|
+| A web app where people talk to the agent | **AG-UI** |
+| A backend, a script, or a mobile app that needs an answer | The [HTTP API](/harnest/runtime/serving/neutral-api), which is simpler |
+| A connection between two agents | [A2A](/harnest/runtime/a2a) |
+| Something with images, files, or typed input | The [HTTP API](/harnest/runtime/serving/neutral-api). AG-UI accepts only text here |
+
+---
 
 ## What goes over the wire
 
-A request is called a *run*, and a conversation is a *thread*. Each run answers with a list of events:
+A request is called a *run*, and a conversation is a *thread*. Each run streams structured SSE events from `RUN_STARTED` to `RUN_FINISHED` (or `RUN_ERROR`).
+
+<Accordion title="AG-UI wire events (7 event types)">
 
 | Event | Meaning |
 |---|---|
 | `RUN_STARTED` | The agent began |
 | `TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_RESULT` | The agent used a tool |
 | `TEXT_MESSAGE_CONTENT` | The next piece of the answer |
-| `CUSTOM` | Something you sent with `ui.emit` |
+| `CUSTOM` | Something you sent with `ctx.EmitUI` (Go) or `ctx.ui.emit` (Python and TypeScript) |
 | `STATE_SNAPSHOT`, `STATE_DELTA` | [Shared data](/harnest/runtime/ag-ui/state-and-context) changed |
 | `RUN_FINISHED` | Done, or waiting for the [user](/harnest/runtime/ag-ui/interactions) |
 | `RUN_ERROR` | Something failed, or the user said no to an approval |
 
+</Accordion>
+
+---
+
 ## Tell the user what is happening
 
-Use `ctx.ui.emit(...)` inside a unit tool, as `search_orders` does above. Give the event a name and payload. The browser receives a `CUSTOM` event:
+Use `ctx.EmitUI(ctx, ...)` in Go or `ctx.ui.emit(...)` in Python and TypeScript inside a unit tool, as `search_orders` does above. Give the event a name and payload. The browser receives a `CUSTOM` event:
 
 ```json
 {"type": "CUSTOM", "name": "app.progress", "value": {"message": "Searching", "percent": 50}}
 ```
 
 Your app decides what to show. Harnest sends only data, never HTML or code. The model does not see these events, and they are not saved with the conversation, so do not use them for anything the agent must remember.
+
+---
 
 ## Turn it off
 
@@ -134,6 +179,8 @@ If nobody uses the endpoint, remove it in `config.yaml`:
 server:
   agui: false
 ```
+
+---
 
 ## Next steps
 

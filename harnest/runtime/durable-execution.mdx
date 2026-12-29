@@ -1,207 +1,177 @@
 ---
-icon: "arrows-spin"
 title: "Durable execution"
 sidebarTitle: "Overview"
-description: "Let agents, tools, and tasks continue after a crash, a long wait, or a deployment."
+description: "Keep pending approvals, client tool requests, and saved results available after a restart."
 ---
 
-Normally, work lives in the memory of one server process. If the process stops halfway through, the work is gone. The user has to ask again, and any step that already ran, such as charging a card, may run twice.
+Durable execution persists pending approvals, client tool waits, response records, and completed tool or step journals so runs survive server restarts. Configure persistent session and durability stores to let users resume paused turns after a restart and reuse completed work across retries.
 
-Durable work is saved as it happens. If the process stops, another replica picks the work up from the last saved point. This also makes long waits possible: an agent can wait days for an external confirmation or human approval without holding a worker or open connection.
+---
 
-## When you need it
+## Recover an approval after a restart
 
-| Situation | Without it | With it |
-|---|---|---|
-| You deploy while an agent is working | The run is lost | It continues on the new version |
-| A tool charged a card, then the server crashed | A retry may charge again | The saved journal result is replayed |
-| The agent waits for an approval overnight | A restart loses the question | The wait stays open in storage |
-| A workflow has five slow steps and the fourth fails | All five run again | The retry skips completed steps |
+This walkthrough uses the repository's `needs_approval` tool. It returns `approved:widget` after someone approves the request for `widget`. [Tool source](https://github.com/Usefused/harnest/blob/c78df848557d8a1bfbd728b8ca11098af91962ea/contracts/fixtures/loop/core/tools/needs_approval.go)
 
-If a run finishes in a few seconds and has no side effects, you do not need durability. Standard agents, tools, and tasks are simpler.
+Create a project in Go, Python, or TypeScript and scaffold the tool:
 
-## See it work
+<CodeGroup dropdown>
 
-In Go, wrap an agent with `harnest.NewDurableAgent` (or a graph with `harnest.NewDurableGraph`), record side-effecting steps with `harnest.DurableStep`, and pause for external events with `harnest.WaitForSignal`:
-
-<CodeGroup>
-
-```go main.go
-package main
-
-import (
-	"context"
-	"log"
-	"os"
-	"time"
-
-	"github.com/usefused/harnest/sdk/go/harnest"
-	"github.com/usefused/harnest/sdk/go/stores/postgres"
-)
-
-func main() {
-	ctx := context.Background()
-	store, err := postgres.New(ctx, postgres.Config{
-		DSN:          os.Getenv("DATABASE_URL"),
-		TablePrefix:  "support_",
-		CreateSchema: true,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer store.Close(ctx)
-
-	harnest.RegisterSessionStore(store)
-
-	agent := harnest.NewAgent(harnest.AgentConfig{
-		Name: "support",
-	})
-	_ = harnest.NewDurableAgent(agent, harnest.DurableConfig{
-		LeaseTTL:        30 * time.Second,
-		CheckpointEvery: 1,
-	})
-}
+```bash Go icon="golang"
+harnest init approval-demo --minimal --lang go
+cd approval-demo
+harnest add tool needs-approval
 ```
 
-```go lifecycle/onboard.go
-package lifecycle
-
-import (
-	"context"
-	"time"
-
-	"github.com/usefused/harnest/sdk/go/harnest"
-)
-
-func OnboardCustomer(
-	ctx context.Context,
-	sessions harnest.SessionStore,
-	durability harnest.LeasedDurabilityStore,
-	sessionID string,
-	runID string,
-	email string,
-) (map[string]any, error) {
-	accountID, err := harnest.DurableStep(ctx, sessions, sessionID, "create_account", func(ctx context.Context) (string, error) {
-		return createAccount(ctx, email)
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Poll the durability store until the external verification signal arrives.
-	if _, err := harnest.WaitForSignal(ctx, durability, runID, "verified", 250*time.Millisecond); err != nil {
-		return nil, err
-	}
-
-	if _, err := harnest.DurableStep(ctx, sessions, sessionID, "send_welcome", func(ctx context.Context) (bool, error) {
-		return true, sendWelcome(ctx, accountID)
-	}); err != nil {
-		return nil, err
-	}
-	return map[string]any{"account": accountID, "status": "active"}, nil
-}
+```bash Python icon="python"
+harnest init approval-demo --minimal --lang python
+cd approval-demo
+harnest add tool needs-approval
 ```
 
-```bash Send the signal
-curl -X POST "http://127.0.0.1:1907/responses/$RESPONSE_ID/signals/verified?sessionId=$SESSION_ID" \
-  -H 'Content-Type: application/json' \
-  -d '{"payload": {"verified": true}}'
+```bash TypeScript icon="js"
+harnest init approval-demo --minimal --lang ts
+cd approval-demo
+harnest add tool needs-approval
 ```
 
 </CodeGroup>
 
-In this example:
+### Enable restart recovery
 
-- **`harnest.DurableStep`** executes the callback once per `(sessionID, key)` and persists the result in `SessionStore`. On replay, it returns the cached value instead of calling `createAccount` twice.
-- **`harnest.WaitForSignal`** waits for a signal stored in a `LeasedDurabilityStore` without losing state across restarts.
-- **`harnest.NewDurableAgent`** attaches `DurableConfig` defaults (`LeaseTTL` defaults to 30 seconds) so run state and checkpoints stay leased.
+Replace the scaffolded tool with the file for your language below:
 
-## Mark durable units across languages
+<CodeGroup dropdown>
 
-Tool, task, cron, and hook units in TypeScript, Python, and Go opt into durability individually:
+```go tools/needs_approval.go icon="golang"
+// Tool needs_approval requires human confirmation and tells the model on denial.
+package tools
 
-<Tabs>
-  <Tab title="TypeScript (@harnest/sdk)">
-    ```typescript tools/verify.ts
-    import { s, tool } from "@harnest/sdk";
+import "github.com/usefused/harnest/sdk/go/harnest"
 
-    export default tool({
-      description: "Verify a customer account durably using the session journal.",
-      durable: true,
-      timeoutSeconds: 60,
-      input: {
-        email: s.string().describe("Customer email address."),
-      },
-      async run(ctx, { email }) {
-        const cached = await ctx.journal.get<{ accountId: string }>("create_account");
-        if (cached?.accountId) {
-          return cached;
-        }
-        const created = { accountId: `acct_${email}` };
-        await ctx.journal.put("create_account", created);
-        return created;
-      },
-    });
+// NeedsApprovalInput names the item awaiting approval.
+type NeedsApprovalInput struct {
+	Item string `json:"item" desc:"Item requiring approval"`
+}
+
+// NeedsApproval returns an approved marker after a human approves the call.
+var NeedsApproval = harnest.NewTool(func(_ *harnest.Ctx, in NeedsApprovalInput) (any, error) {
+	return "approved:" + in.Item, nil
+}).
+	WithDescription("Require human approval before approving an item.").
+	Approval("Approve item?")
+```
+
+```python tools/needs_approval.py icon="python"
+from harnest.sdk import UnitContext, tool
+
+
+@tool(
+    description="Require human approval before approving an item.",
+    approval="Approve item?",
+)
+async def needs_approval(_ctx: UnitContext, item: str) -> str:
+    """Return an approved marker after a human approves the call."""
+    return f"approved:{item}"
+```
+
+```ts tools/needs_approval.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Require human approval before approving an item.",
+  approval: "Approve item?",
+  input: {
+    item: s.string().describe("Item requiring approval."),
+  },
+  /** Return an approved marker after a human approves the call. */
+  async run(_ctx, { item }) {
+    return `approved:${item}`;
+  },
+});
+```
+
+</CodeGroup>
+
+In `config.yaml`, add or merge the storage settings under the existing `spec` key. Both SQLite files must stay in place when you restart the server.
+
+```yaml config.yaml
+spec:
+  storage:
+    sessions:
+      kind: sqlite
+      path: .harnest/sessions.db
+    durability:
+      kind: sqlite
+      path: .harnest/durability.db
+```
+
+The tool's approval setting (`.Approval(...)` in Go, `approval=...` in Python, or `approval: ...` in TypeScript) declares the pause. The two stores make the pause available after a restart. The tool runs after the approval is submitted.
+
+<Steps>
+  <Step title="Pause the run">
+    Run `harnest test .`, [configure a model](/harnest/build/models-and-libraries/configure-a-model), and start the server with `harnest serve .`.
+
+    From another terminal, ask the agent to call the tool.
+
+    ```bash
+    curl -fsS http://127.0.0.1:1907/responses \
+      -H 'Content-Type: application/json' \
+      -d '{"input":"Use the needs_approval tool for the item widget."}'
     ```
-  </Tab>
-  <Tab title="Python (unit)">
-    ```python tools/verify.py
-    from harnest.sdk import UnitContext, tool
 
+    In the response, check for `status: requires_action` and `requiredAction.type: human_approval`. Save the response `id`, the `sessionId`, and `requiredAction.id`.
+  </Step>
+  <Step title="Restart and check the response">
+    Stop the server with Ctrl+C and start it again with `harnest serve .` from the same project. Substitute the IDs you saved when running this request.
 
-    @tool(
-        description="Verify a customer account durably using the session journal.",
-        durable=True,
-        timeout_seconds=60,
-    )
-    async def verify(ctx: UnitContext, email: str) -> dict:
-        cached = await ctx.journal.get("create_account")
-        if cached:
-            return cached
-        created = {"accountId": f"acct_{email}"}
-        await ctx.journal.put("create_account", created)
-        return created
+    ```bash
+    curl -fsS "http://127.0.0.1:1907/responses/RESPONSE_ID?sessionId=SESSION_ID"
     ```
-  </Tab>
-  <Tab title="Go (unit)">
-    ```go tools/verify.go
-    // Declare durable tasks, tools, or hooks with .Durable() on unit.Tool, unit.Task, or unit.Hook.
-    unit.Hook(func(ctx *unit.Ctx, in map[string]any) (any, error) {
-        return map[string]any{"ok": true}, nil
-    }).Description("Inspect durable state before execution").Durable()
+
+    The response still has status `requires_action` and the same approval ID. The approval must still be within its expiration time.
+  </Step>
+  <Step title="Approve the waiting tool">
+    Substitute `requiredAction.id` for `APPROVAL_ID`.
+
+    ```bash
+    curl -fsS "http://127.0.0.1:1907/approvals/APPROVAL_ID" \
+      -H 'Content-Type: application/json' \
+      -d '{"decision":"approve"}'
     ```
-  </Tab>
-</Tabs>
 
-## Enable restart recovery
+    The tool runs and sends `approved:widget` back to the model. The response reaches `completed`. Poll the original response ID again to fetch the final answer.
+  </Step>
+</Steps>
 
-Built-in in-memory storage is the default for local development and tests, which disappears when the server stops. Choose persistent storage before deploying:
+---
 
-| Where you run | Use |
-|---|---|
-| Local laptop and tests | Built-in in-memory store (zero setup) |
-| Single server | Built-in SQLite store (zero external dependencies) |
-| Multiple replicas | Opt-in Go store modules (`sdk/go/stores/postgres` or `sdk/go/stores/redis`) plus a custom or built-in `DurabilityStore` |
+## Choose what to recover
 
-See [storage and limits for durable work](/harnest/runtime/task-storage) for PostgreSQL, Redis, encryption codecs, and custom store interfaces.
+| What you need | Where Harnest saves it |
+| --- | --- |
+| An unfinished turn waiting for approval or a client tool result | The session store holds the checkpoint. The durability store holds the waiting request and the pollable response. |
+| A completed tool result or application step | The session store holds the journal. Use [durable tools or explicit step records](/harnest/runtime/durable-execution/steps-and-signals) to write it. |
+| The status and output of a completed response | The durability store holds the response record. Read it through the [response API](/harnest/runtime/durable-execution/recover-and-reconnect#poll-a-response). |
+| Queued or scheduled work | The [work store](/harnest/runtime/task-storage#persist-tasks-and-schedules) keeps eligible jobs and schedules. |
 
-<Warning>
-  Replayed functions start from the top and return cached results for completed steps. Keep code between durable steps free of side effects and deterministic.
-</Warning>
+---
+
+## Plan for interruptions
+
+A restart preserves saved records. A turn interrupted during ordinary execution can still need a new request. Live stream frames, timers, and live signal waiters are held in process memory. Keep external writes safe to repeat if the server can stop before it saves the result. [Recover runs and reconnect clients](/harnest/runtime/durable-execution/recover-and-reconnect) · [Record steps and wait for events](/harnest/runtime/durable-execution/steps-and-signals)
+
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Steps and signals" icon="shoe-prints" href="/harnest/runtime/durable-execution/steps-and-signals">
-    Save results, sleep safely, and wait for external events.
+    Record results and choose how to wait for external events.
   </Card>
   <Card title="Recover and reconnect" icon="plug-circle-check" href="/harnest/runtime/durable-execution/recover-and-reconnect">
-    Find a result after a crash or dropped connection.
+    Find a saved response and continue a pending action.
   </Card>
   <Card title="Storage and limits" icon="database" href="/harnest/runtime/task-storage">
-    Choose storage, set limits, and encrypt records.
-  </Card>
-  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk">
-    Full signatures for durability interfaces and helpers.
+    Choose persistent storage for sessions, responses, and scheduled work.
   </Card>
 </CardGroup>

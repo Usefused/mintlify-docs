@@ -1,31 +1,35 @@
 ---
 title: "Threadify extension"
 sidebarTitle: "Threadify"
-icon: "diagram-project"
 description: "Connect an agent to Threadify so it can coordinate steps across multiple services under a shared contract."
 ---
 
-A refund usually involves several systems. The payment service confirms the original payment, an agent talks to the customer, and a person approves. [Threadify](https://threadify.dev) keeps all of those steps on one shared record, called a thread, and validates them against a contract that specifies who may act and in what order.
+Connect your agent to [Threadify](https://threadify.dev) to record business steps, wait for cross-service permission, and react to external events on a shared contract thread while keeping prompts and replies private. Wire the hooks directly inside `lifecycle/` and `tools/`, or package them as a reusable [Harnest Extension](/harnest/build/extensions/create).
 
-This extension connects your agent to Threadify so tools can record steps, wait for permission before acting, and react to steps completed by other services.
+<Note>
+  Use Threadify when your agent participates in a workflow shared with other services. If you only need a person to approve a single tool call, [human approvals](/harnest/build/agent-tools/human-approvals) are simpler and need no external service.
+</Note>
 
-Use it when your agent participates in a workflow shared with other services. If you only need a person to approve a single tool call, [human approvals](/harnest/build/agent-tools/human-approvals) are simpler and need no external service.
+---
 
-## Install it
+## Package or wire it
 
-Install the extension from a local checkout of the extension directory:
+To reuse Threadify across multiple agents, scaffold a local extension and install it into each agent (for a single agent, place the hook and tool files directly inside `lifecycle/` and `tools/`):
 
 ```bash
-harnest extensions install ./official-extensions/threadify --project my-agent
+harnest extensions init threadify --output ./extensions --contribute tools --contribute lifecycle --capability lifecycle.session --capability lifecycle.tool
+harnest extensions install ./extensions/threadify --project my-agent
 harnest test my-agent
 ```
 
-Then configure your Threadify Engine URL and API key in the environment where the agent runs:
+Configure your Threadify Engine URL and API key in the runtime environment:
 
 ```bash
 export THREADIFY_ENGINE_URL=https://threadify.example.com
 export THREADIFY_API_KEY=your-key
 ```
+
+<Accordion title="Optional environment variables">
 
 | Optional variable | Default | Purpose |
 |---|---|---|
@@ -35,11 +39,15 @@ export THREADIFY_API_KEY=your-key
 | `THREADIFY_CONNECT_TIMEOUT` | `10` | Connection timeout in seconds |
 | `THREADIFY_DEBUG` | `false` | Enables verbose Threadify SDK logging |
 
+</Accordion>
+
+---
+
 ## Coordinate a refund step
 
 In a refund contract, the `processor` service may issue a refund only after payment verification and approval have succeeded. Always take the thread ID from your trusted order record rather than from model arguments, and pass a deterministic idempotency key to the payment system.
 
-```gherkin contracts/refund.feature
+```gherkin title="contracts/refund.feature"
 Feature: agent_refund
 Version: 1
 Description: Verify payment and get approval before each refund.
@@ -60,11 +68,223 @@ Rule: Issue refund
   And step "approval" must succeed before each invocation
 ```
 
+Forward allowlisted tool outcomes and submit contract steps from Go, Python, or TypeScript. Prompts, assistant replies, and raw tool arguments stay private (see [send business activity to Threadify](/harnest/runtime/telemetry/threadify)):
+
+<CodeGroup dropdown>
+
+```go lifecycle/threadify.go icon="golang"
+package lifecycle
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+var allowlistedTools = map[string]bool{
+	"lookup_order": true,
+	"issue_refund": true,
+}
+
+// init wires Threadify session and tool outcome hooks into the agent lifecycle.
+func init() {
+	harnest.Lifecycle.OnSessionCreated(func(ctx context.Context, req *harnest.SessionCreateHookRequest) error {
+		return emitThreadifyStep(ctx, req.SessionID, "session_created", "ok")
+	})
+
+	harnest.Lifecycle.AfterTool(func(ctx context.Context, tc *harnest.ToolHookContext) error {
+		// Forward outcomes only for explicitly allowlisted business tools.
+		if !allowlistedTools[tc.ToolName] {
+			return nil
+		}
+		return emitThreadifyStep(ctx, tc.SessionID, tc.ToolName, "succeeded")
+	})
+
+	harnest.Lifecycle.OnToolError(func(ctx context.Context, tc *harnest.ToolHookContext, _ error) error {
+		// Skip unlisted tools so internal errors never leak to business threads.
+		if !allowlistedTools[tc.ToolName] {
+			return nil
+		}
+		return emitThreadifyStep(ctx, tc.SessionID, tc.ToolName, "failed")
+	})
+}
+
+// emitThreadifyStep sends one sanitized business event to the Threadify Engine.
+func emitThreadifyStep(ctx context.Context, threadID, step, outcome string) error {
+	baseURL := os.Getenv("THREADIFY_ENGINE_URL")
+	// Skip export cleanly during local runs without Threadify configured.
+	if baseURL == "" {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]string{
+		"thread_id": threadID,
+		"step":      step,
+		"outcome":   outcome,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/steps", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("THREADIFY_API_KEY"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	// Surface unexpected rejections when recording contract steps.
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("threadify returned %s", resp.Status)
+	}
+	return nil
+}
+```
+
+```python lifecycle/threadify.py icon="python"
+"""Forward allowlisted business activity from Harnest hooks to Threadify."""
+
+import json
+import os
+import urllib.request
+from harnest.sdk import lifecycle
+
+ALLOWLISTED_TOOLS = {"lookup_order", "issue_refund"}
+
+
+def _emit_threadify_step(thread_id: str, step: str, outcome: str) -> None:
+    """Send one sanitized business step to the Threadify Engine."""
+    base_url = os.environ.get("THREADIFY_ENGINE_URL", "")
+    # Skip export cleanly when Threadify is not configured in local tests.
+    if not base_url:
+        return
+    body = json.dumps({"thread_id": thread_id, "step": step, "outcome": outcome}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/v1/steps",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {os.environ.get('THREADIFY_API_KEY', '')}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10):
+        pass
+
+
+@lifecycle.session_created
+def on_session_created(ctx, request):
+    """Record a new business thread when a customer session starts."""
+    _emit_threadify_step(request["session_id"], "session_created", "ok")
+    return {}
+
+
+@lifecycle.after_tool
+def on_tool_completed(ctx, request):
+    """Forward outcomes only for explicitly allowlisted business tools."""
+    tool_name = (request.get("payload") or {}).get("tool", "")
+    if tool_name in ALLOWLISTED_TOOLS:
+        _emit_threadify_step(request["session_id"], tool_name, "succeeded")
+    return {}
+
+
+@lifecycle.on_tool_error
+def on_tool_failed(ctx, request):
+    """Record failures for allowlisted business tools without sending arguments."""
+    tool_name = (request.get("payload") or {}).get("tool", "")
+    if tool_name in ALLOWLISTED_TOOLS:
+        _emit_threadify_step(request["session_id"], tool_name, "failed")
+    return {}
+```
+
+```ts lifecycle/threadify.ts icon="js"
+import { lifecycle, type Ctx } from "@harnest/sdk";
+
+const allowlistedTools = new Set(["lookup_order", "issue_refund"]);
+
+/** Send one sanitized business step to the Threadify Engine. */
+async function emitThreadifyStep(
+  ctx: Ctx,
+  threadId: string,
+  step: string,
+  outcome: string,
+): Promise<void> {
+  const baseUrl = process.env.THREADIFY_ENGINE_URL ?? "";
+  // Skip export cleanly when Threadify is not configured in local tests.
+  if (!baseUrl) {
+    return;
+  }
+  const resp = await fetch(`${baseUrl}/v1/steps`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.THREADIFY_API_KEY ?? ""}`,
+    },
+    body: JSON.stringify({ thread_id: threadId, step, outcome }),
+    signal: ctx.signal,
+  });
+  // Surface unexpected rejections when recording contract steps.
+  if (!resp.ok) {
+    throw new Error(`threadify returned ${resp.status}`);
+  }
+}
+
+lifecycle.sessionCreated({
+  name: "threadify_session_created",
+  /** Record a new business thread when a customer session starts. */
+  async run(ctx, request) {
+    await emitThreadifyStep(ctx, String(request.session_id ?? ""), "session_created", "ok");
+    return {};
+  },
+});
+
+lifecycle.afterTool({
+  name: "threadify_tool_completed",
+  /** Forward outcomes only for explicitly allowlisted business tools. */
+  async run(ctx, request) {
+    const payload = (request.payload ?? {}) as Record<string, unknown>;
+    const toolName = String(payload.tool ?? "");
+    if (allowlistedTools.has(toolName)) {
+      await emitThreadifyStep(ctx, String(request.session_id ?? ""), toolName, "succeeded");
+    }
+    return {};
+  },
+});
+
+lifecycle.onToolError({
+  name: "threadify_tool_failed",
+  /** Record failures for allowlisted business tools without sending arguments. */
+  async run(ctx, request) {
+    const payload = (request.payload ?? {}) as Record<string, unknown>;
+    const toolName = String(payload.tool ?? "");
+    if (allowlistedTools.has(toolName)) {
+      await emitThreadifyStep(ctx, String(request.session_id ?? ""), toolName, "failed");
+    }
+    return {};
+  },
+});
+```
+
+</CodeGroup>
+
 Use `wait_for` only for short waits measured in seconds. For approvals or external steps that can take hours, use [durable execution](/harnest/runtime/durable-execution).
+
+---
 
 ## React to steps from other services
 
 Write Threadify event handlers to be idempotent. Threadify redelivers notifications if a handler fails or the server restarts mid-flight, so pass the delivery's notification ID when recording follow-up steps to ignore duplicates safely.
+
+---
+
+## Next steps
 
 <CardGroup cols={2}>
   <Card title="Send business activity to Threadify" icon="chart-line" href="/harnest/runtime/telemetry/threadify">

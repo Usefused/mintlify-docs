@@ -1,83 +1,139 @@
 ---
-icon: "file-code"
 title: "Use an API with an OpenAPI document"
 sidebarTitle: "OpenAPI"
-description: "Turn the operations of a web API into tools, without writing each one."
+description: "Turn operations from a local OpenAPI 3.0 or 3.1 specification into agent tools without writing request code."
 ---
 
-Many web APIs have an OpenAPI document that describes every operation. Harnest can read it and give the agent one tool for each. You write no request code.
+Compile operations from a local OpenAPI 3.0 or 3.1 specification directly into agent tools with zero request glue code. Always narrow the surface with `allowTools` so the model picks reliably from a focused set of operations instead of hundreds of endpoints.
 
-Choose the operations, though. A large API has hundreds, and a model with hundreds of tools chooses badly. Five good ones beat the whole API.
+---
 
-## Example
+## Connect an OpenAPI spec with `mcp/<name>.yaml`
 
-<CodeGroup>
+Store the OpenAPI document inside your agent project (for example `./specs/crm.yaml`), then add a declarative connection file under `mcp/`:
 
-```python mcp/crm.py
-from harnest.mcp import MCPClient
-
-
-def client() -> MCPClient:
-    return MCPClient.from_openapi(
-        "https://crm.example.com/openapi.json",
-        headers={"X-API-Key": "${CRM_API_KEY}"},
-        tools=["get_customer", "list_orders"],
-        prefix="crm",
-    )
+```yaml mcp/crm.yaml
+transport: openapi               # compile tool schemas from OpenAPI and call HTTP directly
+openApiSpec: ./specs/crm.yaml    # local path (inside project) or inline JSON/YAML spec
+url: https://api.example.com/v1  # optional — defaults to servers[0].url in the spec
+headersEnv:                      # optional — expands ${ENV_VAR} placeholders at runtime
+  X-API-Key: "${CRM_API_KEY}"
+allowTools:                      # optional — operationIds to expose (omit for all; pair with denyTools to block writes)
+  - get_customer
+  - list_orders
+prefix: crm                      # optional — prepends crm_ (e.g. crm_get_customer) to avoid name collisions
 ```
 
-```bash Check it
-export CRM_API_KEY=your-key
-harnest mcp inspect crm
+---
+
+## Register an OpenAPI connection in code
+
+Folder projects in Go, Python, and TypeScript all discover `mcp/crm.yaml` above automatically. If you prefer code configuration—via `mcp/crm.go` in Go, or in `agent.py` / `agent.ts` for code-only or embedded apps without an `mcp/` folder:
+
+<CodeGroup dropdown>
+
+```go mcp/crm.go icon="golang"
+package mcp
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Crm exposes selected CRM OpenAPI operations as prefixed agent tools.
+var Crm = harnest.NewMCP(harnest.MCPConfig{
+	Transport:   "openapi",
+	OpenAPISpec: "./specs/crm.yaml",
+	URL:         "https://api.example.com/v1",
+	HeadersEnv:  map[string]string{"X-API-Key": "${CRM_API_KEY}"},
+	AllowTools:  []string{"get_customer", "list_orders"},
+	Prefix:      "crm",
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model, configure_app
+
+configure_app(
+    mcp_servers={
+        "crm": {
+            "transport": "openapi",
+            "openApiSpec": "./specs/crm.yaml",
+            "url": "https://api.example.com/v1",
+            "headersEnv": {"X-API-Key": "${CRM_API_KEY}"},
+            "allowTools": ["get_customer", "list_orders"],
+            "prefix": "crm",
+        }
+    }
+)
+
+root_agent = Agent(
+    "support",
+    instructions="Look up customer and order records.",
+    model=Model(),
+    mcp_servers=["crm"],
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, configureApp, model } from "@harnest/sdk";
+
+configureApp({
+  mcpServers: {
+    crm: {
+      transport: "openapi",
+      openApiSpec: "./specs/crm.yaml",
+      url: "https://api.example.com/v1",
+      headersEnv: { "X-API-Key": "${CRM_API_KEY}" },
+      allowTools: ["get_customer", "list_orders"],
+      prefix: "crm",
+    },
+  },
+});
+
+export default agent({
+  name: "support",
+  instructions: "Look up customer and order records.",
+  model: model(),
+  mcpServers: ["crm"],
+});
 ```
 
 </CodeGroup>
 
-- `tools` lists the operations you want, by their `operationId` in the document. Leave it out to get all of them, for example to look around.
-- `prefix` puts `crm_` in front of each name. This avoids a clash if two APIs have an operation called `search`.
-- `${CRM_API_KEY}` is replaced with the environment variable when the connection opens. The key goes only to the API.
+---
 
-`harnest mcp inspect crm` connects and lists the tools. Do this before you run the agent. If the names or descriptions are poor, the model will have trouble as well. Then write a [tool](/harnest/build/agent-tools/server-tools) by hand for the important operations.
+## Local files and inline specs only
 
-## Use a file instead of an address
+Harnest reads `openApiSpec` from disk (confined inside your project directory for relative paths) or directly as an inline JSON/YAML string. It does **not** fetch remote OpenAPI documents over HTTP at startup.
 
-With an address, the document is loaded each time the agent starts. If the API changes, your tools change too. For a fixed version, use a file:
+If your API hosts its spec at a URL, download it into your repository (for example `specs/crm.yaml`) before compiling or running the agent. Keeping the spec in version control also ensures upstream schema edits cannot unexpectedly change your agent's tools.
 
-```python mcp/crm.py
-import os
-from pathlib import Path
+---
 
-from harnest.mcp import MCPClient
+## Verify generated tools
 
-SPEC = os.environ.get("CRM_SPEC", str(Path(__file__).parent / "_specs" / "crm.yaml"))
+OpenAPI connections are compiled and loaded by the Harnest runtime rather than a remote JSON-RPC MCP server, so verify them with your project tests or by running the agent locally:
 
-
-def client() -> MCPClient:
-    return MCPClient.from_openapi(
-        SPEC,
-        base_url="https://api.example.com/v1",
-        headers={"Authorization": "Bearer ${CRM_API_TOKEN}"},
-        tools=["get_customer"],
-    )
+```bash
+export CRM_API_KEY=your-key
+harnest test .
+harnest serve .
 ```
 
-While you build, Harnest reads `mcp/_specs/crm.yaml`. Folders that start with `_` are not searched for clients.
+If generated descriptions or parameter schemas are too verbose or unclear for the model, write a hand-crafted [Agent Tool](/harnest/build/agent-tools) for those critical operations.
 
-[`harnest compile`](/harnest/build/compile) copies it too, as long as it is a `.yaml`, `.yml`, or `.json` file inside `mcp/`. To use another document on the server, set `CRM_SPEC` to its path.
+---
 
-`base_url` is the address of the API. You need it if the document has none, or one that is relative or contains variables.
+## Permissions, approvals, and programmatic calls
 
-For a document behind a login, download it first. Harnest sends your key only to the API, not to the address of the document.
+Write operations such as `delete_customer` become tools if they are not filtered out. All [MCP permissions and approvals](/harnest/build/mcp-client/permissions) work identically on OpenAPI connections—use `allowTools`, `denyTools`, `permission`, `toolPermissions`, `approval`, and `timeoutSeconds`. You can also invoke OpenAPI operations from your own tools via `ctx.MCP("crm").Call(...)` (Go) or `await ctx.mcp("crm").call(...)` (Python and TypeScript).
 
-## Be careful with operations that change things
-
-Operations such as `delete_customer` become tools as well. Leave them out of `tools`, or ask for [approval](/harnest/build/mcp-client/permissions). All options of [MCP clients](/harnest/build/mcp-client) work here: permissions, time limits, and calling a tool from code with `context.mcp("crm")`.
+---
 
 ## What is supported
 
-- OpenAPI 3.0 and 3.1, in JSON or YAML, up to 16 MiB. Swagger 2.0 and OpenAPI 3.2 are not.
-- One document for each file in `mcp/`. Add a second file for a second API.
-- If your document refers to other files, combine them into one first.
-- Harnest does not log in for you. It does not act on the security section of the document, so send the key in `headers`.
+- **Spec versions:** OpenAPI 3.0 and 3.1 in JSON or YAML.
+- **Operation mapping:** Uses `operationId` when present, or falls back to `<method>_<path>` (for example `get_customers_id`). Path and query parameters become top-level tool arguments; JSON request bodies are sent under the `body` argument.
+- **Single bundled document:** External file `$ref` links are not resolved automatically; bundle multi-file specs into one document first.
+- **Authentication:** Supply credentials through `headersEnv`. Harnest does not execute OpenAPI `securitySchemes` OAuth flows automatically.
+- **Response size:** Individual HTTP response bodies are read up to `4 MiB`, and HTTP status codes `400+` are returned to the turn loop as tool errors.
 
-A mistake in the document appears when the agent connects, not when you compile. If the API already has an MCP server, [connect to that](/harnest/build/mcp-client) instead.
+If the upstream service already publishes a native MCP server, [connect to it directly](/harnest/build/mcp-client) instead.

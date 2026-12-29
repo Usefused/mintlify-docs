@@ -1,43 +1,67 @@
 ---
-icon: "user-check"
 title: "Human in the loop"
 sidebarTitle: "Overview"
 description: "Pause an agent until a person approves, answers, or supplies something."
 ---
 
-Some steps should not be left to a model. Before an agent refunds money, deletes a record, or uses a password, a person should be involved. Harnest lets you pause the agent at that exact point. The person responds in your app, and the agent continues where it stopped.
+Before an agent refunds money, deletes a record, runs a browser action, or uses a personal token, Harnest can pause the turn at that exact tool call. Your app collects the person's decision or input and sends it back so the agent resumes right where it stopped.
 
-There are three ways to involve someone:
-
-| You need | Use | The agent waits for |
-|---|---|---|
-| Permission to do something | [Human approval](/harnest/build/agent-tools/human-approvals) | Approve or deny |
-| Something only the user's device can do | [Client tool](/harnest/build/agent-tools/client-tools) | A result from the app |
-| A secret, such as a password | [Private input](/harnest/build/agent-tools/private-input) | A form, hidden from the model |
-
-## How a pause works
-
-1. The agent calls a tool that needs a person.
-2. Harnest stops before the protected code runs. The response has the status `requires_action` and an ID.
-3. Your app shows the question and sends the answer back with that ID.
-4. Harnest checks that the same user is answering, then continues the run.
-
-An approval works once and only for the exact call it was shown for. If the arguments change, Harnest asks again.
+---
 
 ## Ask before a refund
 
-<CodeGroup>
+Declare an approval prompt directly on the tool in Go, Python, or TypeScript:
 
-```python tools/refund_order.py
-from harnest.agent import tool
-from harnest.agent.approval import require_human_approval
+<CodeGroup dropdown>
 
-@tool
-@require_human_approval(message="Refund order {order_id}?")
-async def refund_order(order_id: str) -> dict:
-    """Refund an order in full when the customer asks for their money back."""
+```go tools/refund_order.go icon="golang"
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// RefundOrderInput identifies the order to refund.
+type RefundOrderInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier to refund in full."`
+}
+
+// RefundOrder refunds an order in full when the customer asks for their money back.
+var RefundOrder = harnest.NewTool(func(_ *harnest.Ctx, in RefundOrderInput) (any, error) {
+	return map[string]any{"order_id": in.OrderID, "refunded": true}, nil
+}).Approval("Refund order {order_id}?")
+```
+
+```python tools/refund_order.py icon="python"
+from harnest.sdk import tool
+
+
+@tool(
+    description="Refund an order in full when the customer asks for their money back.",
+    approval="Refund order {order_id}?",
+)
+async def refund_order(order_id: str) -> dict[str, object]:
+    """Refund the specified order after a reviewer approves."""
     return {"order_id": order_id, "refunded": True}
 ```
+
+```ts tools/refund_order.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Refund an order in full when the customer asks for their money back.",
+  input: { order_id: s.string("Order identifier to refund in full.") },
+  approval: "Refund order {order_id}?",
+  // Return refund confirmation once a reviewer approves the call.
+  async run(_ctx, { order_id }) {
+    return { order_id, refunded: true };
+  },
+});
+```
+
+</CodeGroup>
+
+When a user asks for a refund, Harnest pauses the run until your app submits the reviewer's decision:
+
+<CodeGroup>
 
 ```bash 1. Ask the agent
 curl -sS http://127.0.0.1:1907/responses \
@@ -80,11 +104,34 @@ curl -sS http://127.0.0.1:1907/approvals/APPROVAL_ID \
 
 </CodeGroup>
 
-The [local playground](/harnest/runtime/serving) shows approve and deny buttons for you, so you can try this without writing a client.
+The [local playground](/harnest/runtime/serving) shows approve and deny buttons automatically, so you can try this flow without writing a client.
+
+---
+
+## How a pause works
+
+1. The agent calls a tool that requires human involvement.
+2. Harnest stops before the protected code runs and returns `status: "requires_action"` with a continuation ID.
+3. Your app renders the prompt and submits the user's response with that ID.
+4. Harnest verifies that the same user is responding and resumes the run.
+
+An approval applies once and binds to the exact tool arguments. If the model retries with different arguments, Harnest asks again.
+
+Pick the mechanism that matches what the person needs to supply:
+
+| You need | Use | The agent waits for |
+|---|---|---|
+| Permission to do something | [Human approval](/harnest/build/agent-tools/human-approvals) | Approve or deny |
+| Something only the user's device can do | [Client tool](/harnest/build/agent-tools/client-tools) | A result from the app |
+| A secret, such as a password | [Private input](/harnest/build/agent-tools/private-input) | A form, hidden from the model |
+
+---
 
 ## Plan for slow answers
 
-A person may answer in a minute or the next day. By default the waiting run lives in the server's memory, so a restart loses it. Use a [durable agent](/harnest/runtime/durable-execution) with persistent storage when answers can take longer than your server stays up. Private input is the exception: it is never saved, so it always needs the original process.
+An approval remains actionable until it expires. Configure persistent session and durability stores if people need to answer after a server restart. [Recover an approval after a restart](/harnest/runtime/durable-execution#recover-an-approval-after-a-restart)
+
+---
 
 ## Next steps
 

@@ -1,40 +1,146 @@
 ---
-icon: "code-branch"
 title: "SubAgent routing behavior"
 sidebarTitle: "Routing behavior"
 description: "Choose between model-delegated SubAgents and deterministic graph routing."
 ---
 
-Harnest runs SubAgents on its native Go turn-loop runtime in two ways:
+Harnest supports two ways to route work to specialists on its native Go runtime: **model-led delegation** (the root agent decides when to hand off based on each specialist's description) and **deterministic graph routing** (your code or a typed classifier dictates every transition edge). Start with model-led delegation for open-ended chat, or switch to a graph when every request must follow a guaranteed path.
 
-| Pattern | Who chooses the SubAgent | When to use it |
-|---|---|---|
-| `Subagents` on `harnest.NewAgent` (or `subagents/` folder) | The main agent delegates using each SubAgent's `Description` | Open-ended conversations where the model should pick the right specialist |
-| `harnest.NewGraph` with SubAgent nodes and `harnest.Edge` routes | Your code or a typed decision | Predictable workflows with fixed routing rules |
+---
+
+## Model-led delegation
+
+Place each specialist in its own folder under `subagents/` (`harnest add subagent billing` and `harnest add subagent general`) when you want the root agent's model to decide when to delegate. Harnest discovers and attaches every `subagents/<name>/` folder automatically:
+
+<CodeGroup>
+
+```text Project layout
+support/
+├── config.yaml
+├── instructions.md               # Tells the root agent when to delegate
+└── subagents/
+    ├── billing/
+    │   ├── instructions.md       # Billing specialist prompt
+    │   └── tools/                # Optional private billing tools
+    └── general/
+        └── instructions.md       # General support prompt
+```
+
+```markdown subagents/billing/instructions.md
+You handle questions about invoices and refunds.
+Always state the amount and currency clearly.
+```
+
+```markdown subagents/general/instructions.md
+Answer general questions about the shop briefly and clearly.
+```
+
+</CodeGroup>
+
+If you also want explicit code-level descriptions, models, or loop limits for those `subagents/` specialists in a code-first root, reference their `instructions.md` files from `agent.go`, `agent.py`, or `agent.ts`:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+var billing = harnest.NewAgent(harnest.AgentConfig{
+	Name:            "billing",
+	Model:           harnest.FromOpenAIEnvironment(),
+	Description:     "Answers questions about invoices and refunds.",
+	InstructionFile: "subagents/billing/instructions.md",
+})
+
+var general = harnest.NewAgent(harnest.AgentConfig{
+	Name:            "general",
+	Model:           harnest.FromOpenAIEnvironment(),
+	Description:     "Answers general questions about the shop.",
+	InstructionFile: "subagents/general/instructions.md",
+})
+
+// RootAgent lets the model delegate to billing or general based on each specialist's description.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:            "support",
+	Model:           harnest.FromOpenAIEnvironment(),
+	InstructionFile: "instructions.md",
+	Subagents:       []*harnest.Agent{billing, general},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent
+
+billing = Agent(
+    "billing",
+    description="Answers questions about invoices and refunds.",
+    instruction_file="subagents/billing/instructions.md",
+)
+
+general = Agent(
+    "general",
+    description="Answers general questions about the shop.",
+    instruction_file="subagents/general/instructions.md",
+)
+
+root_agent = Agent(
+    "support",
+    instruction_file="instructions.md",
+    subagents=[billing, general],
+)
+```
+
+```ts agent.ts icon="js"
+import { agent } from "@harnest/sdk";
+
+const billing = agent({
+  name: "billing",
+  description: "Answers questions about invoices and refunds.",
+  instructionFile: "subagents/billing/instructions.md",
+});
+
+const general = agent({
+  name: "general",
+  description: "Answers general questions about the shop.",
+  instructionFile: "subagents/general/instructions.md",
+});
+
+export default agent({
+  name: "support",
+  instructionFile: "instructions.md",
+  subagents: [billing, general],
+});
+```
+
+</CodeGroup>
+
+---
 
 ## Deterministic routing with a graph
 
-```go agent.go
-billing := harnest.SubAgent(harnest.AgentConfig{
-	Name:        "billing",
+Use an explicit graph in your root `agent.go`, `agent.py`, or `agent.ts` when every request must pass through a classifier step and follow fixed edges to your `subagents/billing/` and `subagents/general/` specialists:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+var classifier = harnest.NewAgent(harnest.AgentConfig{
+	Name:        "support",
 	Model:       harnest.FromOpenAIEnvironment(),
-	Description: "Answers questions about invoices and refunds.",
-	Instruction: "You handle questions about money. Always state the currency.",
+	Instruction: "Respond with route 'billing' for invoice or refund questions, or 'general' otherwise.",
 })
 
-general := harnest.SubAgent(harnest.AgentConfig{
-	Name:        "general",
-	Model:       harnest.FromOpenAIEnvironment(),
-	Description: "Answers general questions about the shop.",
-	Instruction: "Answer briefly and clearly.",
-})
-
-root := harnest.NewGraph(harnest.GraphConfig{
+// RootAgent executes the classifier first and follows the selected route edge to subagents/.
+var RootAgent = harnest.NewGraph(harnest.GraphConfig{
 	Name: "support",
 	Nodes: map[string]any{
-		"classifier": classifierAgent,
-		"billing":    billing,
-		"general":    general,
+		"classifier": classifier,
+		"billing":    "billing", // references subagents/billing/
+		"general":    "general", // references subagents/general/
 	},
 	Edges: []harnest.GraphEdge{
 		harnest.Edge(harnest.START, "classifier"),
@@ -46,10 +152,61 @@ root := harnest.NewGraph(harnest.GraphConfig{
 })
 ```
 
+```python agent.py icon="python"
+from harnest.sdk import Agent, END, Graph, START
+
+classifier = Agent(
+    "support",
+    instructions="Respond with route 'billing' for invoice or refund questions, or 'general' otherwise.",
+)
+
+root_agent = (
+    Graph("support")
+    .add_agent("classifier", classifier)
+    .add_agent("billing", "billing")  # references subagents/billing/
+    .add_agent("general", "general")  # references subagents/general/
+    .add_edge(START, "classifier")
+    .add_edge("classifier", "billing", route="billing")
+    .add_edge("classifier", "general", route="general")
+    .add_edge("billing", END)
+    .add_edge("general", END)
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, END, graph, START } from "@harnest/sdk";
+
+const classifier = agent({
+  name: "support",
+  instructions: "Respond with route 'billing' for invoice or refund questions, or 'general' otherwise.",
+});
+
+export default graph({ name: "support" })
+  .addAgent("classifier", classifier)
+  .addAgent("billing", "billing")  // references subagents/billing/
+  .addAgent("general", "general")  // references subagents/general/
+  .addEdge(START, "classifier")
+  .addEdge("classifier", "billing", "billing")
+  .addEdge("classifier", "general", "general")
+  .addEdge("billing", END)
+  .addEdge("general", END);
+```
+
+</CodeGroup>
+
 To classify deterministically with fixed allowed labels, combine graph routing with [typed decisions](/harnest/build/models-and-libraries/typed-decisions).
+
+### Choosing between the two
+
+| Pattern | Who chooses the SubAgent | When to use it |
+|---|---|---|
+| `Subagents` on `harnest.NewAgent`, `subagents` on `Agent` / `agent()`, or `subagents/` folders | The main agent delegates using each SubAgent's description | Open-ended conversations where the model should pick the right specialist |
+| `harnest.NewGraph`, `Graph`, or `graph()` with SubAgent nodes and routed edges | Your code or a typed decision | Predictable workflows with fixed routing rules |
+
+---
 
 ## Using existing Python ADK or LangGraph apps
 
 If you already maintain a Python ADK or LangGraph agent outside Harnest, see [ADK and LangGraph governance](/harnest/runtime/adk-and-langgraph) for in-app governance (`harnest.adk.govern` and `harnest.langgraph.govern`).
 
-See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SubAgent`, `NewRemoteAgent`, and `NewGraph`.
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node and TypeScript SDK reference](/harnest/reference/api/node-sdk) for full SubAgent and graph APIs.

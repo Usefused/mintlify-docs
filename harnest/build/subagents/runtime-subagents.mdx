@@ -1,139 +1,261 @@
 ---
-icon: "bolt"
 title: "Start a SubAgent from code"
 sidebarTitle: "Start one from code"
-description: "Create a specialist during a request, use it, and throw it away."
+description: "Invoke a declared child SubAgent imperatively from inside a tool during a turn."
 ---
 
-The SubAgents in `subagents/` are fixed when you deploy. Sometimes you only know during a request what you need. The user lists four topics, and you want a researcher for each. Or the instructions depend on the customer's country.
+Invoke a declared child SubAgent directly from inside a tool when your code—not the model—should decide when, how often, and with what dynamic input a specialist runs. Your tool opens a turn-local handle to an attached child SubAgent (`subagents/` or `Subagents` / `subagents`), executes isolated runs, and closes the handle.
 
-With `SubAgent`, your own code starts an agent, talks to it, and closes it. The model does not decide any of this.
+---
 
-## Example
+## Declare and invoke a child SubAgent
 
-<CodeGroup>
+First declare the child SubAgent (for example, `subagents/researcher/instructions.md` or in `agent.go` / `agent.py` / `agent.ts`):
 
-```python tools/research.py
-from harnest.agent import Agent, SubAgent, tool
-from harnest.lib import search
-from harnest.model import LiteLLMModel
-
-
-@tool
-async def research(topic: str) -> str:
-    """Research a topic and summarize it."""
-    async with SubAgent(
-        Agent(
-            name="researcher",
-            model=LiteLLMModel.from_openai_environment(),
-            instruction=f"You research {topic}. Name your sources.",
-            tools=[search.search_web],
-        )
-    ) as researcher:
-        await researcher.run("Find three good sources.")
-        summary = await researcher.run("Summarize them in five sentences.")
-    return summary.output_text
+```markdown subagents/researcher/instructions.md
+You research the requested topic concisely.
+Cite three concrete sources and return a five-sentence summary.
 ```
 
-```python lib/search.py
-from harnest.agent import tool
+Then start and run `researcher` from inside a tool using `ctx.StartSubagent` / `ctx.StartSubagentWithTimeout` (Go), `await ctx.start_subagent` (Python), or `await ctx.startSubagent` (TypeScript):
+
+<CodeGroup dropdown>
+
+```go tools/research.go icon="golang"
+package tools
+
+import (
+	"fmt"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// ResearchInput supplies the topic to delegate to the researcher SubAgent.
+type ResearchInput struct {
+	Topic string `json:"topic" desc:"Topic to research and summarize."`
+}
+
+// Research starts the declared researcher SubAgent with a 60-second per-call timeout.
+var Research = harnest.NewTool(func(ctx *harnest.Ctx, in ResearchInput) (any, error) {
+	child, err := ctx.StartSubagentWithTimeout("researcher", 60)
+	// Return early if the parent agent has not declared researcher or depth limit was reached.
+	if err != nil {
+		return nil, err
+	}
+	defer child.Close()
+
+	res, err := child.Run(fmt.Sprintf("Research %s and summarize it in five sentences.", in.Topic), nil)
+	if err != nil {
+		return nil, err
+	}
+	// Verify the child turn finished before reading its text output.
+	if res["status"] != "done" {
+		return nil, fmt.Errorf("researcher finished with status %v", res["status"])
+	}
+	return res["text"], nil
+})
+```
+
+```python tools/research.py icon="python"
+from harnest.sdk import UnitContext, tool
 
 
-@tool
-def search_web(query: str) -> str:
-    """Search the web."""
-    return f"Results for {query}"
+@tool(description="Research a topic and summarize it.")
+async def research(ctx: UnitContext, topic: str) -> str:
+    """Delegate topic research to the declared researcher SubAgent."""
+    child = await ctx.start_subagent("researcher", timeout_seconds=60)
+    try:
+        result = await child.run(f"Research {topic} and summarize it in five sentences.")
+        # Require a completed child turn before returning text to the parent model.
+        if result.get("status") != "done":
+            raise RuntimeError(f"researcher finished with status {result.get('status')}")
+        return str(result.get("text", ""))
+    finally:
+        await child.close()
+```
+
+```ts tools/research.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Research a topic and summarize it.",
+  input: { topic: s.string("Topic to research and summarize.") },
+  // Open a turn-local handle to the declared researcher SubAgent and always close it.
+  async run(ctx, { topic }) {
+    const child = await ctx.startSubagent("researcher", 60);
+    try {
+      const result = await child.run(`Research ${topic} and summarize it in five sentences.`);
+      // Require a completed child turn before returning text to the parent model.
+      if (result.status !== "done") {
+        throw new Error(`researcher finished with status ${result.status}`);
+      }
+      return result.text ?? "";
+    } finally {
+      await child.close();
+    }
+  },
+});
 ```
 
 </CodeGroup>
 
-The two calls to `run` are one conversation: the researcher remembers the sources. The user sees only what your tool returns.
+Each call to `Run` / `run` executes in its own isolated child session bound to the parent turn. Include the full prompt (and optional initial `state` map) that the specialist needs for that call, and always close the handle when finished. The end user sees only what your tool returns to the main agent.
 
-`async with` closes the SubAgent at the end. If you use `await SubAgent(...).start()` and `close()` yourself, and forget `close()`, Harnest closes it when the tool is finished.
+---
 
-## What it can do
+## What the child inherits
 
-It has only what you give it. The main agent's tools, skills, and MCP servers are not passed on.
-
-| | |
+| Capability | Behavior |
 |---|---|
-| Model, instructions, tools, MCP clients | Only what is in its `Agent(...)` |
-| User, permissions, credentials | The same as in the request |
-| Your [hooks](/harnest/runtime/lifecycle) for models and tools | They apply |
+| Model, instructions, tools, MCP servers, skills, schemas, sandboxes | Defined by the declared child SubAgent |
+| Authenticated user, permissions, credentials | Inherited from the parent turn |
+| [Lifecycle hooks](/harnest/runtime/lifecycle) and output policy | Inherited from the parent runtime (parent hooks run before child hooks) |
 
-`search_web` is in `lib/`, not in `tools/`. In `tools/`, the main agent would have it as well. Import the module, as above, and not the tool itself: a file in `tools/` may contain only one tool, and an imported one counts.
+---
 
-## Several at once
+## Run several children concurrently
 
-```python tools/compare.py
+A single child handle executes one `Run` or `Resume` call at a time. To fan out across multiple inputs in parallel, open a separate handle per item and cap the batch size because each child makes model calls:
+
+<CodeGroup dropdown>
+
+```go tools/compare.go icon="golang"
+package tools
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// CompareInput lists the product names to evaluate in parallel.
+type CompareInput struct {
+	Products []string `json:"products" desc:"Up to five products to compare."`
+}
+
+// describeProduct runs one isolated reviewer SubAgent handle for a single product.
+func describeProduct(ctx *harnest.Ctx, product string) (string, error) {
+	child, err := ctx.StartSubagentWithTimeout("reviewer", 60)
+	// Return early if the reviewer handle could not be opened.
+	if err != nil {
+		return "", err
+	}
+	defer child.Close()
+
+	res, err := child.Run(fmt.Sprintf("Describe %s in two sentences.", product), nil)
+	// Propagate child execution failures to the caller fan-out.
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprint(res["text"]), nil
+}
+
+// Compare runs up to five reviewer SubAgent calls concurrently and joins their summaries.
+var Compare = harnest.NewTool(func(ctx *harnest.Ctx, in CompareInput) (any, error) {
+	items := in.Products
+	// Bound fan-out so one tool call cannot trigger unbounded model spend.
+	if len(items) > 5 {
+		items = items[:5]
+	}
+	results := make([]string, len(items))
+	errs := make([]error, len(items))
+	var wg sync.WaitGroup
+	for i, product := range items {
+		wg.Add(1)
+		go func(idx int, name string) {
+			defer wg.Done()
+			results[idx], errs[idx] = describeProduct(ctx, name)
+		}(i, product)
+	}
+	wg.Wait()
+	// Surface the first child error if any branch failed.
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return strings.Join(results, "\n"), nil
+})
+```
+
+```python tools/compare.py icon="python"
 import asyncio
 
-from harnest.agent import Agent, SubAgent, tool
-from harnest.model import LiteLLMModel
+from harnest.sdk import UnitContext, tool
 
 
-async def describe(product: str) -> str:
-    async with SubAgent(
-        Agent(
-            name="reviewer",
-            model=LiteLLMModel.from_openai_environment(),
-            instruction="Describe the product in two sentences.",
-        )
-    ) as reviewer:
-        return (await reviewer.run(product)).output_text
+async def describe_product(ctx: UnitContext, product: str) -> str:
+    """Run one isolated reviewer SubAgent handle for a single product."""
+    child = await ctx.start_subagent("reviewer", timeout_seconds=60)
+    try:
+        result = await child.run(f"Describe {product} in two sentences.")
+        return str(result.get("text", ""))
+    finally:
+        await child.close()
 
 
-@tool
-async def compare(products: list[str]) -> str:
-    """Compare up to five products."""
-    descriptions = await asyncio.gather(*(describe(item) for item in products[:5]))
+@tool(description="Compare up to five products.")
+async def compare(ctx: UnitContext, products: list[str]) -> str:
+    """Fan out across up to five declared reviewer handles in parallel."""
+    # Bound fan-out so one tool call cannot trigger unbounded model spend.
+    descriptions = await asyncio.gather(*(describe_product(ctx, item) for item in products[:5]))
     return "\n".join(descriptions)
 ```
 
-Set a limit, as here. Each SubAgent makes model calls that you pay for.
+```ts tools/compare.ts icon="js"
+import { s, tool, type Ctx } from "@harnest/sdk";
 
-## Ask the user something
+/** Run one isolated reviewer SubAgent handle for a single product. */
+async function describeProduct(ctx: Ctx, product: string): Promise<string> {
+  const child = await ctx.startSubagent("reviewer", 60);
+  try {
+    const result = await child.run(`Describe ${product} in two sentences.`);
+    return result.text ?? "";
+  } finally {
+    await child.close();
+  }
+}
 
-A SubAgent can use tools that need [approval](/harnest/build/agent-tools/human-approvals) or run in the [browser](/harnest/build/agent-tools/client-tools). The question appears in the user's normal conversation, and `run` continues after the answer. The time that the user takes counts towards the SubAgent's time limit, so raise it.
-
-In a [background task](/harnest/build/queued-tasks), nobody can answer, so the SubAgent fails with an error (see the [API overview](/harnest/reference/api/overview)).
-
-## Survive a restart
-
-If the research takes 20 minutes, a restart in the middle is expensive. Use `durable.Agent` in place of `Agent`, with [persistent storage](/harnest/runtime/durable-execution#enable-restart-recovery), and make the tool `@durable.tool`:
-
-```python tools/research.py
-from harnest import durable
-from harnest.agent import SubAgent
-from harnest.lib import search
-from harnest.model import LiteLLMModel
-
-
-@durable.tool
-async def research(topic: str) -> str:
-    """Research a topic and summarize it."""
-    researcher = durable.Agent(
-        name="researcher",
-        model=LiteLLMModel("openai/your-model", temperature=0.2),
-        instruction=f"You research {topic}. Name your sources.",
-        tools=[search.search_web],
-    )
-    async with SubAgent(researcher) as helper:
-        return (await helper.run("Summarize three good sources.")).output_text
+export default tool({
+  description: "Compare up to five products.",
+  input: { products: s.array(s.string(), "Up to five products to compare.") },
+  // Bound fan-out to five items so one tool call cannot trigger unbounded model spend.
+  async run(ctx, { products }) {
+    const descriptions = await Promise.all(
+      products.slice(0, 5).map((item) => describeProduct(ctx, item)),
+    );
+    return descriptions.join("\n");
+  },
+});
 ```
 
-Harnest saves the description of the agent so that it can build it again. This works only if everything in it can be saved: a model with a name and simple settings, and tools that are imported at the top of the file. A function made inside the tool, or an MCP client, cannot be saved, and `start` raises an error.
+</CodeGroup>
+
+---
+
+## Handle pauses and approvals
+
+If a child SubAgent pauses for [human approval](/harnest/build/agent-tools/human-approvals) or a [client tool](/harnest/build/agent-tools/client-tools), `Run` / `run` returns `status: "suspend"` with continuation metadata in `suspend`. Continue that specific wait on the same handle using `child.Resume(payload, state)` (Go), `await child.resume(payload, state)` (Python), or `await child.resume(payload, state)` (TypeScript). Harnest tracks the child's isolated session internally, so you never pass a session ID when resuming.
+
+---
 
 ## Limits
 
-| | |
+Runtime SubAgents execute inside active agent turns, target only direct declared children, and enforce nesting depth and per-handle concurrency bounds.
+
+<Accordion title="Runtime SubAgent limits and defaults">
+
+| Constraint | Behavior |
 |---|---|
-| Where | Async tools, tasks, schedules, and other code during a request |
-| Time | 300 seconds for each `run`. Change it with `request_timeout` |
-| Levels | A SubAgent can start another one, up to 3 deep |
-| `instruction` | Required. There is no `instructions.md` |
-| `input_schema`, `output_schema`, `sandboxes` | Not supported. It works with text |
+| Where | Tools and hooks executing inside an active agent turn (`subagent requires an active agent turn` outside an active turn, such as in a standalone background task) |
+| Target | Must be a direct declared child SubAgent (or remote A2A agent) attached to the calling agent; undeclared siblings or parents are rejected |
+| Timeout | Default `0` inherits the parent context deadline; pass a positive timeout in seconds (`StartSubagentWithTimeout`, `timeout_seconds`, or `timeoutSeconds`) to bound each child call independently |
+| Depth | Up to `3` nested levels (`MaxSubagentDepth = 3`) |
+| Child capabilities | Declared child SubAgents support `instructions.md`, `InputSchema` / `input_schema` / `inputSchema`, `OutputSchema` / `output_schema` / `outputSchema`, tools, MCP servers, skills, and `Sandboxes` / `sandboxes` |
+| Concurrency per handle | One active `Run` or `Resume` per handle (`subagent busy` on overlapping calls); open separate handles to run children in parallel |
 
-An MCP client with its own lifecycle hooks cannot be shared between agents. Make a new one for each SubAgent.
+</Accordion>
 
-See the [Go SDK reference](/harnest/reference/api/go-sdk) (`SubAgent`, `NewRemoteAgent`) and [API overview](/harnest/reference/api/overview) for options and errors.
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node and TypeScript SDK reference](/harnest/reference/api/node-sdk) for the full `ChildAgent` and `Ctx` / `UnitContext` signatures.

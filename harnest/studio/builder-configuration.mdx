@@ -1,57 +1,87 @@
 ---
-icon: "sliders"
 title: "Choose the assistant's model"
 sidebarTitle: "Choose the assistant's model"
-description: "Set the model that Studio uses to write agents, including one behind a company gateway."
+description: "Configure the coding model that Studio uses in Build agent, including OpenAI, Anthropic, Gemini, Ollama, and company gateways."
 ---
 
-There are two models in play when you use Studio. One runs **your agent**, and you set it in the agent's own files. The other runs **Studio's assistant**, which writes those files. This page is about the second one.
+Studio uses two separate models: your agent's own runtime model (configured in `config.yaml` or code) and the coding model powering **Build agent** to propose source changes. Configure a strong coding model here for **Build agent**, even if the agent you are building runs on a smaller model.
 
-Choose a strong coding model for the assistant, even if your agent uses a small one.
+---
 
 ## Set it before you start Studio
 
+Export `HARNEST_BUILDER_MODEL` with a provider prefix and your API key before launching Studio:
+
 ```bash
-export HARNEST_BUILDER_MODEL=anthropic/claude-sonnet-5-5
+export HARNEST_BUILDER_MODEL=openai/gpt-5
 export HARNEST_BUILDER_API_KEY=your-key
 harnest studio
 ```
 
-Studio accepts any OpenAI-compatible model endpoint. If `OPENAI_MODEL` and `OPENAI_API_KEY` are already set in your environment, Studio can reuse them when the `HARNEST_BUILDER_*` variables are unset. Your API key stays inside the Go Studio server and never reaches the browser.
+If `HARNEST_BUILDER_MODEL` is unset and no trusted Pack configures a builder model, Studio falls back to `OPENAI_MODEL` (along with `OPENAI_API_KEY` and `OPENAI_BASE_URL`). Your API key stays inside the local Go Studio server and is never sent to the browser. Studio reads environment variables at startup—restart Studio after changing them.
+
+<Accordion title="All builder environment variables">
 
 | Variable | What it does | Default |
-|---|---|---|
-| `HARNEST_BUILDER_MODEL` | The model, as `provider/model` | None |
-| `HARNEST_BUILDER_API_KEY` | The key, if it is not in the provider's normal variable | None |
-| `HARNEST_BUILDER_API_BASE` | Another address for the model service | The provider's address |
-| `HARNEST_BUILDER_CA_BUNDLE` | A file with your company's certificates | None |
-| `HARNEST_BUILDER_TIMEOUT_SECONDS` | How long one model call may take | `120` |
-| `HARNEST_BUILDER_MAX_TOKENS` | The longest answer, in tokens | `12000` |
+| --- | --- | --- |
+| `HARNEST_BUILDER_MODEL` | Assistant model as `provider/model` | None (falls back to Pack `builder.model`, then `OPENAI_MODEL`) |
+| `HARNEST_BUILDER_API_KEY` | Explicit API key (overrides provider variables and Pack `api_key_env`) | None |
+| `HARNEST_BUILDER_API_BASE` | Custom HTTP/HTTPS model endpoint (no credentials, query string, or fragment) | Provider default |
+| `HARNEST_BUILDER_CA_BUNDLE` | Path to a PEM certificate file for company CAs (no private keys) | None |
+| `HARNEST_BUILDER_TIMEOUT_SECONDS` | Per-model-call timeout in seconds (`1`–`1800`) | `120` |
+| `HARNEST_BUILDER_MAX_TOKENS` | Maximum output tokens per model call (`1`–`131072`) | `12000` |
 
-Studio reads these when it starts. Restart it after a change.
+</Accordion>
+
+---
+
+## Supported providers
+
+Prefix `HARNEST_BUILDER_MODEL` with one of the supported providers below:
+
+| Prefix | Provider API | Standard API key variable (if `HARNEST_BUILDER_API_KEY` is unset) | Default endpoint |
+| --- | --- | --- | --- |
+| `openai/<model>` | OpenAI Chat Completions | `OPENAI_API_KEY` | `https://api.openai.com/v1` (or `OPENAI_BASE_URL`) |
+| `anthropic/<model>` | Anthropic Messages | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` |
+| `gemini/<model>` | Gemini API | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `https://generativelanguage.googleapis.com` |
+| `ollama/<model>` | Local Ollama (OpenAI-compatible) | None required | `http://127.0.0.1:11434/v1` |
+
+If you omit the provider prefix and do not set `HARNEST_BUILDER_API_BASE`, Studio routes `claude-*` models to Anthropic, `gemini-*` models to Gemini, and all other model names to OpenAI. When `HARNEST_BUILDER_API_BASE` is set, Studio uses the OpenAI Chat Completions protocol against that endpoint.
+
+---
 
 ## Use a company gateway
 
-If your company has its own address for models, set it as the base address. Many gateways speak the OpenAI format, so start the model name with `openai/`:
+Point `HARNEST_BUILDER_API_BASE` at your internal OpenAI-compatible gateway, and prefix the model name with `openai/`:
 
 ```bash
 export HARNEST_BUILDER_MODEL=openai/company-coding-model
 export HARNEST_BUILDER_API_BASE=https://ai.acme.example/v1
+export HARNEST_BUILDER_API_KEY=your-gateway-key
 export HARNEST_BUILDER_CA_BUNDLE=/etc/ssl/acme-ca.pem
 harnest studio
 ```
 
-Set `HARNEST_BUILDER_CA_BUNDLE` only if the assistant fails with a certificate error. That happens when the gateway uses a certificate that your company issued itself. The file must be in PEM format. Certificates are still checked, and the file cannot hold a client certificate or a private key.
+If your gateway does not require an API key, omit `HARNEST_BUILDER_API_KEY`. Set `HARNEST_BUILDER_CA_BUNDLE` only when the gateway presents a certificate signed by an internal CA that your system does not already trust. The file must contain PEM certificates only (never a private key or client certificate), and TLS certificate verification remains enabled.
 
-## If requests time out or stop halfway
+---
 
-Click **Configure** under the assistant. You can change the time limit, up to 1800 seconds, and the longest answer, up to 131072 tokens. Your provider may allow less.
+## Adjust timeouts and token budgets in Studio
 
-- **The request times out:** raise the time limit. It applies to each model call, and one request can need several.
-- **The proposal is cut off:** raise the token limit, or ask for a smaller change.
+Click **Configure** below the **MODEL** input in **Build agent** to open **Connect your model**:
 
-What you choose here is saved in this browser and wins over the variables.
+- **Model timeout (seconds)**: `1`–`1800` seconds per provider call (one proposal can take several calls when reading files or correcting syntax).
+- **Maximum output tokens**: `1`–`131072` tokens per call (subject to your provider's own ceiling).
 
-## Set it for a whole team
+Click **Save** to store these limits in your browser. Settings resolve in this order:
 
-Put the settings in your company [pack](/harnest/studio/packs#set-up-the-assistant), so nobody has to set variables. The pack holds the *name* of the variable with the key, never the key itself.
+1. Browser **MODEL** input and **Configure** limits
+2. `HARNEST_BUILDER_*` environment variables
+3. Trusted Pack `builder` defaults in `studio/studio.yaml`
+4. Standard provider environment variables (`OPENAI_MODEL`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`)
+
+---
+
+## Set defaults for a whole team
+
+Put shared settings under `builder` in your Pack agent's `studio/studio.yaml` so engineers do not have to copy endpoints or CA bundles by hand. Use `api_key_env` to name the environment variable each engineer sets locally—never put an API key in `studio.yaml`. See [set up the assistant for your team](/harnest/studio/packs#set-up-the-assistant).

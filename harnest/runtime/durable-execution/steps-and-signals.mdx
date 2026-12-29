@@ -1,142 +1,129 @@
 ---
-icon: "shoe-prints"
 title: "Record steps and wait for events"
 sidebarTitle: "Steps and signals"
-description: "Avoid repeating work after a restart, pause cleanly, and wait for events from other systems."
+description: "Save completed work for replay and handle external signals."
 ---
 
-When a durable workflow resumes after a restart, it starts again from the top of the function. Without saved step results, a workflow that creates an account and waits for verification would create a second account on replay.
+Cache completed tool outputs or application steps in the session journal so retries reuse finished work instead of repeating side effects, and coordinate long-running work with named signals. Configure a persistent session store whenever journal entries need to survive a server restart.
 
-The Harnest Go SDK provides four helpers that coordinate replays and external signals:
+---
 
-| Helper in `sdk/go/harnest` | What it does |
-|---|---|
-| `DurableStep[T]` | Executes a function once per `(sessionID, key)` and persists its result in `SessionStore`. Replays return the cached value. |
-| `DurableSleep` | Pauses until the duration elapses or the context is canceled. |
-| `WaitForSignal` | Polls a `LeasedDurabilityStore` until a named signal arrives or the context expires. |
-| `SendSignal` | Records a named `SignalRecord` for a waiting run. |
+## Record completed steps
 
-In TypeScript (`@harnest/sdk`) and Python (`harnest.sdk`) tools, use `ctx.journal.get` and `ctx.journal.put` to achieve the same step-level replay safety.
+Mark a tool durable to cache its successful output automatically (matched by session, tool name, call ID, and arguments), or read and write the session journal directly inside your handler for fine-grained step replay:
 
-## Example
+<CodeGroup dropdown>
 
-This workflow creates an account, waits for an external identity check signal, and sends a welcome email only once:
-
-<CodeGroup>
-
-```go lifecycle/onboard.go
-package lifecycle
-
-import (
-	"context"
-	"time"
-
-	"github.com/usefused/harnest/sdk/go/harnest"
-)
-
-func OpenAccount(
-	ctx context.Context,
-	sessions harnest.SessionStore,
-	durability harnest.LeasedDurabilityStore,
-	sessionID string,
-	runID string,
-	email string,
-) (string, error) {
-	accountID, err := harnest.DurableStep(ctx, sessions, sessionID, "create_account", func(ctx context.Context) (string, error) {
-		return createAccount(ctx, email, sessionID+":create")
-	})
+```go Go icon="golang" expandable
+// 1. Automatic replay caching on a folder/native tool:
+var ChargeOrder = harnest.NewTool(func(ctx *harnest.Ctx, in ChargeInput) (any, error) {
+	// 2. Or record an explicit step inside any unit handler via ctx.Journal():
+	stepKey := "charge:" + in.OrderID
+	var receipt Receipt
+	if found, err := ctx.Journal().Get(stepKey, &receipt); err != nil {
+		return nil, err
+	} else if found {
+		return receipt, nil // reuse previously completed step
+	}
+	receipt, err := chargeGateway(ctx, in.OrderID, ctx.IdempotencyKey())
 	if err != nil {
-		return "", err
+		return nil, err // callback errors are never cached
 	}
+	if err := ctx.Journal().Put(stepKey, receipt); err != nil {
+		return nil, err
+	}
+	return receipt, nil
+}).WithDescription("Charge an order once.").Durable() // automatic replay cache for tool output
 
-	if _, err := harnest.DurableStep(ctx, sessions, sessionID, "start_identity_check", func(ctx context.Context) (bool, error) {
-		return true, startIdentityCheck(ctx, accountID)
-	}); err != nil {
-		return "", err
-	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, 72*time.Hour)
-	defer cancel()
-	sig, err := harnest.WaitForSignal(waitCtx, durability, runID, "identity", 500*time.Millisecond)
-	if err != nil {
-		return "The identity check timed out. Please try again.", nil
-	}
-	if passed, _ := sig.Payload["passed"].(bool); passed {
-		return "The account is ready.", nil
-	}
-	return "The identity check failed.", nil
-}
+// 3. In Go application code with a harnest.SessionStore directly:
+receipt, err := harnest.DurableStep(ctx, store, sessionID, "charge:"+orderID, func() (Receipt, error) {
+	return chargeGateway(ctx, orderID, idempotencyKey) // runs only on journal miss; errors are not saved
+})
 ```
 
-```typescript tools/open_account.ts
+```python Python icon="python" expandable
+from harnest.sdk import UnitContext, tool
+
+
+# 1. Set durable=True to cache the tool's successful output automatically:
+@tool(description="Charge an order once.", durable=True)
+async def charge_order(ctx: UnitContext, order_id: str) -> dict:
+    """Record an explicit journal step before calling the payment gateway."""
+    step_key = f"charge:{order_id}"
+    # 2. Or read and write explicit step results with ctx.journal:
+    cached = await ctx.journal.get(step_key)
+    if cached is not None:
+        return cached  # reuse previously completed step
+
+    receipt = await charge_gateway(order_id, idempotency_key=ctx.idempotency_key)
+    await ctx.journal.put(step_key, receipt)  # persist only after success
+    return receipt
+```
+
+```ts TypeScript icon="js" expandable
 import { s, tool } from "@harnest/sdk";
 
+// 1. Set durable: true to cache the tool's successful output automatically:
 export default tool({
-  description: "Open an account once and record progress in the durable journal.",
+  description: "Charge an order once.",
   durable: true,
   input: {
-    email: s.string().describe("Customer email address."),
+    order_id: s.string().describe("Order identifier to charge."),
   },
-  async run(ctx, { email }) {
-    const existing = await ctx.journal.get<{ accountId: string }>("create_account");
-    if (existing?.accountId) {
-      return existing;
+  /** Record an explicit journal step before calling the payment gateway. */
+  async run(ctx, { order_id }) {
+    const stepKey = `charge:${order_id}`;
+    // 2. Or read and write explicit step results with ctx.journal:
+    const cached = await ctx.journal.get<Record<string, unknown>>(stepKey);
+    if (cached !== undefined) {
+      return cached; // reuse previously completed step
     }
-    // Use ctx.idempotencyKey when calling external APIs so retries remain safe.
-    const created = { accountId: "acc_17", email, key: ctx.idempotencyKey };
-    await ctx.journal.put("create_account", created);
-    return created;
+
+    const receipt = await chargeGateway(order_id, ctx.idempotencyKey);
+    await ctx.journal.put(stepKey, receipt); // persist only after success
+    return receipt;
   },
 });
 ```
 
-```bash The identity service answers
-curl -X POST "http://127.0.0.1:1907/responses/$RESPONSE_ID/signals/identity?sessionId=$SESSION_ID" \
-  -H 'Content-Type: application/json' \
-  -d '{"payload": {"passed": true}}'
+</CodeGroup>
+
+---
+
+## Rules for safe replay
+
+- **Name steps for the operation.** Use a stable key that identifies what the step does and which item it acts on. A generic key reused for two operations in one session can return the earlier result.
+- **Use an idempotency key for external writes.** An API call can succeed before Harnest saves its result. Two concurrent callers can also miss the same journal entry. Use a key your downstream service can recognize across attempts.
+- **Keep credentials out of journal keys and values.** Store only the result your next attempt needs.
+
+---
+
+## Wait for a signal
+
+Use an [approval or client tool continuation](/harnest/runtime/durable-execution#recover-an-approval-after-a-restart) when an HTTP run must pause and stay actionable after a restart. For named external events, Harnest provides two delivery paths:
+
+<CodeGroup>
+
+```http Live HTTP signal
+# Delivers to a live waiter for this response and signal name in the serving process.
+# Returns 409 if no waiter is currently listening. See the HTTP API reference.
+POST /responses/{id}/signals/{name}
+Content-Type: application/json
+
+{"approved": true}
+```
+
+```go title="Go SDK signals & sleep" icon="golang" expandable
+// Write a signal to your application-supplied LeasedDurabilityStore:
+err := harnest.SendSignal(ctx, leasedStore, runID, "payment.settled", map[string]any{"paid": true})
+
+// Poll the same LeasedDurabilityStore and consume the signal (blocks until arrival or ctx cancellation):
+sig, err := harnest.WaitForSignal(ctx, leasedStore, runID, "payment.settled", time.Second)
+
+// Cancellable in-process timer for the current Go call (use scheduled work for scheduler-backed delays):
+err = harnest.DurableSleep(ctx, 5*time.Minute)
 ```
 
 </CodeGroup>
 
-## Rules for safe replay
-
-- **Keep step keys stable.** Harnest matches journal entries by `(sessionID, key)`. Derive keys from static step names (and stable IDs when looping), not timestamps or random numbers.
-- **Do not journal errors.** `harnest.DurableStep` skips writing to the journal when the callback returns an error, so the next retry executes the failed step again cleanly.
-- **Pass idempotency keys downstream.** If the server stops after a remote API call succeeds but before the journal write commits, the step runs again. Pass `ctx.idempotencyKey` (or a step-specific suffix) to downstream APIs.
-- **Keep sensitive data out of step names.** Keys may appear in logs, traces, and durability inspection APIs.
-
-## Send a signal from Go
-
-When another service calls one of your [custom HTTP routes](/harnest/runtime/custom-http-endpoints), forward the payload using `harnest.SendSignal`:
-
-```go lifecycle/signals.go
-package lifecycle
-
-import (
-	"context"
-
-	"github.com/usefused/harnest/sdk/go/harnest"
-)
-
-func DeliverIdentityResult(ctx context.Context, durability harnest.LeasedDurabilityStore, runID string, passed bool) error {
-	return harnest.SendSignal(ctx, durability, runID, "identity", map[string]any{
-		"passed": passed,
-	})
-}
-```
-
-When you need confirmation from a *person* rather than another system, use [human-in-the-loop approvals](/harnest/build/human-in-the-loop) instead of custom signals.
-
-## Durable config defaults
-
-Attach `harnest.DurableConfig` when creating a `DurableAgent` or `DurableGraph`:
-
-| Field | Default | Meaning |
-|---|---|---|
-| `Enabled` | Set to `true` by constructors | Enables durable execution defaults on the wrapped agent or graph. |
-| `LeaseTTL` | `30s` | How long a worker lease stays valid before another replica can take over. |
-| `CheckpointEvery` | `0` | Checkpoint frequency in steps when configured. |
-
-## Remember
-
-Only values saved in the session store, durability journal, or memory store survive a restart. Local variables, open files, and in-memory handles do not. Write every durable handler as if it could restart from the top at any moment.
+A saved signal in a persistent `LeasedDurabilityStore` can outlive the caller, though your application must start a new waiter to consume it after a restart. The HTTP signal endpoint delivers only to a live waiter in the serving process ([HTTP API](/harnest/reference/http-api#core-routes)). For delays that the scheduler should launch later across restarts, use [scheduled work](/harnest/build/tasks).

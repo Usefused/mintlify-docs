@@ -1,116 +1,305 @@
 ---
-icon: "scale-balanced"
 title: "Score answers with a model"
 sidebarTitle: "Judges and results"
 description: "Ask a second model whether an answer was good, limit what it sees and costs, and read the scores."
 ---
 
-A rule can check whether a tool failed. It cannot tell whether an answer was helpful. For that, use a judge: a second model that reads the question and the answer and scores them by your instructions.
+Deterministic rules verify tool calls and formatting, whereas a model judge reads finished transcripts to score open-ended criteria like resolution and clarity. Harnest isolates model judging behind an explicit `DecisionModel`, lets you scrub private text before calling it, and enforces a shared daily call budget.
 
-A judge reads what real people wrote. So you decide first which text it may see, and then how many times a day it may be asked.
+---
 
-## Add a judge
+## Connect your dedicated decision model
 
-<CodeGroup>
+Declare `DecisionModel` in `lifecycle/models` with its own environment variables. Harnest never falls back to the agent's `OPENAI_*` variables, keeping background judge traffic isolated from your primary model endpoint and billing key.
 
-```python lib/helpful.py
-from harnest.judges import Judge
+<CodeGroup dropdown>
 
-HELPFUL = Judge.llm(
-    "helpful",
-    rubric=(
-        "Score 1 if the answer tells the user exactly what to do next. "
-        "Score 0.5 if it is correct but has no next step. Otherwise score 0."
-    ),
-    version="1",
+```go lifecycle/models.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init registers the dedicated decision model used by JudgeRun and Decide.
+func init() {
+	harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{
+		ID:         "decision",
+		Provider:   "openai_compatible",
+		ModelEnv:   "DECISION_MODEL",
+		BaseURLEnv: "DECISION_MODEL_BASE_URL",
+		APIKeyEnv:  "DECISION_MODEL_API_KEY",
+		APIStyle:   harnest.APIStyleChatCompletions,
+	}))
+}
+```
+
+```python lifecycle/models.py icon="python"
+from harnest.sdk import Model, lifecycle
+
+lifecycle.decision_model(
+    Model(
+        "decision",
+        provider="openai_compatible",
+        model_env="DECISION_MODEL",
+        base_url_env="DECISION_MODEL_BASE_URL",
+        api_key_env="DECISION_MODEL_API_KEY",
+        api_style="chat_completions",
+    )
 )
 ```
 
-```python lib/privacy.py
-import re
+```ts lifecycle/models.ts icon="js"
+import { lifecycle, model } from "@harnest/sdk";
 
-from harnest.evals import Evidence
-
-PRIVATE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\d{6,}")
-
-
-def project(text: Evidence) -> Evidence | None:
-    """Keep conversations with an email address or a long number away from the judge."""
-    if PRIVATE.search(text.input_text) or PRIVATE.search(text.output_text):
-        return None
-    return text
-```
-
-```python lifecycle/quality.py
-from harnest import evals
-from harnest.lib.helpful import HELPFUL
-from harnest.lib.privacy import project
-
-
-@evals.online(
-    store="quality",
-    revision="support-v3",
-    metrics=(evals.Metric.from_judge(HELPFUL, threshold=0.5),),
-    project=project,
-    max_calls_per_day=100,
-)
-def helpful(event: evals.Event):
-    if event.evidence is None:
-        return None
-    return evals.evaluate(metrics=["helpful"], reason="helpful")
+lifecycle.decisionModel(
+  model({
+    name: "decision",
+    provider: "openai_compatible",
+    modelEnv: "DECISION_MODEL",
+    baseUrlEnv: "DECISION_MODEL_BASE_URL",
+    apiKeyEnv: "DECISION_MODEL_API_KEY",
+    apiStyle: "chat_completions",
+  }),
+);
 ```
 
 </CodeGroup>
 
-You also need a [store](/harnest/build/evaluations/online-evaluation#choose-a-store) called `quality`.
+---
 
-**`rubric`** is the instruction for the judge. Say what earns each score. "Rate the quality" gives a different answer every time.
+## Filter private text and call the judge
 
-**`project`** decides what the judge may read. It gets the question and the answer, and returns them, a changed copy, or `None`. With `None`, `event.evidence` is empty and the text goes nowhere. Harnest does not look for personal data by itself, so this function is your privacy rule. The example is only a start. Your rule depends on what your users write.
+Wrap `JudgeRun` or call `Decide` inside your `Judge` function to scrub sensitive fields before the transcript reaches the decision model. Combine `DailyLimit` (shared per agent per UTC day across replicas using PostgreSQL) to bound cost.
 
-**`max_calls_per_day`** limits the cost. It counts for the agent as a whole, on all servers, and starts again at midnight UTC. Failed calls count too.
+<CodeGroup dropdown>
 
-The judge uses the same `OPENAI_MODEL`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY` as your agent. Pass `model="team/better-model"` to use another model at the same address.
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
 
-## Do you need a model?
+import (
+	"context"
+	"regexp"
 
-A check in code is free, and always gives the same answer. Use `Judge.function` if you can write the rule down:
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-```python lib/billing.py
-from harnest.judges import Judge
+var privatePattern = regexp.MustCompile(`[\w.+-]+@[\w-]+\.[\w.]+|\b\d{6,}\b`)
 
+// scrubPrivate replaces email addresses and long numeric IDs before judging.
+func scrubPrivate(text string) string {
+	return privatePattern.ReplaceAllString(text, "[REDACTED]")
+}
 
-@Judge.function("invoice_steps", version="1", metered=False)
-def invoice_steps(state) -> bool:
-    """The answer says where to find an invoice."""
-    answer = state["answer"].casefold()
-    return "billing" in answer and "invoices" in answer
+// init registers a privacy-scrubbed model judge with a daily UTC call limit.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		Checks: map[string]string{
+			"next_step": "Does the answer tell the user the exact next step to take?",
+		},
+		PassScore:  0.5,
+		DailyLimit: 200,
+		Version:    "helpful-v1",
+		Select:     harnest.SampleRuns(0.1),
+		Judge: func(ctx context.Context, run harnest.RunToJudge) (harnest.Judgement, error) {
+			// Scrub user and assistant text before forwarding to the decision model.
+			input := map[string]any{
+				"request": scrubPrivate(run.Request),
+				"answer":  scrubPrivate(run.Answer),
+			}
+			answers, err := harnest.Decide(
+				ctx,
+				input,
+				harnest.Score("helpful", "Rate from 0 to 1 whether the answer is accurate and gives a clear next step.", 0, 1),
+			)
+			if err != nil {
+				return harnest.Judgement{}, err
+			}
+			score := 0.0
+			// Guard against an omitted numeric field from the decision provider.
+			if answers["helpful"].Score != nil {
+				score = *answers["helpful"].Score
+			}
+			return harnest.Judgement{
+				Scores:  map[string]float64{"helpful": score},
+				Reasons: map[string]string{"helpful": answers["helpful"].Rationale},
+			}, nil
+		},
+		OnResult: harnest.RecordScores,
+	})
+}
 ```
 
-Use it in the same way, with `Metric.from_judge`. `metered=False` means that it costs nothing, so no daily limit is needed. See [judges](/harnest/build/models-and-libraries/typed-decisions/judges) for using the same check in other places.
+```python lifecycle/evals_improvement.py icon="python"
+import re
+from harnest.sdk import decide, lifecycle, record_scores, sample_runs, score
 
-## Check the judge
+PRIVATE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\b\d{6,}\b")
 
-A judge can be wrong. Before you trust it, score 20 real answers yourself and compare. If you disagree often, make the rubric clearer and raise its `version`. Do this again when you change the judge's model.
+
+def scrub_private(text: str) -> str:
+    """Replace email addresses and long numeric IDs before judging."""
+    return PRIVATE.sub("[REDACTED]", text or "")
+
+
+async def judge_helpful(ctx, run: dict) -> dict:
+    """Scrub private text and ask the decision model for a 0-1 helpfulness score."""
+    payload = {
+        "request": scrub_private(run.get("request", "")),
+        "answer": scrub_private(run.get("answer", "")),
+    }
+    answers = await decide(
+        ctx,
+        payload,
+        score("helpful", "Rate from 0 to 1 whether the answer is accurate and gives a clear next step.", 0, 1),
+    )
+    ans = answers["helpful"]
+    return {
+        "scores": {"helpful": float(ans.get("score", 0.0))},
+        "reasons": {"helpful": str(ans.get("rationale") or "")},
+    }
+
+
+lifecycle.evals_improvement(
+    pass_score=0.5,
+    daily_limit=200,
+    version="helpful-v1",
+    select=sample_runs(0.1),
+    judge=judge_helpful,
+    on_result=record_scores,
+)
+```
+
+```ts lifecycle/evals_improvement.ts icon="js"
+import { decide, lifecycle, recordScores, sampleRuns, score } from "@harnest/sdk";
+
+const PRIVATE = /[\w.+-]+@[\w-]+\.[\w.]+|\b\d{6,}\b/g;
+
+/** Replace email addresses and long numeric IDs before judging. */
+function scrubPrivate(text: string): string {
+  return (text || "").replace(PRIVATE, "[REDACTED]");
+}
+
+lifecycle.evalsImprovement({
+  passScore: 0.5,
+  dailyLimit: 200,
+  version: "helpful-v1",
+  select: sampleRuns(0.1),
+  /** Scrub private text and ask the decision model for a 0-1 helpfulness score. */
+  async judge(ctx, run) {
+    const payload = {
+      request: scrubPrivate(run.request),
+      answer: scrubPrivate(run.answer),
+    };
+    const answers = await decide(
+      ctx,
+      payload,
+      score("helpful", "Rate from 0 to 1 whether the answer is accurate and gives a clear next step.", 0, 1),
+    );
+    const ans = answers.helpful;
+    return {
+      scores: { helpful: Number(ans?.score ?? 0) },
+      reasons: ans?.rationale ? { helpful: ans.rationale } : undefined,
+    };
+  },
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+- Always pass user and assistant text inside the `input` argument to `Decide` / `decide`, never interpolated into the question prompt string, so the decision model treats conversation content strictly as data.
+- `Reasons` are shown in `harnest test . --evals` reports (after automatic secret/PII redaction) and are **never** stored for live production runs.
+- `DailyLimit` counts every live judge attempt for the agent per UTC calendar day (including failed or timed-out calls). Runs beyond the limit are recorded with `status: "budget"`. Offline runs (`harnest test . --evals`) do not consume the live budget.
+
+---
+
+## Do you need a model judge?
+
+Deterministic rules are faster, free, and repeatable. If you can check a criterion with code—for example, verifying that billing answers mention `"billing"` and `"invoices"`—return the score directly from `Judge` without calling `JudgeRun` or `Decide`. See [Write your own score](/harnest/build/evaluations/custom-metrics).
+
+---
 
 ## Read the scores
 
-Scores show how the agent treats customers, so only people you choose may see them. Give them the claim `harnest:evals:review` with the value `True` in your [authenticator](/harnest/runtime/authentication-and-credentials).
+Online evaluation summaries are restricted to authorized reviewers. Grant the boolean claim `"harnest:evals:review": true` in your [authenticator](/harnest/runtime/authentication-and-credentials). Unauthenticated requests receive `401`, and authenticated callers without the boolean claim set to `true` receive `403`.
 
 <Tabs>
   <Tab title="Playground">
-    Click **Evals → Online**. Filter by revision or reason, and compare the scores with their thresholds. To see whether a release made things better, choose its `revision` and then the one before.
+    Run `harnest serve .`, open the Playground, and select **Evals → Online**. Filter by status, configuration, or policy version, and compare scores against each check's threshold (`pass_score`).
   </Tab>
-  <Tab title="HTTP">
+  <Tab title="HTTP API">
+    Check reviewer access and endpoint availability without reading stored rows using `HEAD /evaluations/online` (returns `200` with `Cache-Control: no-store`, or `404` if no eval store is configured):
+
     ```bash
-    curl -H "Authorization: Bearer $REVIEWER_TOKEN" \
-      "https://support.example.com/evaluations/online?revision=support-v3&limit=25"
+    curl -I -H "Authorization: Bearer $REVIEWER_TOKEN" \
+      "https://support.example.com/evaluations/online"
     ```
 
-    You can filter by `configuration` (the name of your function), `mode`, `reason`, `revision`, and `policy_version`. A page has at most 100 results. Pass `next_cursor` as `cursor` to get the next one.
+    Read paginated summaries and live `X-Harnest-Online-*` counter headers using `GET /evaluations/online`:
+
+    ```bash
+    curl -i -H "Authorization: Bearer $REVIEWER_TOKEN" \
+      "https://support.example.com/evaluations/online?limit=25"
+    ```
+
+    Response headers include:
+
+    ```http
+    Cache-Control: no-store
+    X-Harnest-Online-Dropped: 0
+    X-Harnest-Online-offered: 42
+    X-Harnest-Online-admitted: 12
+    X-Harnest-Online-skipped: 30
+    X-Harnest-Online-failed: 0
+    X-Harnest-Online-persisted: 12
+    ```
+
+    Response body:
+
+    ```json title="GET /evaluations/online response body" expandable
+    {
+      "items": [
+        {
+          "agent": "support",
+          "response_id": "resp_8a91bc",
+          "responseId": "resp_8a91bc",
+          "revision": "1",
+          "completed_at": 1797537183441,
+          "outcome": "completed",
+          "tool_count": 0,
+          "tool_error": false,
+          "mode": "rule",
+          "reason": "selected",
+          "selected": true,
+          "configuration": "default",
+          "policy_version": "1",
+          "scores": [
+            {
+              "metric": "helpful",
+              "version": "helpful-v1",
+              "threshold": 0.5,
+              "status": "scored",
+              "score": 1
+            }
+          ]
+        }
+      ],
+      "eligible": 1,
+      "selected": 1,
+      "scored": 1,
+      "errors": 0,
+      "pending": 0,
+      "configurations": ["default"],
+      "responses": 1,
+      "next_cursor": null,
+      "nextCursor": null
+    }
+    ```
+
+    Supported query parameters on `GET /evaluations/online`:
+    - `limit`: page size from `1` to `100` (default `25`).
+    - `cursor`: opaque cursor returned in `next_cursor` (`400` if malformed).
+    - `mode`, `reason`, `revision`, `configuration`, `policy_version`: exact-match filters.
   </Tab>
 </Tabs>
 
-Reviewers see scores, reasons, and tool names. They do not see what people wrote, even if you save it.
-
-To put the scores on another dashboard, use an [exporter](/harnest/build/evaluations/components#send-scores-somewhere).
+Reviewers see scores, versions, thresholds, statuses (`scored`, `error`, `timeout`, `budget`), and `detail` diagnostics—never conversation text. To stream committed scores to your monitoring or analytics platform, add an [`EvalExporter`](/harnest/build/evaluations/components#export-live-scores).

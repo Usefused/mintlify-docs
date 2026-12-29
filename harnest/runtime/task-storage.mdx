@@ -1,205 +1,339 @@
 ---
-icon: "database"
 title: "Storage and limits for durable work"
 sidebarTitle: "Storage and limits"
 description: "Choose where unfinished work is kept, and how much of it runs at once."
 ---
 
-Durable agents, tools, tasks, and schedules record progress so they can resume after a restart or wait for an external decision. This page explains where that progress lives and how to control execution limits.
+Harnest splits durable runtime state across three storage roles: a session store for checkpoints and tool journals, a durability store for response records and pending waits, and a scheduler work store for [tasks and schedules](/harnest/build/tasks). Configure persistent backends based on which [records need to survive a restart](/harnest/runtime/durable-execution#choose-what-to-recover).
 
-With zero configuration, Harnest uses its built-in in-memory or SQLite defaults. In-memory storage disappears on restart, so configure SQLite for single-server deployments or register shared persistent stores before deploying multiple replicas.
-
-You need both pieces to recover unfinished work: persistent storage from this page and code marked as [durable](/harnest/runtime/durable-execution#choose-what-to-recover).
+---
 
 ## Choose a provider
 
-<Tabs>
-  <Tab title="Built-in SQLite">
-    A single file on disk with zero external dependencies. Ideal for single-server deployments.
+On a single server, enable the built-in SQLite backends in `config.yaml` and keep both database files on a persistent volume (setting `spec.storage.durability.path` also activates the local scheduler work store beside it):
 
-    In a container, mount the SQLite database directory on a persistent volume so pending waits and run statuses survive container restarts.
-  </Tab>
-  <Tab title="PostgreSQL (Session + Journal)">
-    For multi-replica deployments backed by PostgreSQL, import the opt-in `sdk/go/stores/postgres` module for session records, checkpoints, and durable step journals:
+```yaml config.yaml
+spec:
+  storage:
+    sessions:
+      kind: sqlite
+      path: .harnest/sessions.db
+    durability:
+      kind: sqlite
+      path: .harnest/durability.db
+```
 
-    ```go lifecycle/storage.go
-    package lifecycle
+Each storage role supports local SQLite on one server or custom/shared providers across replicas:
 
-    import (
-    	"context"
-    	"os"
+| Storage role | Options |
+| --- | --- |
+| Sessions, checkpoints, and tool journals | Built-in SQLite, a custom `SessionStore` (`harnest.Lifecycle.SessionStore` in Go, `lifecycle.session_store` in Python, `lifecycle.sessionStore` in TypeScript), or Go's prebuilt [PostgreSQL or Redis adapters](/harnest/reference/api/go-sdk#store-adapters-sdkgostores) (`sdk/go/stores/{postgres,redis}`). |
+| Response status, output, and pending actions | Built-in SQLite or a shared custom `DurabilityStore` (`harnest.Lifecycle.DurabilityStore` in Go, `lifecycle.durability_store` in Python, or `lifecycle.durabilityStore` in TypeScript). |
+| Task and schedule state | A [local work file](#persist-tasks-and-schedules) opened by the scheduler. |
 
-    	"github.com/usefused/harnest/sdk/go/harnest"
-    	"github.com/usefused/harnest/sdk/go/stores/postgres"
-    )
+For multiple replicas, use shared session and durability providers. When using Redis for sessions, configure persistence and an eviction policy that retains in-use records.
 
-    func RegisterPostgres(ctx context.Context, reg *harnest.Registry) (*postgres.Store, error) {
-    	store, err := postgres.New(ctx, postgres.Config{
-    		DSN:          os.Getenv("DATABASE_URL"),
-    		TablePrefix:  "harnest_",
-    		CreateSchema: true,
-    	})
-    	if err != nil {
-    		return nil, err
-    	}
-    	reg.RegisterSessionStore(store)
-    	return store, nil
-    }
-    ```
-  </Tab>
-  <Tab title="Redis (Session + Journal)">
-    If you already run Redis with persistence enabled, import the opt-in `sdk/go/stores/redis` module:
+---
 
-    ```go lifecycle/storage.go
-    package lifecycle
+## Persist tasks and schedules
 
-    import (
-    	"os"
+The scheduler uses memory by default. To keep scheduler state on one server, set an explicit `spec.storage.durability.path` in `config.yaml`. Harnest saves `work_tasks.json` beside that file. Persist sessions too when scheduled work belongs to a conversation. [SQLite configuration](/harnest/runtime/durable-execution#enable-restart-recovery)
 
-    	"github.com/usefused/harnest/sdk/go/harnest"
-    	"github.com/usefused/harnest/sdk/go/stores/redis"
-    )
+Keep the directory on a persistent volume. The work store records job results, pending delayed timers, and eligible named dynamic schedules and durable task bindings. The regular immediate queue lives in the serving process. Use a named handler and a durable binding when you need [recoverable bound task runs](/harnest/build/dynamic-schedules#bind-inputs-for-reuse).
 
-    func RegisterRedis(reg *harnest.Registry) (*redis.Store, error) {
-    	store, err := redis.New(os.Getenv("REDIS_URL"), "support")
-    	if err != nil {
-    		return nil, err
-    	}
-    	reg.RegisterSessionStore(store)
-    	return store, nil
-    }
-    ```
+Run each local work store from one process. Shared PostgreSQL or Redis session stores handle session or journal data. The scheduler uses its local work file.
 
-    Enable Redis persistence (AOF or RDB) and avoid eviction policies that drop keys under memory pressure. Give each agent its own prefix.
-  </Tab>
-</Tabs>
+---
 
 ## Control task execution
 
-When downstream services have strict rate limits, configure retries, queues, timeouts, and durability directly on each task unit:
+Configure queue isolation, retry limits, and per-attempt deadlines directly on each task declaration (see the [background note example](/harnest/build/tasks#queue-your-first-task)):
 
-<CodeGroup>
+<CodeGroup dropdown>
 
-```typescript tasks/send_receipt.ts
-import { s, task } from "@harnest/sdk";
-
-export default task({
-  description: "Send the receipt for an order.",
-  queue: "mail",
-  maxRetries: 2,
-  timeoutSeconds: 30,
-  durable: true,
-  input: {
-    order_id: s.string().describe("Order identifier used as an idempotency key."),
-  },
-  async run(ctx, { order_id }) {
-    ctx.log("info", `sending receipt for ${order_id}`);
-    // Call your mail provider with ctx.idempotencyKey so retries stay safe.
-    return { status: "sent", order_id };
-  },
-});
+```go Go icon="golang" expandable
+var SendReceipt = harnest.NewTask(func(ctx *harnest.Ctx, in ReceiptInput) (any, error) {
+	return map[string]string{"sent": in.OrderID}, nil
+}).
+	Description("Send a receipt email."). // optional — task summary
+	Queue("billing").                     // optional — dedicated worker pool name (default: "default")
+	MaxRetries(3).                        // optional — retries after initial attempt, 0..100 (default: 3)
+	Timeout(60 * time.Second).            // optional — execution deadline per attempt
+	Durable()                             // optional — journal successful result for replay
 ```
 
-```python tasks/send_receipt.py
+```python Python icon="python" expandable
 from harnest.sdk import UnitContext, task
 
 
 @task(
-    description="Send the receipt for an order.",
-    queue="mail",
-    max_retries=2,
-    timeout_seconds=30,
-    durable=True,
+    description="Send a receipt email.",  # optional — task summary
+    queue="billing",                      # optional — dedicated worker pool name (default: "default")
+    max_retries=3,                        # optional — retries after initial attempt, 0..100 (default: 3)
+    timeout_seconds=60,                   # optional — execution deadline per attempt
+    durable=True,                         # optional — journal successful result for replay
 )
-async def send_receipt(ctx: UnitContext, order_id: str) -> dict:
-    ctx.log("info", f"sending receipt for {order_id}")
-    return {"status": "sent", "order_id": order_id}
+async def send_receipt(_ctx: UnitContext, order_id: str) -> dict:
+    """Deliver a receipt email for an order."""
+    return {"sent": order_id}
+```
+
+```ts TypeScript icon="js" expandable
+import { s, task } from "@harnest/sdk";
+
+export default task({
+  description: "Send a receipt email.", // optional — task summary
+  queue: "billing",                     // optional — dedicated worker pool name (default: "default")
+  maxRetries: 3,                        // optional — retries after initial attempt, 0..100 (default: 3)
+  timeoutSeconds: 60,                   // optional — execution deadline per attempt
+  durable: true,                        // optional — journal successful result for replay
+  input: {
+    order_id: s.string().describe("Order identifier."),
+  },
+  /** Deliver a receipt email for an order. */
+  async run(_ctx, { order_id }) {
+    return { sent: order_id };
+  },
+});
 ```
 
 </CodeGroup>
 
-| Setting | In this example |
-|---|---|
-| `queue` | Routes work to the `mail` queue so you can isolate slow or rate-limited jobs. |
-| `timeoutSeconds` / `timeout_seconds` | Each attempt may take at most 30 seconds. |
-| `maxRetries` / `max_retries` | Retries a failing attempt up to 2 times. |
-| `durable` | Persists progress so retries and restarts resume safely. |
-| `ctx.idempotencyKey` | Stable key across retries so external APIs do not double-execute. |
+The scheduler starts a separate worker pool for each queue. Use separate queues to keep slow jobs from occupying the workers for other kinds of work. Use a stable idempotency key with external services when a retry might repeat an operation.
+
+---
 
 ## Protect stored values
 
-Saved checkpoints and journal entries can contain tool outputs or model prompts. Register a `harnest.DurabilityCodec` in Go to encrypt values before they are written to storage and decrypt them on read:
+Register a custom durability codec (`harnest.Lifecycle.DurabilityCodec` in Go, `lifecycle.durability_codec` in Python, or `lifecycle.durabilityCodec` in TypeScript) to encrypt values written by the built-in durability store, such as response bodies and pending wait payloads. Apply your session store's own encryption controls to session checkpoints and journal entries. Both `encode` and `decode` are required so checkpoints always round-trip safely.
 
-```go lifecycle/codec.go
+<CodeGroup dropdown>
+
+```go lifecycle/codec.go icon="golang"
+// Package lifecycle registers an AES-GCM DurabilityCodec for encrypted durable checkpoints.
 package lifecycle
 
 import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"os"
 
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-type AESCodec struct {
-	aead cipher.AEAD
-}
-
-func NewAESCodec(key []byte) (*AESCodec, error) {
-	block, err := aes.NewCipher(key)
+// init configures an AES-GCM durability codec from HARNEST_CODEC_KEY on the default registry.
+func init() {
+	key, err := base64.StdEncoding.DecodeString(os.Getenv("HARNEST_CODEC_KEY"))
+	// Fail fast at startup if the encryption key is missing or malformed.
 	if err != nil {
-		return nil, err
+		panic("harnest: invalid HARNEST_CODEC_KEY: " + err.Error())
+	}
+	block, err := aes.NewCipher(key)
+	// Reject invalid AES key sizes before registering the codec.
+	if err != nil {
+		panic("harnest: create AES cipher: " + err.Error())
 	}
 	aead, err := cipher.NewGCM(block)
+	// Abort startup if GCM mode initialization fails.
 	if err != nil {
-		return nil, err
+		panic("harnest: create AES-GCM: " + err.Error())
 	}
-	return &AESCodec{aead: aead}, nil
-}
 
-func (c *AESCodec) Encode(v any) ([]byte, error) {
-	plain, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, c.aead.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, err
-	}
-	return c.aead.Seal(nonce, nonce, plain, nil), nil
-}
-
-func (c *AESCodec) Decode(data []byte, target any) error {
-	ns := c.aead.NonceSize()
-	plain, err := c.aead.Open(nil, data[:ns], data[ns:], nil)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(plain, target)
-}
-
-func RegisterCodec(reg *harnest.Registry, key []byte) error {
-	codec, err := NewAESCodec(key)
-	if err != nil {
-		return err
-	}
-	reg.RegisterDurabilityCodec(codec)
-	return nil
+	harnest.Lifecycle.DurabilityCodec(harnest.DurabilityCodecHooks{
+		Encode: func(_ *harnest.Ctx, v any) ([]byte, error) {
+			plain, err := json.Marshal(v)
+			// Return marshaling failures before encrypting.
+			if err != nil {
+				return nil, err
+			}
+			nonce := make([]byte, aead.NonceSize())
+			// Generate a unique random nonce for every encrypted checkpoint.
+			if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+				return nil, err
+			}
+			return aead.Seal(nonce, nonce, plain, nil), nil
+		},
+		Decode: func(_ *harnest.Ctx, data []byte) (any, error) {
+			ns := aead.NonceSize()
+			// Reject truncated ciphertexts before slicing the nonce prefix.
+			if len(data) < ns {
+				return nil, errors.New("ciphertext too short")
+			}
+			plain, err := aead.Open(nil, data[:ns], data[ns:], nil)
+			// Surface authentication or decryption failures immediately.
+			if err != nil {
+				return nil, err
+			}
+			var out any
+			return out, json.Unmarshal(plain, &out)
+		},
+	})
 }
 ```
 
+```python lifecycle/codec.py icon="python"
+import base64
+import json
+import os
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from harnest.sdk import UnitContext, lifecycle
+
+_aead = AESGCM(base64.b64decode(os.environ["HARNEST_CODEC_KEY"]))
+
+
+def _encode(_ctx: UnitContext, req: dict) -> bytes:
+    """Serialize and encrypt a durable checkpoint payload with AES-GCM."""
+    plain = json.dumps(req["value"]).encode("utf-8")
+    nonce = os.urandom(12)
+    # Prefix the 12-byte nonce so decode can authenticate and decrypt the payload.
+    return nonce + _aead.encrypt(nonce, plain, None)
+
+
+def _decode(_ctx: UnitContext, req: dict) -> object:
+    """Decrypt and deserialize a durable checkpoint payload from base64."""
+    raw = base64.b64decode(req["data"])
+    # Reject truncated ciphertexts before slicing the nonce prefix.
+    if len(raw) < 12:
+        raise ValueError("ciphertext too short")
+    plain = _aead.decrypt(raw[:12], raw[12:], None)
+    return json.loads(plain.decode("utf-8"))
+
+
+lifecycle.durability_codec(encode=_encode, decode=_decode)
+```
+
+```ts lifecycle/codec.ts icon="js"
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { lifecycle } from "@harnest/sdk";
+
+const key = Buffer.from(process.env.HARNEST_CODEC_KEY ?? "", "base64");
+
+lifecycle.durabilityCodec({
+  /** Serialize and encrypt a durable checkpoint payload with AES-256-GCM. */
+  encode(_ctx, { value }) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    // Frame as [12-byte IV][16-byte GCM auth tag][ciphertext] for authenticated decode.
+    return Buffer.concat([iv, tag, ciphertext]);
+  },
+  /** Decrypt and deserialize a durable checkpoint payload from base64. */
+  decode(_ctx, { data }) {
+    const raw = Buffer.from(data, "base64");
+    // Reject payloads shorter than the 12-byte IV plus 16-byte GCM auth tag.
+    if (raw.length < 28) {
+      throw new Error("ciphertext too short");
+    }
+    const decipher = createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
+    decipher.setAuthTag(raw.subarray(12, 28));
+    const plain = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]);
+    return JSON.parse(plain.toString("utf8"));
+  },
+});
+```
+
+</CodeGroup>
+
 Metadata such as run IDs, timestamps, and statuses remain unencrypted so stores can query and expire records efficiently.
+
+---
 
 ## Implement a custom durability store
 
-To store run statuses, pending continuation waits, leases, and A2A tasks in another database, implement one of the Go durability interfaces and call `harnest.RegisterDurabilityStore(store)`:
+Register a custom durability provider in `lifecycle/` to persist native response statuses, continuation waits, distributed leases, and A2A tasks in your own backend—and optionally attach a `DurabilityCodec` to encrypt values written by the store:
 
-| Go interface in `sdk/go/harnest` | Enough for |
-|---|---|
-| `DurabilityStore` | Run statuses, active continuation waits, basic leases (`AcquireLease` / `ReleaseLease`), and A2A task records. |
-| `LeasedDurabilityStore` | Adds `RenewLease`, `GetLeaseOwner`, `SaveSignal`, and `ConsumeSignal` for `WaitForSignal` and `SendSignal`. |
-| `DurabilityCodec` | Custom encoding or encryption for checkpoint and journal payloads. |
+<CodeGroup dropdown>
 
-See the [Go SDK reference](/harnest/reference/api/go-sdk) for exact method signatures and record types.
+```go Go icon="golang" expandable
+// Portable durability store hooks (run statuses, waits, basic leases, and A2A tasks):
+harnest.Lifecycle.DurabilityStore(harnest.DurabilityStoreHooks{
+	SaveRunStatus:   saveRunStatusFn,   // persist response status & output record
+	GetRunStatus:    getRunStatusFn,    // fetch response record by runID
+	ListRunStatuses: listRunStatusesFn, // list response records by userID + limit
+	SaveWait:        saveWaitFn,        // persist pending approval or client-tool continuation
+	GetWait:         getWaitFn,         // fetch pending wait by continuationID
+	ListWaits:       listWaitsFn,       // list pending waits for userID
+	DeleteWait:      deleteWaitFn,      // remove resolved or expired wait record
+	AcquireLease:    acquireLeaseFn,    // acquire distributed run lease (runID, owner, ttl)
+	ReleaseLease:    releaseLeaseFn,    // release distributed run lease (runID, owner)
+	SaveA2ATask:     saveA2ATaskFn,     // persist A2A task record
+	GetA2ATask:      getA2ATaskFn,      // fetch A2A task record by taskID
+	ListA2ATasks:    listA2ATasksFn,    // list A2A task records by userID, limit, offset
+})
+
+// Custom payload encoding or encryption (both Encode and Decode required):
+harnest.Lifecycle.DurabilityCodec(harnest.DurabilityCodecHooks{
+	Encode: encodeFn, // (ctx, any) -> ([]byte, error)
+	Decode: decodeFn, // (ctx, []byte) -> (any, error)
+})
+
+// Go-only native registry helpers:
+// harnest.RegisterDurabilityStore(store) — supports LeasedDurabilityStore, adding RenewLease,
+//   GetLeaseOwner, SaveSignal, and ConsumeSignal for harnest.WaitForSignal / harnest.SendSignal.
+// harnest.RegisterDurabilityCodec(codec) — direct Go DurabilityCodec interface adapter.
+// harnest.RegisterSessionStore(store)    — plugs in sdk/go/stores/{postgres,redis} adapters.
+```
+
+```python Python icon="python" expandable
+from harnest.sdk import lifecycle
+
+# Portable durability store hooks (run statuses, waits, basic leases, and A2A tasks):
+lifecycle.durability_store(
+    save_run_status=save_run_status_fn,    # persist response status & output record
+    get_run_status=get_run_status_fn,      # fetch response record by run_id
+    list_run_statuses=list_run_statuses_fn,# list response records by user_id + limit
+    save_wait=save_wait_fn,                # persist pending approval or client-tool continuation
+    get_wait=get_wait_fn,                  # fetch pending wait by continuation_id
+    list_waits=list_waits_fn,              # list pending waits for user_id
+    delete_wait=delete_wait_fn,            # remove resolved or expired wait record
+    acquire_lease=acquire_lease_fn,        # acquire distributed run lease -> bool
+    release_lease=release_lease_fn,        # release distributed run lease
+    save_a2a_task=save_a2a_task_fn,        # persist A2A task record
+    get_a2a_task=get_a2a_task_fn,          # fetch A2A task record by task_id
+    list_a2a_tasks=list_a2a_tasks_fn,      # list A2A task records by user_id, limit, offset
+)
+
+# Custom payload encoding or encryption (both encode and decode required):
+lifecycle.durability_codec(
+    encode=encode_fn,  # (ctx, req) -> bytes | str
+    decode=decode_fn,  # (ctx, req) -> Any
+)
+```
+
+```ts TypeScript icon="js" expandable
+import { lifecycle } from "@harnest/sdk";
+
+// Portable durability store hooks (run statuses, waits, basic leases, and A2A tasks):
+lifecycle.durabilityStore({
+  saveRunStatus: saveRunStatusFn,     // persist response status & output record
+  getRunStatus: getRunStatusFn,       // fetch response record by run_id
+  listRunStatuses: listRunStatusesFn, // list response records by user_id + limit
+  saveWait: saveWaitFn,               // persist pending approval or client-tool continuation
+  getWait: getWaitFn,                 // fetch pending wait by continuation_id
+  listWaits: listWaitsFn,             // list pending waits for user_id
+  deleteWait: deleteWaitFn,           // remove resolved or expired wait record
+  acquireLease: acquireLeaseFn,       // acquire distributed run lease -> boolean
+  releaseLease: releaseLeaseFn,       // release distributed run lease
+  saveA2ATask: saveA2ATaskFn,         // persist A2A task record
+  getA2ATask: getA2ATaskFn,           // fetch A2A task record by task_id
+  listA2ATasks: listA2ATasksFn,       // list A2A task records by user_id, limit, offset
+});
+
+// Custom payload encoding or encryption (both encode and decode required):
+lifecycle.durabilityCodec({
+  encode: encodeFn, // (ctx, { value }) -> string | Uint8Array
+  decode: decodeFn, // (ctx, { data }) -> unknown
+});
+```
+
+</CodeGroup>
+
+Go also provides prebuilt PostgreSQL and Redis session store adapters under `sdk/go/stores/{postgres,redis}` (`harnest.RegisterSessionStore`) and direct `*harnest.Registry` registration helpers (`RegisterDurabilityStore`, `RegisterDurabilityCodec`) for native Go interface implementations (including `LeasedDurabilityStore` for `WaitForSignal` and `SendSignal`).
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for exact method signatures and record types.

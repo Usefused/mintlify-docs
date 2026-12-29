@@ -1,21 +1,30 @@
 ---
-icon: "play"
 title: "Run evaluations and read the results"
 sidebarTitle: "Run and compare"
 description: "Run your eval sets, find out why a case failed, and stop a bad change in CI."
 ---
 
-```bash
+Run `harnest test . --evals` to verify your agent against every eval set under `tests/evals/`, inspect failing cases, and gate pull requests in CI. Because evals invoke your real models and tools after unit tests pass, point side-effecting tools at staging or test endpoints before running them.
+
+```bash title="Run unit tests and offline eval sets"
 harnest test . --evals
 ```
 
-This starts your real agent, asks every question, and scores the answers. It calls your real model and your real tools, so it takes time and costs money. If a tool sends an email, it sends one for each case. Point tools at a test system first.
+This compiles your agent, runs unit tests under `tests/unit/` first (`go test`, `node --test`, and `python -m unittest`), and—if unit tests pass—executes every `*.evalset.json` file with the built-in `"harnest"` runner.
 
-Unit tests run before the evals. If a unit test fails, the evals do not start.
+---
 
-## Find out why a case failed
+## Read the CLI summary and JSON report
 
-The command prints a long report in JSON. Save it, and then ask for what you need. This lists every score:
+By default, `harnest test . --evals` prints a concise human-readable summary to stdout, including one `FAILED` line per failing check so you do not need to open a JSON file to see what broke:
+
+```text
+Native evals (business): 1 passed, 1 failed, 0 not evaluated (total 2)
+  FAILED stock/one_product: response_match_score scored 0.42, needs 0.60
+Executed eval runners: harnest(failed) (status=failed)
+```
+
+To inspect every per-turn metric, score, and actual response, write the structured `EvalRunResult` JSON file with `--eval-output`:
 
 ```bash
 harnest test . --evals --no-output --eval-output results.json
@@ -26,15 +35,13 @@ jq -r '.evalSetResults[].evalCaseResults[] | .evalId as $case
 ```
 
 ```text
-one_product  tool_trajectory_avg_score  1.0   passed
-one_product  response_match_score       0.42  failed
-one_product  tool_call_count_v1         1.0   informational
-one_product  token_usage_v1             20.0  informational
+one_product	tool_trajectory_avg_score	1	passed
+one_product	response_match_score	0.42	failed
 ```
 
-`informational` lines are measurements, such as the number of tokens. They never fail a case.
+When runners are configured in `config.yaml` or selected with `--eval-runner`, `--eval-output results.json` also writes a sibling `results.json.runners.json` summary (`kind: "EvalRunnerSummary"`).
 
-Then compare the expected answer with the real one:
+Compare expected and actual answers for failing cases:
 
 ```bash
 jq '.evalSetResults[].evalCaseResults[]
@@ -44,28 +51,38 @@ jq '.evalSetResults[].evalCaseResults[]
      actual: .actualInvocation.finalResponse.parts[0].text}' results.json
 ```
 
-Now decide who is wrong. If the agent's answer is bad, fix the agent. If it is good but worded differently, the score is too strict. Choose a [better score](/harnest/build/evaluations/metrics) rather than lowering the threshold until everything passes.
+Decide what needs to change: if the agent's answer is wrong, fix the instructions or tools. If the wording differs but the meaning is correct, add a rubric or custom `Judge` check instead of lowering `response_match_score` until everything passes. See [Choose a score](/harnest/build/evaluations/metrics).
 
-You can also run a set in the Playground. Run `harnest serve .`, open it, and click **Evals**. It shows the same scores next to the conversation, which is easier to read while you work on a prompt.
+You can also run ad-hoc checks and inspect eval suites in the local Playground: run `harnest serve .`, open the Playground, and select **Evals**.
 
-## Decide about extra tool calls
+---
 
-An agent may call a helpful tool that you did not list. `--eval-trajectory` says whether that is fine:
+## Control tool trajectory strictness
 
-| Value | Passes when |
-|---|---|
-| `business` (default) | All expected calls happened in this order. Extra calls are allowed |
-| `strict` | Exactly the expected calls happened, with the same arguments, and nothing else |
+An agent may call an extra read-only lookup tool that you did not list in `intermediateData.toolUses`. Use `--eval-trajectory` (or `"trajectory"` in `tests/evals/test_config.json`) to choose whether extra calls are allowed:
 
 ```bash
 harnest test . --evals --eval-trajectory strict
 ```
 
-Use `strict` where an extra call costs money or changes something.
+```jsonc title="Trajectory modes — business (default) vs. strict" expandable
+{
+  // "business" (default) — every expected tool call must occur in order with subset-matching
+  //                        arguments; extra tool calls and extra argument keys are allowed.
+  // "strict"             — the exact sequence of expected tool calls must occur with identical
+  //                        deep-equal arguments and zero extra calls.
+  "trajectory": "strict",
+  "criteria": {
+    "tool_trajectory_avg_score": 1.0
+  }
+}
+```
 
-## Stop a bad change in CI
+---
 
-The command fails if any case fails, so a CI job needs nothing more. Keep the report even when it fails, because that is when you need it:
+## Run evaluations in CI
+
+`harnest test . --evals` exits non-zero whenever a runtime error occurs, an export fails, or any eval case fails. Upload the JSON report even on failure so reviewers can inspect failing turns:
 
 ```yaml .github/workflows/evals.yml
 name: Evaluations
@@ -75,10 +92,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Install the harnest command here.
+      # Install the harnest CLI binary here.
       - run: harnest test . --evals --no-output --eval-output results.json
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          DECISION_MODEL: ${{ vars.DECISION_MODEL }}
+          DECISION_MODEL_BASE_URL: ${{ vars.DECISION_MODEL_BASE_URL }}
+          DECISION_MODEL_API_KEY: ${{ secrets.DECISION_MODEL_API_KEY }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -87,32 +107,132 @@ jobs:
           retention-days: 7
 ```
 
-Two runs of the same agent can give different scores, because models are not exact. If a case passes only sometimes, improve the agent or the score. Do not run it again until it is green.
-
 <Warning>
-  The report contains the complete conversations, tool results, and user IDs. Use invented data in eval sets, and do not publish the file.
+  `results.json` contains full prompts, assistant responses, and tool outputs. Use synthetic test data in eval sets and never publish eval reports publicly.
 </Warning>
 
-## What is different from a running server
+---
 
-- Sessions are kept in memory and are gone after the run.
-- [Tasks](/harnest/build/tasks) do not run, and schedules do not start. Test those with a [smoke test](/harnest/build/testing-and-compilation#smoke-tests).
-- ADK controls the run, also for LangGraph agents, so some ADK plugins behave differently from a real request.
+## Run evaluations programmatically
 
-## When something goes wrong
+When you embed Harnest inside an application or custom test suite, call `Evaluate` / `evaluate` directly on a live or compiled `Runtime`. It runs the same scoring engine and returns the same `EvalRunResult` structure as `harnest test . --evals`:
 
-| What you see | What to do |
+<CodeGroup dropdown>
+
+```go run_eval.go icon="golang"
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"harnest.dev/harnest/embedded"
+)
+
+// runSuite executes a compiled bundle against a single eval set file and prints the summary.
+func runSuite(ctx context.Context, bundleDir, evalSetPath string) error {
+	rt, err := embedded.StartBundle(ctx, bundleDir, embedded.Options{})
+	if err != nil {
+		return err
+	}
+	defer rt.Close()
+
+	raw, err := os.ReadFile(evalSetPath)
+	if err != nil {
+		return err
+	}
+	report, err := rt.Evaluate(ctx, embedded.Evaluation{
+		Set:    raw,
+		UserID: "ci-user",
+		Config: embedded.EvaluationConfig{Trajectory: "strict"},
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("status=%s passed=%d failed=%d\n", report.Status, report.Summary.PassedCases, report.Summary.FailedCases)
+	// Return an error so CI scripts exit non-zero on failures.
+	if report.Summary.FailedCases > 0 {
+		return fmt.Errorf("%d eval case(s) failed", report.Summary.FailedCases)
+	}
+	return nil
+}
+```
+
+```python run_eval.py icon="python"
+import asyncio
+import json
+from pathlib import Path
+from harnest.sdk import Runtime
+
+
+async def run_suite(bundle_dir: str, eval_set_path: str) -> None:
+    """Execute a compiled bundle against one eval set and fail on regressions."""
+    eval_set = json.loads(Path(eval_set_path).read_text(encoding="utf-8"))
+    async with Runtime.from_bundle(bundle_dir) as rt:
+        report = await rt.evaluate(eval_set, user_id="ci-user", config={"trajectory": "strict"})
+        summary = report["summary"]
+        print(f"status={report['status']} passed={summary['passedCases']} failed={summary['failedCases']}")
+        # Raise on any failed case so CI exits non-zero.
+        if summary["failedCases"] > 0:
+            raise SystemExit(f"{summary['failedCases']} eval case(s) failed")
+
+
+asyncio.run(run_suite("./dist/bundle", "tests/evals/stock.evalset.json"))
+```
+
+```ts run_eval.ts icon="js"
+import { readFileSync } from "node:fs";
+import { Runtime } from "@harnest/sdk";
+
+/** Execute a compiled bundle against one eval set and exit non-zero on failures. */
+async function runSuite(bundleDir: string, evalSetPath: string): Promise<void> {
+  const evalSet = JSON.parse(readFileSync(evalSetPath, "utf8"));
+  const rt = Runtime.fromBundle(bundleDir);
+  await rt.start();
+  try {
+    const report = await rt.evaluate(evalSet, {
+      userId: "ci-user",
+      config: { trajectory: "strict" },
+    });
+    console.log(`status=${report.status} passed=${report.summary.passedCases} failed=${report.summary.failedCases}`);
+    // Exit non-zero when any case fails in CI.
+    if (report.summary.failedCases > 0) {
+      throw new Error(`${report.summary.failedCases} eval case(s) failed`);
+    }
+  } finally {
+    await rt.close();
+  }
+}
+
+await runSuite("./dist/bundle", "tests/evals/stock.evalset.json");
+```
+
+</CodeGroup>
+
+---
+
+## Differences from a serving process
+
+- Each eval case runs in an isolated in-memory session (`eval_<setId>_<caseId>`) that is discarded when the command finishes.
+- Offline eval runs do not consume the live `DailyLimit` budget configured in `lifecycle/evals_improvement`, and test results are never written into the live scores database.
+- Queued [tasks](/harnest/build/tasks) and cron schedules do not execute during offline eval replay. Verify background tasks and HTTP endpoints with [smoke tests](/harnest/build/testing-and-compilation#smoke-tests).
+
+---
+
+## Troubleshooting
+
+<Accordion title="Troubleshooting evaluation runs (8 common issues)">
+
+| Symptom | Fix |
 |---|---|
-| `--eval-output requires --evals` | Add `--evals` |
-| No eval sets were found | Add a file that ends in `.evalset.json` directly in `tests/evals/` |
-| The ID does not match | Make `eval_set_id` the same as the file name |
-| There is no results file | The agent did not compile, or a unit test failed. Look further up in the output |
-| The status is `error` | Something broke while the agent ran, so there is no score. Read `error.message`. It is usually a missing key |
-| A score is `not_evaluated` | The score did not have what it needs, such as an expected answer. This counts as not passed |
-| Results from a judge change each time | Raise [`numSamples`](/harnest/build/evaluations/metrics#ask-a-model-to-judge), or make the rule clearer |
-| LangGraph refuses the input | Use only text in `userContent`. Test images and audio with a smoke test |
-| It costs too much | Count the agent's calls, the simulated user's, and those of each judge times `numSamples` |
+| `evaluation selections require --evals` | Add `--evals` whenever you pass `--eval-runner`, `--eval-judge`, `--eval-exporter`, or `--no-eval-export`. |
+| `0 passed, 0 failed, 0 not evaluated (total 0)` | Add at least one `*.evalset.json` file under `tests/evals/`. |
+| `evalset missing evalSetId` | Set `evalSetId` (or `eval_set_id`) at the top level of the `.evalset.json` file. |
+| No `--eval-output` file written | Compilation or unit tests failed before the eval lane started; inspect earlier output. |
+| Report `status` is `"error"` | A model call, tool, or judge returned an infrastructure error. Inspect `error.message` (commonly a missing API key or unreachable URL). |
+| Metric `evalStatus` is `"not_evaluated"` | The metric had no input to grade (for example, `tool_trajectory_avg_score` with no `intermediateData`, or `response_rubric_score` with no `rubrics`). |
+| `config.yaml cannot load` error | Remove external code runner or non-model judge packages from `spec.evaluation` and call your package from `Judge` in `lifecycle/evals_improvement` instead. |
+| `evals_improvement.judge must return scores from 0 to 1` | Ensure every score returned by your `Judge` function is a finite number between `0` and `1` and that at least one score is returned. |
 
-For ADK agents that use an older workflow type, such as `SequentialAgent`: a plugin must not return an answer from `before_run_callback`. Harnest refuses it during evals. Return `None`, and give the answer from the agent.
-
-See the [API overview](/harnest/reference/api/overview) for the full evaluation report format.
+</Accordion>

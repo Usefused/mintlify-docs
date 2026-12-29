@@ -1,119 +1,432 @@
 ---
-icon: "file-code"
 title: "More kinds of scores"
 sidebarTitle: "More kinds of scores"
-description: "Call a scoring service, use your own scale, reuse a judge, or work with ADK's own types."
+description: "Call a scoring service, normalize external scales, combine rules with typed decisions, or run evaluators in any language."
 ---
 
-[Write your own score](/harnest/build/evaluations/custom-metrics) explains the basics. This page has four variations for when a simple rule is not enough.
+[Write your own score](/harnest/build/evaluations/custom-metrics) covers single deterministic rules inside `lifecycle/evals_improvement`. Use the four patterns below to call an external HTTP scoring service, combine deterministic rules with `JudgeRun`, branch on test vs. live runs, or delegate scoring to a non-SDK evaluator over the Unit protocol.
 
-## Ask your own service
+---
 
-Your company may already have a service that checks answers. The function can be `async` and call it:
+## Call an external scoring service and normalize its scale
 
-```python lib/company_quality.py
-import os
+Harnest requires every score returned by `Judge` to be a finite number in `[0, 1]`. If your internal quality service returns a `0`–`100` percentage or a `1`–`5` rating, convert and clamp it to `[0, 1]` before returning `Judgement`:
 
-import httpx
+<CodeGroup dropdown>
 
-from harnest.evals import MetricContext, MetricScore, metric
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
 
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"time"
 
-@metric
-async def company_quality(context: MetricContext) -> MetricScore:
-    """Ask the quality service to score this conversation."""
-    turns = [turn.model_dump(mode="json", by_alias=True) for turn in context.actual]
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(
-            os.environ["QUALITY_URL"],
-            headers={"Authorization": f"Bearer {os.environ['QUALITY_TOKEN']}"},
-            json={"turns": turns},
-        )
-    result = response.raise_for_status().json()
-    return MetricScore(score=result["score"], evidence=result["reason"])
-```
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-Install `httpx` in your evaluation environment. If the service fails, the evaluation stops with an error, so a broken service never looks like a good agent. Do not put tokens in `evidence`, because it is saved in the report.
+// normalizePercent maps a 0-100 external percentage into the [0, 1] range Harnest requires.
+func normalizePercent(pct float64) float64 {
+	return math.Max(0, math.Min(1, pct/100.0))
+}
 
-The function sends complete conversations. Use invented data in your eval sets.
+// scoreExternal calls an HTTP grading service and converts its 0-100 score into [0, 1].
+func scoreExternal(ctx context.Context, run harnest.RunToJudge) (harnest.Judgement, error) {
+	payload, err := json.Marshal(map[string]any{
+		"source":   run.Source,
+		"messages": run.Messages,
+		"answer":   run.Answer,
+	})
+	if err != nil {
+		return harnest.Judgement{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, os.Getenv("QUALITY_URL"), bytes.NewReader(payload))
+	if err != nil {
+		return harnest.Judgement{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("QUALITY_TOKEN"))
 
-## Use another scale
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return harnest.Judgement{}, err
+	}
+	defer resp.Body.Close()
+	// Treat non-2xx responses as evaluator errors so broken services never pass silently.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return harnest.Judgement{}, fmt.Errorf("quality service returned HTTP %d", resp.StatusCode)
+	}
+	var body struct {
+		Percent float64 `json:"percent"`
+		Reason  string  `json:"reason"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return harnest.Judgement{}, err
+	}
+	return harnest.Judgement{
+		Scores:  map[string]float64{"company_quality": normalizePercent(body.Percent)},
+		Reasons: map[string]string{"company_quality": body.Reason},
+	}, nil
+}
 
-Scores do not have to be between 0 and 1. If the service returns a percentage, set the threshold on the same scale and describe the range:
-
-```json tests/evals/test_config.json
-{
-  "criteria": {"company_quality": 85.0},
-  "customMetrics": {
-    "company_quality": {
-      "codeConfig": {"name": "harnest.lib.company_quality.company_quality"},
-      "metricInfo": {
-        "metricName": "company_quality",
-        "description": "Percentage from the quality service.",
-        "metricValueInfo": {"interval": {"minValue": 0.0, "maxValue": 100.0}}
-      }
-    }
-  }
+// init wires the external service with a 0.85 pass score (equivalent to 85%).
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		PassScore:  0.85,
+		DailyLimit: 500,
+		Version:    "company-quality-v1",
+		Select:     harnest.SampleRuns(0.1),
+		Judge:      scoreExternal,
+		OnResult:   harnest.RecordScores,
+	})
 }
 ```
 
-`metricInfo` is only a description for people and tools. It does not convert the number.
+```python lifecycle/evals_improvement.py icon="python"
+import json
+import os
+from urllib.request import Request, urlopen
 
-## Reuse a judge
-
-If you already have a [judge](/harnest/build/models-and-libraries/typed-decisions/judges) for routing or for real conversations, use the same one before a release. Then both give the same verdict:
-
-```python lib/billing.py
-from harnest.evals import metric
-from harnest.judges import Judge
+from harnest.sdk import lifecycle, record_scores, sample_runs
 
 
-@Judge.function("invoice_steps", version="1", metered=False)
-def invoice_steps(state) -> bool:
-    """The answer explains where to find an invoice."""
-    answer = state["answer"].casefold()
-    return "billing" in answer and "invoices" in answer
+def normalize_percent(pct: float) -> float:
+    """Map an external 0-100 percentage into Harnest's required [0, 1] range."""
+    return max(0.0, min(1.0, float(pct) / 100.0))
 
 
-check_invoice = metric(invoice_steps)
-```
-
-Register `harnest.lib.billing.check_invoice` under `customMetrics`. The judge is asked once for each turn and gets the real question and the final answer. It does not see your expected answer or the tool calls. If you need those, write a normal score.
-
-## Work with ADK's types
-
-`@metric` is a thin layer over ADK. Without it, you can register a function that ADK calls directly. Do this if you bring one from an ADK project, or need details that `MetricScore` does not have.
-
-```python lib/native_score.py
-from google.adk.evaluation.eval_metrics import EvalStatus
-from google.adk.evaluation.evaluator import EvaluationResult, PerInvocationResult
-
-
-def short_answer(metric, actual, expected, scenario) -> EvaluationResult:
-    """Every answer has at most 60 words."""
-    threshold = metric.criterion.threshold
-    rows = []
-    for turn in actual:
-        parts = turn.final_response.parts if turn.final_response else []
-        words = " ".join(part.text for part in parts or [] if part.text).split()
-        score = 1.0 if 0 < len(words) <= 60 else 0.0
-        rows.append(PerInvocationResult(
-            actual_invocation=turn,
-            score=score,
-            eval_status=EvalStatus.PASSED if score >= threshold else EvalStatus.FAILED,
-        ))
-    overall = sum(row.score for row in rows) / len(rows) if rows else 0.0
-    return EvaluationResult(
-        overall_score=overall,
-        overall_eval_status=EvalStatus.PASSED if overall >= threshold else EvalStatus.FAILED,
-        per_invocation_results=rows,
+def score_external(ctx, run: dict) -> dict:
+    """Call an external HTTP quality service and normalize its percentage score."""
+    data = json.dumps({
+        "source": run["source"],
+        "messages": run.get("messages", []),
+        "answer": run.get("answer", ""),
+    }).encode("utf-8")
+    req = Request(
+        os.environ["QUALITY_URL"],
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {os.environ['QUALITY_TOKEN']}",
+        },
+        method="POST",
     )
+    # Non-2xx responses raise HTTPError so offline evals halt with status "error".
+    with urlopen(req, timeout=20) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+    return {
+        "scores": {"company_quality": normalize_percent(result["percent"])},
+        "reasons": {"company_quality": str(result.get("reason") or "")},
+    }
+
+
+lifecycle.evals_improvement(
+    pass_score=0.85,
+    daily_limit=500,
+    version="company-quality-v1",
+    select=sample_runs(0.1),
+    judge=score_external,
+    on_result=record_scores,
+)
 ```
 
-Return exactly one row for each turn. The command decides whether the case passes from the average of the rows, not from `overall_score`, so keep the two the same. See the [API overview](/harnest/reference/api/overview) for evaluation result contracts.
+```ts lifecycle/evals_improvement.ts icon="js"
+import { lifecycle, recordScores, sampleRuns } from "@harnest/sdk";
 
-This works for LangGraph agents as well. Harnest gives the function the same ADK types with the question, the answer, and the tool calls. LangGraph's private state is not in there.
+/** Map an external 0-100 percentage into Harnest's required [0, 1] range. */
+function normalizePercent(pct: number): number {
+  return Math.max(0, Math.min(1, pct / 100));
+}
+
+lifecycle.evalsImprovement({
+  passScore: 0.85,
+  dailyLimit: 500,
+  version: "company-quality-v1",
+  select: sampleRuns(0.1),
+  /** Call an external HTTP quality service and normalize its percentage score. */
+  async judge(ctx, run) {
+    const resp = await fetch(process.env.QUALITY_URL ?? "", {
+      method: "POST",
+      signal: ctx.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${process.env.QUALITY_TOKEN ?? ""}`,
+      },
+      body: JSON.stringify({
+        source: run.source,
+        messages: run.messages,
+        answer: run.answer,
+      }),
+    });
+    // Reject non-2xx responses so broken infrastructure never looks like a pass.
+    if (!resp.ok) {
+      throw new Error(`quality service returned HTTP ${resp.status}`);
+    }
+    const result = (await resp.json()) as { percent: number; reason?: string };
+    return {
+      scores: { company_quality: normalizePercent(result.percent) },
+      reasons: result.reason ? { company_quality: result.reason } : undefined,
+    };
+  },
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+Keep credentials out of `reasons`, because offline test reports include them. Use synthetic data in `.evalset.json` files whenever an external service receives full transcripts.
+
+---
+
+## Combine deterministic rules with `JudgeRun`
+
+You can run free deterministic rules alongside Harnest's built-in decision-model checks in the same `Judge` function by wrapping `JudgeRun` (`judge_run` / `judgeRun`):
+
+<CodeGroup dropdown>
+
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
+
+import (
+	"context"
+	"strings"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init combines a deterministic billing check with built-in DecisionModel checks.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		Checks: map[string]string{
+			"resolved": "Did the agent solve what the user asked for?",
+		},
+		PassScore:  0.8,
+		DailyLimit: 500,
+		Select:     harnest.SampleRuns(0.1),
+		Judge: func(ctx context.Context, run harnest.RunToJudge) (harnest.Judgement, error) {
+			// Run Harnest's built-in DecisionModel checks first.
+			verdict, err := harnest.JudgeRun(ctx, run)
+			if err != nil {
+				return harnest.Judgement{}, err
+			}
+			// Add a free deterministic check into the same Judgement map.
+			lower := strings.ToLower(run.Answer)
+			if strings.Contains(lower, "billing") && strings.Contains(lower, "invoices") {
+				verdict.Scores["invoice_steps"] = 1.0
+			} else {
+				verdict.Scores["invoice_steps"] = 0.0
+			}
+			return verdict, nil
+		},
+		OnResult: harnest.RecordScores,
+	})
+}
+```
+
+```python lifecycle/evals_improvement.py icon="python"
+from harnest.sdk import judge_run, lifecycle, record_scores, sample_runs
+
+
+async def judge_combined(ctx, run: dict) -> dict:
+    """Combine built-in DecisionModel checks with a deterministic billing rule."""
+    verdict = await judge_run(ctx, run)
+    scores = dict(verdict.get("scores") or {})
+    answer = str(run.get("answer") or "").lower()
+    scores["invoice_steps"] = 1.0 if ("billing" in answer and "invoices" in answer) else 0.0
+    return {"scores": scores, "reasons": verdict.get("reasons") or {}}
+
+
+lifecycle.evals_improvement(
+    checks={"resolved": "Did the agent solve what the user asked for?"},
+    pass_score=0.8,
+    daily_limit=500,
+    select=sample_runs(0.1),
+    judge=judge_combined,
+    on_result=record_scores,
+)
+```
+
+```ts lifecycle/evals_improvement.ts icon="js"
+import { judgeRun, lifecycle, recordScores, sampleRuns } from "@harnest/sdk";
+
+lifecycle.evalsImprovement({
+  checks: { resolved: "Did the agent solve what the user asked for?" },
+  passScore: 0.8,
+  dailyLimit: 500,
+  select: sampleRuns(0.1),
+  /** Combine built-in DecisionModel checks with a deterministic billing rule. */
+  async judge(ctx, run) {
+    const verdict = await judgeRun(ctx, run);
+    const lower = run.answer.toLowerCase();
+    return {
+      scores: {
+        ...verdict.scores,
+        invoice_steps: lower.includes("billing") && lower.includes("invoices") ? 1 : 0,
+      },
+      reasons: verdict.reasons,
+    };
+  },
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+---
+
+## Compare against `expected` on tests only
+
+Offline test cases supply `run.Source == "test"` and `run.Expected` (from `finalResponse` in `.evalset.json`), whereas live traffic supplies `run.Source == "run"` and an empty `Expected`. Branch on `Source` when you want reference-based scoring during `harnest test . --evals` and reference-free scoring in production:
+
+<CodeGroup dropdown>
+
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
+
+import (
+	"context"
+	"strings"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init checks reference alignment during tests and non-empty responses on live runs.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		PassScore: 0.8,
+		Version:   "dual-mode-v1",
+		Judge: func(_ context.Context, run harnest.RunToJudge) (harnest.Judgement, error) {
+			// Compare against expected answer only during offline eval runs.
+			if run.Source == "test" && run.Expected != "" {
+				score := 0.0
+				if strings.Contains(strings.ToLower(run.Answer), strings.ToLower(run.Expected)) {
+					score = 1.0
+				}
+				return harnest.Judgement{Scores: map[string]float64{"reference_check": score}}, nil
+			}
+			// Score live runs using a reference-free completeness invariant.
+			score := 0.0
+			if len(strings.Fields(run.Answer)) >= 5 {
+				score = 1.0
+			}
+			return harnest.Judgement{Scores: map[string]float64{"answer_complete": score}}, nil
+		},
+		OnResult: harnest.RecordScores,
+	})
+}
+```
+
+```python lifecycle/evals_improvement.py icon="python"
+from harnest.sdk import lifecycle, record_scores
+
+
+def judge_dual_mode(ctx, run: dict) -> dict:
+    """Use expected reference answers in tests and a reference-free rule on live runs."""
+    expected = str(run.get("expected") or "")
+    answer = str(run.get("answer") or "")
+    if run.get("source") == "test" and expected:
+        score = 1.0 if expected.lower() in answer.lower() else 0.0
+        return {"scores": {"reference_check": score}}
+    score = 1.0 if len(answer.split()) >= 5 else 0.0
+    return {"scores": {"answer_complete": score}}
+
+
+lifecycle.evals_improvement(
+    pass_score=0.8,
+    version="dual-mode-v1",
+    judge=judge_dual_mode,
+    on_result=record_scores,
+)
+```
+
+```ts lifecycle/evals_improvement.ts icon="js"
+import { lifecycle, recordScores } from "@harnest/sdk";
+
+lifecycle.evalsImprovement({
+  passScore: 0.8,
+  version: "dual-mode-v1",
+  /** Use expected reference answers in tests and a reference-free rule on live runs. */
+  judge(_ctx, run) {
+    if (run.source === "test" && run.expected) {
+      const score = run.answer.toLowerCase().includes(run.expected.toLowerCase()) ? 1 : 0;
+      return { scores: { reference_check: score } };
+    }
+    const score = run.answer.trim().split(/\s+/).filter(Boolean).length >= 5 ? 1 : 0;
+    return { scores: { answer_complete: score } };
+  },
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+---
+
+## Run an evaluator in any language
+
+If your scoring library is written in a language without a Harnest SDK (for example Rust, Ruby, or Perl), wrap it as a private `kind: "hook"` unit over the [Unit protocol reference](/harnest/reference/unit-protocol), declare the executable under `spec.units` in `config.yaml`, and bind the `judge` step to that hook name:
+
+```yaml config.yaml
+spec:
+  units:
+    custom:
+      artifact: company/judge
+      mode: serve
+```
+
+<CodeGroup dropdown>
+
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init delegates the judge step to a non-SDK hook unit named company_judge.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		PassScore: 0.9,
+		Version:   "company-judge-v1",
+		Select:    harnest.SampleRuns(0.1),
+		Units:     map[string]string{"judge": "company_judge"},
+		OnResult:  harnest.RecordScores,
+	})
+}
+```
+
+```python lifecycle/evals_improvement.py icon="python"
+from harnest.sdk import lifecycle, record_scores, sample_runs
+
+lifecycle.evals_improvement(
+    pass_score=0.9,
+    version="company-judge-v1",
+    select=sample_runs(0.1),
+    judge="company_judge",
+    on_result=record_scores,
+)
+```
+
+```ts lifecycle/evals_improvement.ts icon="js"
+import { lifecycle, recordScores, sampleRuns } from "@harnest/sdk";
+
+lifecycle.evalsImprovement({
+  passScore: 0.9,
+  version: "company-judge-v1",
+  select: sampleRuns(0.1),
+  judge: "company_judge",
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+The external unit receives `RunToJudge` JSON as `input` and replies with `{"scores": {"metric_name": 1.0}, "reasons": {"metric_name": "..."}}`.
 
 <Warning>
-  A score is Python code that runs with your keys in its environment. Review scores from other people before you run them.
+  Custom `Judge` functions and external unit executables run with your environment variables. Review third-party evaluators before running them with production keys.
 </Warning>

@@ -1,5 +1,4 @@
 ---
-icon: "chart-line"
 title: "Send business activity to Threadify"
 sidebarTitle: "Threadify"
 description: "Record what the agent did for each customer, without sending the conversation itself."
@@ -9,11 +8,15 @@ Standard telemetry is built for engineers: it tracks model calls, token usage, a
 
 By forwarding only selected session and tool outcomes to [Threadify](https://threadify.dev), each session becomes a business thread while prompts, replies, and tool arguments remain private. Your existing [OTLP telemetry](/harnest/runtime/telemetry) keeps working unchanged.
 
-## Wire Threadify hooks in Go
+---
 
-Use a `harnest.SpanExporter` paired with lifecycle hooks (`OnSessionCreated`, `BeforeAgent`, `AfterTool`, and `OnToolError`) to emit only allowlisted tool outcomes and safe attributes:
+## Wire Threadify hooks
 
-```go lifecycle/threadify.go
+Register session, tool, and telemetry exporter callbacks in `lifecycle/` to emit only allowlisted tool outcomes and safe attributes:
+
+<CodeGroup dropdown>
+
+```go lifecycle/threadify.go icon="golang"
 package lifecycle
 
 import (
@@ -23,34 +26,154 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-func RegisterThreadifyHooks(reg *harnest.Registry) {
-	allowedTools := map[string]bool{
-		"lookup_order": true,
-		"issue_refund": true,
-	}
+var allowedThreadifyTools = map[string]bool{
+	"lookup_order": true,
+	"issue_refund": true,
+}
 
-	reg.OnSessionCreated(func(_ context.Context, req *harnest.SessionCreateHookRequest) error {
+// init registers session, tool, and span hooks that forward allowlisted business activity.
+func init() {
+	harnest.Lifecycle.OnSessionCreated(func(_ context.Context, req *harnest.SessionCreateHookRequest) error {
 		log.Printf("threadify.session_created session=%s", req.SessionID)
 		return nil
 	})
 
-	reg.AfterTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
-		if allowedTools[tc.ToolName] {
+	harnest.Lifecycle.AfterTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		// Emit completion events only for explicitly allowlisted business tools.
+		if allowedThreadifyTools[tc.ToolName] {
 			log.Printf("threadify.tool_completed session=%s tool=%s", tc.SessionID, tc.ToolName)
 		}
 		return nil
 	})
 
-	reg.OnToolError(func(_ context.Context, tc *harnest.ToolHookContext, err error) error {
-		if allowedTools[tc.ToolName] {
+	harnest.Lifecycle.OnToolError(func(_ context.Context, tc *harnest.ToolHookContext, _ error) error {
+		// Emit failure markers only for allowlisted tools without forwarding raw error payloads.
+		if allowedThreadifyTools[tc.ToolName] {
 			log.Printf("threadify.tool_failed session=%s tool=%s", tc.SessionID, tc.ToolName)
 		}
 		return nil
 	})
+
+	harnest.Lifecycle.Telemetry(harnest.TelemetryHooks{
+		Export: func(_ *harnest.Ctx, spans []harnest.ExportedSpan) error {
+			for _, span := range spans {
+				// Forward only spans tagged with an explicit business thread identifier.
+				if threadID, ok := span.Attributes["threadify.thread_id"]; ok {
+					log.Printf("threadify.span thread=%v name=%s", threadID, span.Name)
+				}
+			}
+			return nil
+		},
+	})
 }
 ```
 
-Replace the `log.Printf` calls with your Threadify exporter or OTLP collector call carrying `threadify.thread_id`.
+```python lifecycle/threadify.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
+
+ALLOWED_TOOLS = {"lookup_order", "issue_refund"}
+
+
+@lifecycle.session_created
+async def on_session_created(ctx: UnitContext, request: dict) -> dict:
+    """Record a new customer session as a business thread."""
+    ctx.log("info", f"threadify.session_created session={request.get('session_id', '')}")
+    return {}
+
+
+@lifecycle.after_tool
+async def on_tool_completed(ctx: UnitContext, request: dict) -> dict:
+    """Emit completion status for explicitly allowlisted business tools."""
+    tool_name = str((request.get("payload") or {}).get("tool") or "")
+    # Skip internal or non-business tools so only approved workflow steps are exported.
+    if tool_name in ALLOWED_TOOLS:
+        ctx.log("info", f"threadify.tool_completed session={request.get('session_id', '')} tool={tool_name}")
+    return {}
+
+
+@lifecycle.on_tool_error
+async def on_tool_failed(ctx: UnitContext, request: dict) -> dict:
+    """Emit failure status for allowlisted tools without logging raw payloads."""
+    tool_name = str((request.get("payload") or {}).get("tool") or "")
+    # Filter to allowlisted business tools before recording the failure.
+    if tool_name in ALLOWED_TOOLS:
+        ctx.log("warning", f"threadify.tool_failed session={request.get('session_id', '')} tool={tool_name}")
+    return {}
+
+
+def export_threadify_spans(ctx: UnitContext, batch: dict) -> None:
+    """Forward spans that carry a threadify.thread_id attribute."""
+    for span in batch.get("spans") or []:
+        attrs = span.get("attributes") or {}
+        # Export only spans tagged for Threadify business threads.
+        if "threadify.thread_id" in attrs:
+            ctx.log("info", f"threadify.span thread={attrs['threadify.thread_id']} name={span.get('name', '')}")
+
+
+lifecycle.telemetry(export=export_threadify_spans)
+```
+
+```ts lifecycle/threadify.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+const allowedTools = new Set(["lookup_order", "issue_refund"]);
+
+lifecycle.sessionCreated({
+  description: "Record a new customer session as a business thread.",
+  /** Emit a business thread start marker when a session is persisted. */
+  async run(ctx, request) {
+    ctx.log("info", `threadify.session_created session=${String(request.session_id ?? "")}`);
+    return {};
+  },
+});
+
+lifecycle.afterTool({
+  description: "Emit completion markers for allowlisted business tools.",
+  /** Forward tool completions only for allowlisted business tools. */
+  async run(ctx, request) {
+    const payload = (request.payload as Record<string, unknown> | undefined) ?? {};
+    const toolName = String(payload.tool ?? "");
+    // Skip tools outside the explicit business allowlist.
+    if (allowedTools.has(toolName)) {
+      ctx.log("info", `threadify.tool_completed session=${String(request.session_id ?? "")} tool=${toolName}`);
+    }
+    return {};
+  },
+});
+
+lifecycle.onToolError({
+  description: "Emit failure markers for allowlisted business tools.",
+  /** Record allowlisted tool failures without exposing sensitive arguments. */
+  async run(ctx, request) {
+    const payload = (request.payload as Record<string, unknown> | undefined) ?? {};
+    const toolName = String(payload.tool ?? "");
+    // Filter to allowlisted business tools before emitting a failure event.
+    if (allowedTools.has(toolName)) {
+      ctx.log("warning", `threadify.tool_failed session=${String(request.session_id ?? "")} tool=${toolName}`);
+    }
+    return {};
+  },
+});
+
+lifecycle.telemetry({
+  /** Export only spans tagged with a Threadify thread identifier. */
+  export(ctx, batch) {
+    for (const span of batch.spans) {
+      const threadId = span.attributes?.["threadify.thread_id"];
+      // Ignore spans that do not belong to an explicit business thread.
+      if (threadId !== undefined) {
+        ctx.log("info", `threadify.span thread=${String(threadId)} name=${span.name}`);
+      }
+    }
+  },
+});
+```
+
+</CodeGroup>
+
+Replace the log statements with your Threadify exporter or OTLP collector call carrying `threadify.thread_id`.
+
+---
 
 ## What to send vs. keep out
 
@@ -60,9 +183,11 @@ Replace the `log.Printf` calls with your Threadify exporter or OTLP collector ca
 | Outcomes for explicitly allowlisted business tools | Raw tool arguments, results, or unlisted tools |
 | Allowlisted scalar attributes (for example `order.id`, up to 256 chars) | User IDs, tokens, headers, or `gen_ai.*` / `llm.*` attributes |
 
+---
+
 ## What to know before production
 
 - Validate credentials and collector reachability at startup so missing configuration fails fast.
 - Route the initial requests of a session to the same replica when creating external thread records to avoid duplicates.
 - Do not treat business telemetry as your sole compliance audit log—dropped spans should never block agent responses.
-- See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SpanExporter` and lifecycle hook contexts.
+- See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for telemetry exporter hooks and lifecycle hook contexts.

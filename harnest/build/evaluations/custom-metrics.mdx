@@ -1,138 +1,413 @@
 ---
-icon: "ruler"
 title: "Write your own score"
 sidebarTitle: "Write your own score"
-description: "Turn a rule of your business into a Python function that scores every answer."
+description: "Turn a business rule into a custom scorer in Go, Python, or TypeScript for offline eval sets and live runs."
 ---
 
-Built-in scores do not know your business. Perhaps every answer about stock must name the product code, because the customer may have asked about two. That is easy to check with code, costs nothing, and gives the same result each time.
+Write deterministic domain rules (such as verifying that every inventory reply cites a product SKU like `A1`) as code in `lib/` and call them from `Judge` in `lifecycle/evals_improvement`. That single scorer is fast, free, repeatable, and grades **both** offline `harnest test . --evals` cases and live production traffic.
 
-If the rule needs judgment, such as "the tone is friendly", use a [rubric](/harnest/build/evaluations/metrics#give-the-judge-your-own-rules) instead.
+For criteria requiring natural-language judgment (such as tone or completeness), use [`Checks` with `JudgeRun`](/harnest/build/evaluations/metrics#semantic-checks) or [`response_rubric_score`](/harnest/build/evaluations/metrics#rubric-grading) instead.
 
-## Write the function
+---
 
-<CodeGroup>
+## Scaffold and wire a custom scorer
 
-```python lib/answer_rules.py
-import re
+Run `harnest add eval names-product --metric custom` to generate a starter scorer in `lib/` matching your project's language (`go`, `python`, or `ts`). If `lifecycle/evals_improvement` does not exist yet, create it with `harnest add lifecycle evals_improvement`.
 
-from harnest.evals import MetricContext, MetricScore, metric
+Implement the business rule in `lib/answer_rules.*`:
 
+<CodeGroup dropdown>
 
-def names_a_product(answer: str) -> bool:
-    """A product code is one letter and one or more digits, such as A1."""
-    return re.search(r"\b[A-Z]\d+\b", answer) is not None
+```go lib/answer_rules.go icon="golang"
+package lib
 
+import "regexp"
 
-def answer_text(turn) -> str:
-    """Return what the agent said in one turn."""
-    parts = turn.final_response.parts if turn.final_response else []
-    return " ".join(part.text for part in parts or [] if part.text)
+var skuPattern = regexp.MustCompile(`\b[A-Z]\d+\b`)
 
-
-@metric
-def names_product(context: MetricContext) -> list[MetricScore]:
-    """Give each answer 1 if it names a product, and 0 if it does not."""
-    scores = []
-    for turn in context.actual:
-        answer = answer_text(turn)
-        passed = names_a_product(answer)
-        scores.append(MetricScore(
-            score=1.0 if passed else 0.0,
-            evidence=None if passed else f"No product code in: {answer}",
-        ))
-    return scores
-```
-
-```json tests/evals/test_config.json
-{
-  "criteria": {
-    "names_product": 1.0
-  },
-  "customMetrics": {
-    "names_product": {
-      "codeConfig": {"name": "harnest.lib.answer_rules.names_product"}
-    }
-  }
+// ScoreNamesProduct returns 1.0 when answer cites a product SKU like A1, or 0.0 otherwise.
+func ScoreNamesProduct(answer string) float64 {
+	// Require at least one uppercase-letter + digits SKU token in the answer.
+	if skuPattern.MatchString(answer) {
+		return 1.0
+	}
+	return 0.0
 }
 ```
 
-```python tests/unit/test_answer_rules.py
-from lib.answer_rules import names_a_product
+```python lib/answer_rules.py icon="python"
+import re
+
+SKU_PATTERN = re.compile(r"\b[A-Z]\d+\b")
 
 
-def test_names_a_product():
-    assert names_a_product("We have 7 of A1 in stock.")
-    assert not names_a_product("We have plenty in stock.")
+def score_names_product(answer: str) -> float:
+    """Return 1.0 when answer cites a product SKU like A1, or 0.0 otherwise."""
+    return 1.0 if SKU_PATTERN.search(answer or "") else 0.0
 ```
 
-```bash Run it
-harnest test . --evals
+```ts lib/answer_rules.ts icon="js"
+const SKU_PATTERN = /\b[A-Z]\d+\b/;
+
+/** Return 1 when answer cites a product SKU like A1, or 0 otherwise. */
+export function scoreNamesProduct(answer: string): number {
+  return SKU_PATTERN.test(answer || "") ? 1 : 0;
+}
 ```
 
 </CodeGroup>
 
-- **`@metric`** turns the function into a score. It gets a `MetricContext`, where `context.actual` is the list of turns that really happened.
-- **Return one `MetricScore` for each turn**, or a single one for the whole conversation.
-- **`evidence`** is the reason. It appears in the report, so write what would help you fix the problem.
-- **In the config**, `customMetrics` says where the function is, and `criteria` says which score passes. The names must be the same in both. A file in `lib/` is imported as `harnest.lib`.
+Then import and call that rule from `Judge` in `lifecycle/evals_improvement.*`:
 
-Keep the rule itself in a small function of its own, like `names_a_product`. You can then test it without a model, in milliseconds. The unit test imports it from `lib`, not from `harnest.lib`.
+<CodeGroup dropdown>
 
-`harnest add eval names-product --metric custom` creates an empty file to start from.
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
 
-## What a score can look at
+import (
+	"context"
 
-| In `context` | What it is |
-|---|---|
-| `actual` | The turns that happened |
-| `expected` | The turns you wrote in the eval set. `None` for a simulated user, and possibly shorter or longer than `actual` |
-| `threshold` | The number from `criteria` |
-| `scenario` | The plan, for a [simulated user](/harnest/build/evaluations/simulations-and-live-evaluation) |
+	"github.com/usefused/harnest/sdk/go/harnest"
+	"shop/lib"
+)
 
-Each turn has `user_content`, `final_response`, and `intermediate_data`, which holds the tool calls. This one fails if the agent looks up the same product twice:
-
-```python lib/tool_rules.py
-from google.adk.evaluation.eval_case import get_all_tool_calls
-
-from harnest.evals import MetricContext, MetricScore, metric
-
-
-@metric
-def one_lookup(context: MetricContext) -> MetricScore:
-    """Fail a conversation that looks up the same product twice."""
-    seen = []
-    for turn in context.actual:
-        for call in get_all_tool_calls(turn.intermediate_data):
-            if call.name == "check_stock":
-                seen.append(call.args["sku"])
-    repeated = len(seen) - len(set(seen))
-    return MetricScore(score=0.0 if repeated else 1.0, evidence=f"Looked up: {seen}")
+// init registers the custom SKU check for both live runs and `harnest test --evals`.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		PassScore: 1.0,
+		Version:   "names-product-v1",
+		Select:    harnest.SampleRuns(1.0),
+		Judge: func(_ context.Context, run harnest.RunToJudge) (harnest.Judgement, error) {
+			score := lib.ScoreNamesProduct(run.Answer)
+			reason := ""
+			// Explain failures for offline test output (reasons are never stored on live runs).
+			if score < 1.0 {
+				reason = "missing product code in answer"
+			}
+			return harnest.Judgement{
+				Scores:  map[string]float64{"names_product": score},
+				Reasons: map[string]string{"names_product": reason},
+			}, nil
+		},
+		OnResult: harnest.RecordScores,
+	})
+}
 ```
 
-Look at the tool calls when you want to know what the agent *did*. An answer can say "I checked" when it did not.
+```python lifecycle/evals_improvement.py icon="python"
+from harnest.sdk import lifecycle, record_scores, sample_runs
+from lib.answer_rules import score_names_product
 
-## Pass, fail, or no opinion
 
-- If the rule is broken, return a low score. Do not raise an error.
-- If there is nothing to check, return `MetricScore(None)`. The turn is then `not_evaluated` and left out of the average. If no turn gets a score, the case does not pass.
-- If your code raises an error, the whole evaluation stops with the status `error`. That is right for a broken score, and wrong for a bad answer.
+def judge_answer(ctx, run: dict) -> dict:
+    """Score whether the agent's final answer names a product SKU."""
+    score = score_names_product(run.get("answer", ""))
+    reasons = {}
+    # Include diagnostic text for offline test reports (never saved on live runs).
+    if score < 1.0:
+        reasons["names_product"] = "missing product code in answer"
+    return {"scores": {"names_product": score}, "reasons": reasons}
 
-The score of the case is the average of its turns. With a threshold of `1.0`, every turn must pass.
 
-## If it does not work
+lifecycle.evals_improvement(
+    pass_score=1.0,
+    version="names-product-v1",
+    select=sample_runs(1.0),
+    judge=judge_answer,
+    on_result=record_scores,
+)
+```
+
+```ts lifecycle/evals_improvement.ts icon="js"
+import { lifecycle, recordScores, sampleRuns } from "@harnest/sdk";
+import { scoreNamesProduct } from "../lib/answer_rules";
+
+lifecycle.evalsImprovement({
+  passScore: 1.0,
+  version: "names-product-v1",
+  select: sampleRuns(1.0),
+  /** Score whether the agent's final answer names a product SKU. */
+  judge(_ctx, run) {
+    const score = scoreNamesProduct(run.answer);
+    const reasons: Record<string, string> = {};
+    // Include diagnostic text for offline test reports (never saved on live runs).
+    if (score < 1) {
+      reasons.names_product = "missing product code in answer";
+    }
+    return { scores: { names_product: score }, reasons };
+  },
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+Run your unit tests and offline eval sets together:
+
+```bash
+harnest test . --evals
+```
+
+Keep the pure scoring logic in `lib/` so you can unit-test it without calling a model:
+
+<CodeGroup dropdown>
+
+```go tests/unit/answer_rules_test.go icon="golang"
+package unit
+
+import (
+	"testing"
+
+	"shop/lib"
+)
+
+// TestScoreNamesProduct verifies SKU detection with and without a product code.
+func TestScoreNamesProduct(t *testing.T) {
+	if got := lib.ScoreNamesProduct("We have 7 of A1 in stock."); got != 1.0 {
+		t.Fatalf("expected 1.0, got %v", got)
+	}
+	if got := lib.ScoreNamesProduct("We have plenty in stock."); got != 0.0 {
+		t.Fatalf("expected 0.0, got %v", got)
+	}
+}
+```
+
+```python tests/unit/test_answer_rules.py icon="python"
+import unittest
+from lib.answer_rules import score_names_product
+
+
+class TestAnswerRules(unittest.TestCase):
+    """Verify SKU detection without invoking an LLM."""
+
+    def test_score_names_product(self) -> None:
+        self.assertEqual(score_names_product("We have 7 of A1 in stock."), 1.0)
+        self.assertEqual(score_names_product("We have plenty in stock."), 0.0)
+```
+
+```ts tests/unit/answer_rules.test.ts icon="js"
+import assert from "node:assert/strict";
+import test from "node:test";
+import { scoreNamesProduct } from "../../lib/answer_rules";
+
+/** Verify SKU detection without invoking an LLM. */
+test("scoreNamesProduct checks SKU presence", () => {
+  assert.equal(scoreNamesProduct("We have 7 of A1 in stock."), 1);
+  assert.equal(scoreNamesProduct("We have plenty in stock."), 0);
+});
+```
+
+</CodeGroup>
+
+`harnest test . --evals` automatically executes Go (`go test`), Python (`python -m unittest`), and Node/TypeScript (`node --test`) unit tests under `tests/unit/` before starting any eval sets.
+
+---
+
+## What `Judge` receives (`RunToJudge`)
+
+Every `Judge` invocation receives a `RunToJudge` payload containing the run source, opening prompt, final answer, optional expected reply, configured `Checks`, full message transcript, and run metadata.
+
+<CodeGroup dropdown>
+
+```go title="Go — harnest.RunToJudge, FinishedRun & Message" icon="golang" expandable
+// Passed as the second argument to Judge(ctx, run):
+type RunToJudge struct {
+	FinishedRun                     // embedded run metadata (fields below)
+	Source   string                 // "run" for live traffic; "test" for `harnest test --evals` and Runtime.Evaluate
+	Request  string                 // opening user (or scheduled) prompt for this run/turn
+	Answer   string                 // agent's final assistant reply text
+	Expected string                 // expected finalResponse from .evalset.json (empty on live runs)
+	Checks   map[string]string      // check map configured on EvalsImprovementConfig
+	Messages []Message              // ordered transcript including tool calls and tool results
+}
+
+type FinishedRun struct {
+	RunID     string                // unique completed run identifier
+	SessionID string                // conversation session identifier
+	UserID    string                // owning user identifier
+	Agent     string                // logical agent name
+	Scheduled bool                  // true when a schedule started the turn instead of a user
+}
+
+type Message struct {
+	Role string                     // "user", "assistant", "tool", or "schedule"
+	Text string                     // message, tool-call, or tool-result text
+	Tool string                     // tool name when the line represents a tool call or tool result (optional)
+}
+```
+
+```python title="Python — RunToJudge dict keys" icon="python" expandable
+# Passed as the second argument to judge(ctx, run):
+run = {
+    "source": "run",                # "run" for live traffic; "test" for `harnest test --evals` and Runtime.evaluate
+    "request": "How many A1 left?", # opening user (or scheduled) prompt for this run/turn
+    "answer": "We have 7 of A1.",   # agent's final assistant reply text
+    "expected": "",                 # expected finalResponse from .evalset.json (omitted/empty on live runs)
+    "checks": {},                   # dict[str, str] — check map configured on lifecycle.evals_improvement
+    "messages": [                   # list[dict] — ordered transcript including tool calls and tool results
+        {
+            "role": "assistant",    # "user", "assistant", "tool", or "schedule"
+            "text": "...",          # message, tool-call, or tool-result text
+            "tool": "check_stock",  # optional — tool name on tool calls and tool results
+        }
+    ],
+    "run_id": "resp_8a91bc",        # unique completed run identifier
+    "session_id": "sess_412",       # conversation session identifier
+    "user_id": "user_7",            # owning user identifier
+    "agent": "shop",                # logical agent name
+    "scheduled": False,             # True when a schedule started the turn instead of a user
+}
+```
+
+```ts title="TypeScript — RunToJudge, FinishedRun & ConversationLine" icon="js" expandable
+// Passed as the second argument to judge(ctx, run):
+export interface RunToJudge extends FinishedRun {
+  source: "run" | "test";           // "run" for live traffic; "test" for `harnest test --evals` and Runtime.evaluate
+  request: string;                  // opening user (or scheduled) prompt for this run/turn
+  answer: string;                   // agent's final assistant reply text
+  expected?: string;                // expected finalResponse from .evalset.json (omitted on live runs)
+  checks: Record<string, string>;   // check map configured on lifecycle.evalsImprovement
+  messages: ConversationLine[];     // ordered transcript including tool calls and tool results
+}
+
+export interface FinishedRun {
+  run_id: string;                   // unique completed run identifier
+  session_id: string;               // conversation session identifier
+  user_id: string;                  // owning user identifier
+  agent: string;                    // logical agent name
+  scheduled: boolean;               // true when a schedule started the turn instead of a user
+}
+
+export interface ConversationLine {
+  role: string;                     // "user", "assistant", "tool", or "schedule"
+  text: string;                     // message, tool-call, or tool-result text
+  tool?: string;                    // optional — tool name on tool calls and tool results
+}
+```
+
+</CodeGroup>
+
+---
+
+## Inspect tool calls in `Messages`
+
+Tool invocations and tool results appear in `run.Messages` with the `Tool` / `tool` field populated (`role: "assistant"` for tool calls and `role: "tool"` for tool results). Use this to verify tool usage rules—for example, ensuring `check_stock` is not called more than once per turn:
+
+<CodeGroup dropdown>
+
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
+
+import (
+	"context"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init verifies that the agent calls check_stock at most once per turn.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		PassScore: 1.0,
+		Version:   "one-lookup-v1",
+		Judge: func(_ context.Context, run harnest.RunToJudge) (harnest.Judgement, error) {
+			lookups := 0
+			for _, msg := range run.Messages {
+				// Count assistant tool-call messages invoking check_stock.
+				if msg.Role == "assistant" && msg.Tool == "check_stock" {
+					lookups++
+				}
+			}
+			score := 1.0
+			reason := ""
+			if lookups > 1 {
+				score = 0.0
+				reason = "called check_stock multiple times in one turn"
+			}
+			return harnest.Judgement{
+				Scores:  map[string]float64{"one_lookup": score},
+				Reasons: map[string]string{"one_lookup": reason},
+			}, nil
+		},
+		OnResult: harnest.RecordScores,
+	})
+}
+```
+
+```python lifecycle/evals_improvement.py icon="python"
+from harnest.sdk import lifecycle, record_scores
+
+
+def judge_one_lookup(ctx, run: dict) -> dict:
+    """Fail any turn that invokes check_stock more than once."""
+    lookups = sum(
+        1
+        for msg in run.get("messages", [])
+        if msg.get("role") == "assistant" and msg.get("tool") == "check_stock"
+    )
+    if lookups > 1:
+        return {
+            "scores": {"one_lookup": 0.0},
+            "reasons": {"one_lookup": f"called check_stock {lookups} times"},
+        }
+    return {"scores": {"one_lookup": 1.0}}
+
+
+lifecycle.evals_improvement(
+    pass_score=1.0,
+    version="one-lookup-v1",
+    judge=judge_one_lookup,
+    on_result=record_scores,
+)
+```
+
+```ts lifecycle/evals_improvement.ts icon="js"
+import { lifecycle, recordScores } from "@harnest/sdk";
+
+lifecycle.evalsImprovement({
+  passScore: 1.0,
+  version: "one-lookup-v1",
+  /** Fail any turn that invokes check_stock more than once. */
+  judge(_ctx, run) {
+    const lookups = run.messages.filter(
+      (msg) => msg.role === "assistant" && msg.tool === "check_stock",
+    ).length;
+    if (lookups > 1) {
+      return {
+        scores: { one_lookup: 0 },
+        reasons: { one_lookup: `called check_stock ${lookups} times` },
+      };
+    }
+    return { scores: { one_lookup: 1 } };
+  },
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+---
+
+## Thresholds, ranges, and error handling
+
+- **Score range:** Every value in `Scores` must be a finite number in `[0, 1]`, and `Scores` must contain at least one entry. Returning an empty map or an out-of-range value triggers an evaluator error (`status: "error"`).
+- **Pass threshold:** In `harnest test . --evals`, each score passes when `score >= PassScore` (default `0.5`). You can override the threshold for any individual custom score name in `tests/evals/test_config.json` under `criteria` (for example, `{"criteria": {"names_product": 1.0}}`).
+- **Return low scores for bad answers; return errors only for broken infrastructure.** Returning an error halts `harnest test . --evals` with status `error` and records live runs with status `error`.
+
+---
+
+## Troubleshooting
 
 | Problem | Check |
 |---|---|
-| The score is not found | The name is in both `criteria` and `customMetrics` |
-| The function cannot be imported | The path starts with `harnest.lib`, and then has the file name and the function name |
-| `metric must return one score per actual invocation` | The list you return must be as long as `context.actual` |
+| Custom score does not appear in `harnest test . --evals` | Verify `lifecycle/evals_improvement.{go,py,ts}` exists and registers `EvalsImprovement` / `evals_improvement` / `evalsImprovement`. |
+| `evals_improvement.judge must return scores from 0 to 1` | Confirm `scores` is non-empty and every number is between `0.0` and `1.0`. |
+| Different threshold needed for one eval set | Add a per-set `<set>.test_config.json` overriding `criteria.<metric_name>`. |
 
 <CardGroup cols={2}>
   <Card title="More kinds of scores" icon="file-code" href="/harnest/build/evaluations/create-custom-evals">
-    Call your own scoring service, use another scale, or reuse a judge.
+    Call an external service, combine rules with `JudgeRun`, or score in any language.
   </Card>
-  <Card title="Score real conversations" icon="wave-square" href="/harnest/build/evaluations/online-evaluation">
-    Apply rules to what users ask in production.
+  <Card title="Score real replies" icon="wave-square" href="/harnest/build/evaluations/online-evaluation">
+    Configure sampling, daily limits, and score storage for production traffic.
   </Card>
 </CardGroup>

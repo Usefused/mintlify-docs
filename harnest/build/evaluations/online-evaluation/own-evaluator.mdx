@@ -1,122 +1,253 @@
 ---
-icon: "share-from-square"
 title: "Use your own scorer"
 sidebarTitle: "Your own scorer"
 description: "Let Harnest choose the replies, and score them in a separate service or a nightly job."
 ---
 
-Scoring does not have to happen in the agent's server. Perhaps your data team has a service for it, or it needs a large machine, or people do it by hand. In this case, Harnest puts the chosen replies in a queue. Your scorer takes them, works in its own time, and writes the scores back.
+Your team may already operate a grading microservice, a custom rubric library, or an asynchronous evaluation pipeline. Harnest gives you two ways to connect your own scorer depending on how your workflow runs:
 
-## Put replies in the queue
+1. **Unified `Judge` in `lifecycle/evals_improvement`** — call your package or HTTP scoring service from one function that grades **both** live runs (`source: "run"`) and offline `harnest test . --evals` cases (`source: "test"`).
+2. **`OnlineEvaluator` background worker** — process leased background `OnlineEvent` jobs (including tool observations and outcomes) with bounded retries, automatic redaction, and persistence to `spec.storage.evals`.
 
-Return `evals.defer` instead of `evals.evaluate`:
+---
 
-```python lifecycle/review.py
-from harnest import evals
+## Call your own package or service from `Judge`
 
+This is the recommended approach for most teams. Harnest handles selection (`Select`), daily call limits (`DailyLimit`), score validation (`[0, 1]`), version tagging (`Version`), storage (`spec.storage.evals`), and offline test pass/fail gating (`PassScore`).
 
-@evals.online(store="quality", name="external")
-def review_tools(event: evals.Event):
-    if not event.tool_error:
-        return None
-    return evals.defer(
-        metrics={"tool_accuracy": "2", "helpfulness": "1"},
-        reason="tool_failure",
-        capture={"trace_id": event.trace_id},
-    )
+<CodeGroup dropdown>
+
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// scoreWithService sends one run to an external grading HTTP service and returns [0, 1] scores.
+func scoreWithService(ctx context.Context, run harnest.RunToJudge) (harnest.Judgement, error) {
+	body, err := json.Marshal(map[string]any{
+		"source":   run.Source,
+		"request":  run.Request,
+		"answer":   run.Answer,
+		"expected": run.Expected,
+	})
+	if err != nil {
+		return harnest.Judgement{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, os.Getenv("SCORER_URL"), bytes.NewReader(body))
+	if err != nil {
+		return harnest.Judgement{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("SCORER_TOKEN"))
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return harnest.Judgement{}, err
+	}
+	defer resp.Body.Close()
+	// Fail explicitly on non-2xx responses so broken infrastructure is recorded as status "error".
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return harnest.Judgement{}, fmt.Errorf("scorer returned HTTP %d", resp.StatusCode)
+	}
+	var out harnest.Judgement
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return harnest.Judgement{}, err
+	}
+	return out, nil
+}
+
+// init connects the external scoring service to both live runs and offline evals.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		PassScore:  0.8,
+		DailyLimit: 500,
+		Version:    "scorer-v2",
+		Select:     harnest.SampleRuns(0.2),
+		Judge:      scoreWithService,
+		OnResult:   harnest.RecordScores,
+	})
+}
 ```
 
-`metrics` lists the scores you want, each with its version. Harnest does not know what they mean. Your scorer does. `capture` gives the scorer what it needs, here a trace ID to look up the details.
-
-## Score them
-
-This worker takes one job at a time and writes the scores back. It needs the same [store](/harnest/build/evaluations/online-evaluation#choose-a-store), so use PostgreSQL if it runs on another machine.
-
-<CodeGroup>
-
-```python score_worker.py
-import asyncio
+```python lifecycle/evals_improvement.py icon="python"
+import json
 import os
+from urllib.request import Request, urlopen
 
-from harnest import evals
-from harnest.evals import PostgresEvalStore
-
-from scoring import score_reply
+from harnest.sdk import lifecycle, record_scores, sample_runs
 
 
-async def main() -> None:
-    store = PostgresEvalStore(os.environ["QUALITY_DATABASE_URL"], namespace="support-prod")
-    await store.start()
-    try:
-        while True:
-            leases = await store.claim_evaluations(
-                "support", configuration="external", limit=1, lease_seconds=60
-            )
-            if not leases:
-                await asyncio.sleep(10)
-                continue
-            lease = leases[0]
-            scores = [
-                evals.Score(
-                    metric=check.metric,
-                    version=check.version,
-                    status="scored",
-                    score=await score_reply(lease.result.capture, check.metric),
-                )
-                for check in lease.result.assignment.metrics
-            ]
-            await store.complete_evaluation(lease, scores=scores)
-    finally:
-        await store.close()
+def score_with_service(ctx, run: dict) -> dict:
+    """Send one run to an external grading HTTP service and return [0, 1] scores."""
+    payload = json.dumps({
+        "source": run["source"],
+        "request": run["request"],
+        "answer": run["answer"],
+        "expected": run.get("expected", ""),
+    }).encode("utf-8")
+    req = Request(
+        os.environ["SCORER_URL"],
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {os.environ['SCORER_TOKEN']}",
+        },
+        method="POST",
+    )
+    # Any non-2xx status raises HTTPError, recording the run with status "error".
+    with urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
-asyncio.run(main())
+lifecycle.evals_improvement(
+    pass_score=0.8,
+    daily_limit=500,
+    version="scorer-v2",
+    select=sample_runs(0.2),
+    judge=score_with_service,
+    on_result=record_scores,
+)
 ```
 
-```python scoring.py
-async def score_reply(capture: dict | None, metric: str) -> float:
-    """Replace this with your service. Return a number from 0 to 1."""
-    return 1.0
+```ts lifecycle/evals_improvement.ts icon="js"
+import { lifecycle, recordScores, sampleRuns } from "@harnest/sdk";
+
+lifecycle.evalsImprovement({
+  passScore: 0.8,
+  dailyLimit: 500,
+  version: "scorer-v2",
+  select: sampleRuns(0.2),
+  /** Send one run to an external grading HTTP service and return [0, 1] scores. */
+  async judge(ctx, run) {
+    const resp = await fetch(process.env.SCORER_URL ?? "", {
+      method: "POST",
+      signal: ctx.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${process.env.SCORER_TOKEN ?? ""}`,
+      },
+      body: JSON.stringify({
+        source: run.source,
+        request: run.request,
+        answer: run.answer,
+        expected: run.expected ?? "",
+      }),
+    });
+    // Throw on non-2xx responses so broken services record status "error" instead of passing.
+    if (!resp.ok) {
+      throw new Error(`scorer returned HTTP ${resp.status}`);
+    }
+    return resp.json();
+  },
+  onResult: recordScores,
+});
 ```
 
 </CodeGroup>
 
-`"support"` is the agent's name and `"external"` is the `name` in the decorator. `namespace` must be the same as in the agent.
+- `run.Source` / `run["source"]` / `run.source` is `"run"` for live traffic and `"test"` for `harnest test . --evals`.
+- Return at least one numeric score in `[0, 1]`. Optional `reasons` appear in offline test output and are never persisted for live runs.
+- Wrap `RecordScores` in `OnResult` if you also want to enqueue a job in your own message broker or notify an internal webhook after scores are saved.
 
-A worker *claims* a job for 60 seconds. Other workers do not see it during that time, so you can run several. If a worker crashes, the job becomes free again after the 60 seconds.
+---
 
-| Situation | What to do |
-|---|---|
-| A check takes longer than the claim | Call `await store.renew_evaluation(lease, lease_seconds=60)` in time and continue with the claim it returns. `None` means that you lost it, so stop |
-| Your service is down for a moment | Call `await store.retry_evaluation(lease, delay_seconds=30)` |
-| `complete_evaluation` returns `False` | Someone else finished the job, or your claim ran out. Nothing was written |
+## Score leased events with `OnlineEvaluator`
 
-All scores of a job are saved together. They then appear next to the others in the [Playground](/harnest/build/evaluations/online-evaluation/judges-and-results#read-the-scores).
+When you want a background worker receiving leased `OnlineEvent` assignments directly—including `outcome`, `response_id`, `session_id`, and redacted tool `observations`—register `OnlineEvaluator` (`@lifecycle.online_evaluator` / `lifecycle.onlineEvaluator`).
 
-## Only read the queue
+Harnest buffers admitted terminal turns in an in-process worker queue, leases each event with up to 3 attempts (45-second timeout per attempt), redacts and persists the returned score map to `spec.storage.evals`, records an audit event, and delivers the committed record to `EvalExporter` when configured.
 
-If your system keeps its own list of what is done, you can read the jobs without claiming them. They stay in the queue until they expire:
+<CodeGroup dropdown>
 
-```python export_pending.py
-async def pending_checks(store):
-    cursor = None
-    while True:
-        page = await store.evaluations(
-            "support", configuration="external", mode="defer", cursor=cursor
-        )
-        for row in page.items:
-            for check in row.assignment.metrics:
-                yield row.record_id, row.capture, check.metric, check.version
-        cursor = page.next_cursor
-        if cursor is None:
-            return
+```go lifecycle/online_worker.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init registers a background OnlineEvaluator scoring leased turn events.
+func init() {
+	harnest.Lifecycle.OnlineEvaluator(func(_ *harnest.Ctx, lease map[string]any) (map[string]any, error) {
+		assignment, _ := lease["assignment"].(map[string]any)
+		event, _ := assignment["event"].(map[string]any)
+		outcome, _ := event["outcome"].(string)
+		// Score 1 when the turn completed without terminal failure.
+		completed := 0.0
+		if outcome == "completed" {
+			completed = 1.0
+		}
+		return map[string]any{"completed": completed}, nil
+	})
+}
 ```
 
-## Give the scorer the conversation
+```python lifecycle/online_worker.py icon="python"
+from harnest.sdk import lifecycle
 
-By default, the scorer does not see what people wrote. To include it:
 
-1. Add a [`project` function](/harnest/build/evaluations/online-evaluation/judges-and-results#add-a-judge) that decides which text may leave the agent.
-2. Pass `retain_evidence=True` to `evals.defer`.
+@lifecycle.online_evaluator
+async def score_leased_event(ctx, lease: dict) -> dict:
+    """Score one leased online evaluation assignment in the background."""
+    event = (lease.get("assignment") or {}).get("event") or {}
+    completed = 1.0 if event.get("outcome") == "completed" else 0.0
+    return {"completed": completed}
+```
 
-The text is then in `lease.result.assignment.evidence`. Anyone who can read the database can read it. To see which jobs belong to the same conversation, set a [`conversation_secret`](/harnest/build/evaluations/online-evaluation/saved-conversations#save-whole-conversations).
+```ts lifecycle/online_worker.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.onlineEvaluator(async (_ctx, lease) => {
+  const assignment = (lease.assignment ?? {}) as Record<string, unknown>;
+  const event = (assignment.event ?? {}) as Record<string, unknown>;
+  // Return a non-empty score map; empty maps trigger a retry up to 3 attempts.
+  const completed = event.outcome === "completed" ? 1 : 0;
+  return { completed };
+});
+```
+
+</CodeGroup>
+
+Each `lease` object passed to `OnlineEvaluator` follows this structure:
+
+```jsonc title="OnlineEvaluator lease payload — all fields" expandable
+{
+  "worker_id": "worker-1",                  // active worker identifier holding the exclusive claim
+  "expires_at": "2026-12-28T15:04:50Z",     // RFC 3339 lease expiration timestamp (45s per attempt)
+  "assignment": {
+    "id": "assign_01J...",                  // unique deferred assignment identifier
+    "policy_name": "default",               // online evaluation policy name
+    "policy_version": "1",                  // policy version string
+    "attempts": 1,                          // delivery attempt count (up to 3 attempts)
+    "status": "leased",                     // queue status
+    "created_at": "2026-12-28T15:04:05Z",   // assignment enqueue timestamp
+    "event": {
+      "event_id": "evt_01J...",             // unique idempotency key for the turn event
+      "agent": "support",                   // logical agent name
+      "response_id": "resp_8a91bc",         // completed response identifier
+      "session_id": "sess_412",             // conversation session identifier
+      "user_id": "user_7",                  // owning user identifier
+      "outcome": "completed",               // terminal turn outcome ("completed", "failed", "error")
+      "observations": [],                   // redacted tool-call observations recorded during the turn
+      "metadata": {}                        // redacted allowlisted turn metadata
+    }
+  }
+}
+```
+
+Because `OnlineEvaluator` requires an active eval store to persist committed scores, set `spec.storage.evals` (for example `kind: sqlite` or `kind: postgres`) in `config.yaml`.
+
+---
+
+## Use an evaluator written in another language
+
+If your grading tool is written in a language without a Harnest SDK (for example Rust, Ruby, or Perl), serve it as a private `kind: "hook"` unit via `spec.units` in `config.yaml` and point `evals_improvement`'s `judge` step at its unit name. See [More kinds of scores](/harnest/build/evaluations/create-custom-evals#run-an-evaluator-in-any-language) and the [Unit protocol reference](/harnest/reference/unit-protocol).

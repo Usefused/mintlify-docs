@@ -1,5 +1,4 @@
 ---
-icon: "arrows-split-up-and-left"
 title: "Send traces and logs to several places"
 sidebarTitle: "Several destinations"
 description: "Use one system for debugging and another for audits."
@@ -7,15 +6,21 @@ description: "Use one system for debugging and another for audits."
 
 Your engineering team may view traces in one platform while compliance archives logs in another. Environment variables specify a single OTLP endpoint, so you have two ways to deliver telemetry to multiple backends.
 
+---
+
 ## Option 1: Fan out with an OpenTelemetry Collector (recommended)
 
 Point your agent at one [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) using the [single-destination environment variables](/harnest/runtime/telemetry/single-sink), and configure the collector to export to debugging, metrics, and archive backends. You can add or swap destinations without recompiling or restarting agents.
 
-## Option 2: Register a fan-out `SpanExporter` in Go
+---
 
-When you need custom routing or filtering inside the agent binary, implement `harnest.SpanExporter` to forward completed `ExportedSpan` batches to multiple sinks and register it with `harnest.RegisterTelemetryExporter`:
+## Option 2: Register a fan-out span exporter
 
-```go lifecycle/telemetry.go
+When you need custom routing or filtering inside the agent, register a telemetry exporter in `lifecycle/` that forwards each span batch to multiple destinations:
+
+<CodeGroup dropdown>
+
+```go lifecycle/telemetry.go icon="golang"
 package lifecycle
 
 import (
@@ -25,35 +30,99 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-type MultiExporter struct {
-	Sinks []harnest.SpanExporter
+// SpanSink represents one downstream telemetry backend.
+type SpanSink interface {
+	ExportSpans(ctx context.Context, spans []harnest.ExportedSpan) error
+	Shutdown(ctx context.Context) error
 }
 
-func (m *MultiExporter) ExportSpans(ctx context.Context, spans []harnest.ExportedSpan) error {
-	var errs []error
-	for _, sink := range m.Sinks {
-		if err := sink.ExportSpans(ctx, spans); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
+var telemetrySinks []SpanSink
 
-func (m *MultiExporter) Shutdown(ctx context.Context) error {
-	var errs []error
-	for _, sink := range m.Sinks {
-		if err := sink.Shutdown(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func RegisterMultiTelemetry(reg *harnest.Registry, sinks ...harnest.SpanExporter) {
-	reg.RegisterTelemetryExporter(&MultiExporter{Sinks: sinks})
+// init registers a fan-out telemetry exporter that delivers spans to every configured sink.
+func init() {
+	harnest.Lifecycle.Telemetry(harnest.TelemetryHooks{
+		Export: func(ctx *harnest.Ctx, spans []harnest.ExportedSpan) error {
+			var errs []error
+			for _, sink := range telemetrySinks {
+				// Record individual sink errors without blocking delivery to the remaining sinks.
+				if err := sink.ExportSpans(ctx, spans); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			return errors.Join(errs...)
+		},
+		Shutdown: func(ctx *harnest.Ctx) error {
+			var errs []error
+			for _, sink := range telemetrySinks {
+				// Flush every sink even if an earlier sink fails to close cleanly.
+				if err := sink.Shutdown(ctx); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			return errors.Join(errs...)
+		},
+	})
 }
 ```
 
-If one sink returns an error or times out, the remaining sinks still receive the batch. Set `HARNEST_OTEL_ENABLED=false` if you want to disable the environment-configured OTLP exporter while keeping your custom Go exporter active.
+```python lifecycle/telemetry.py icon="python"
+from collections.abc import Callable
+from harnest.sdk import UnitContext, lifecycle
 
-See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SpanExporter` and `ExportedSpan`.
+SINKS: list[Callable[[list[dict]], None]] = []
+
+
+def export_to_all(ctx: UnitContext, batch: dict) -> None:
+    """Deliver completed spans to every configured sink, isolating individual failures."""
+    spans = list(batch.get("spans") or [])
+    errors: list[str] = []
+    for sink in SINKS:
+        try:
+            sink(spans)
+        except Exception as exc:
+            # Record failures without preventing the remaining sinks from receiving spans.
+            errors.append(str(exc))
+    if errors:
+        raise RuntimeError("; ".join(errors))
+
+
+def shutdown_all() -> None:
+    """Flush buffered sink state on server shutdown."""
+    return None
+
+
+lifecycle.telemetry(export=export_to_all, shutdown=shutdown_all)
+```
+
+```ts lifecycle/telemetry.ts icon="js"
+import { lifecycle, type ExportedSpan } from "@harnest/sdk";
+
+type SpanSink = {
+  export(spans: ExportedSpan[]): Promise<void>;
+  shutdown?(): Promise<void>;
+};
+
+const sinks: SpanSink[] = [];
+
+lifecycle.telemetry({
+  /** Fan out each completed span batch to all configured sinks in parallel. */
+  async export(_ctx, batch) {
+    const results = await Promise.allSettled(sinks.map((sink) => sink.export(batch.spans)));
+    const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    // Surface failures only after every sink has been attempted.
+    if (failed.length > 0) {
+      throw new AggregateError(failed.map((f) => f.reason), "one or more telemetry sinks failed");
+    }
+  },
+  /** Flush all sinks during graceful shutdown. */
+  async shutdown() {
+    await Promise.allSettled(sinks.map((sink) => sink.shutdown?.()));
+  },
+});
+```
+
+</CodeGroup>
+
+If one sink returns an error or times out, the remaining sinks still receive the batch. Set `HARNEST_OTEL_ENABLED=false` if you want to disable the environment-configured OTLP exporter while keeping your custom exporter active.
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for telemetry exporter hooks and `ExportedSpan` fields.

@@ -1,292 +1,230 @@
 ---
-icon: "comments"
 title: "Sessions"
 sidebarTitle: "Sessions"
-description: "Keep conversations, and save your own data with them."
+description: "Continue conversations and store application state for each one."
 ---
 
-A session is one conversation between a user and your agent. After each answer, Harnest saves the messages. With the next question, it sends them to the model again. That is why a user can say "and the other one?" and be understood.
+A session identifies a conversation and stores both its transcript and per-conversation JSON state (such as the order a user is viewing). Pass `sessionId` on subsequent turns to continue the same conversation, or follow the [storage walkthrough](/harnest/runtime/checkpoints-and-storage#keep-a-preference-across-conversations) to compare session state with cross-conversation memory.
 
-## Choose where they are kept
-
-By default, Harnest stores sessions in memory with zero external setup, which clears on restart. For real users, configure built-in SQLite or wire one of the opt-in Go store modules (`sdk/go/stores/postgres` or `sdk/go/stores/redis`).
-
-<Tabs>
-  <Tab title="PostgreSQL">
-    ```go lifecycle/storage.go
-    package lifecycle
-
-    import (
-    	"context"
-    	"os"
-
-    	"github.com/usefused/harnest/sdk/go/harnest"
-    	"github.com/usefused/harnest/sdk/go/stores/postgres"
-    )
-
-    func RegisterStorage(ctx context.Context, reg *harnest.Registry) (*postgres.Store, error) {
-    	store, err := postgres.New(ctx, postgres.Config{
-    		DSN:          os.Getenv("DATABASE_URL"),
-    		TablePrefix:  "harnest_",
-    		CreateSchema: true,
-    	})
-    	if err != nil {
-    		return nil, err
-    	}
-    	reg.RegisterSessionStore(store)
-    	return store, nil
-    }
-    ```
-
-    `postgres.Store` implements `harnest.SessionStore` using `pgx/v5` and stores both session records and durable journal entries.
-  </Tab>
-  <Tab title="Redis">
-    ```go lifecycle/storage.go
-    package lifecycle
-
-    import (
-    	"os"
-
-    	"github.com/usefused/harnest/sdk/go/harnest"
-    	"github.com/usefused/harnest/sdk/go/stores/redis"
-    )
-
-    func RegisterStorage(reg *harnest.Registry) (*redis.Store, error) {
-    	store, err := redis.New(os.Getenv("REDIS_URL"), "harnest")
-    	if err != nil {
-    		return nil, err
-    	}
-    	reg.RegisterSessionStore(store)
-    	return store, nil
-    }
-    ```
-
-    Turn on persistence in Redis, and do not configure eviction policies that delete keys when memory is full. To reuse an existing `go-redis/v9` client, call `redis.NewWithClient(client, "harnest")`.
-  </Tab>
-  <Tab title="SQLite / Memory">
-    With no custom store registered, the Harnest runtime uses its built-in in-memory or SQLite session store with zero external dependencies. Use `harnest.RegisterSessionStore(store)` only when replacing the default backend or declaring protected state keys.
-  </Tab>
-</Tabs>
-
-When you compile your Go app or run `harnest serve . --reload`, close the returned store on shutdown (or register it with `harnest.RegisterResource`).
+---
 
 ## Use them from your app
 
-| Request | What it does |
-|---|---|
-| `POST /responses` without `sessionId` | Starts a conversation. The answer contains its `sessionId`. |
-| `POST /responses` with `sessionId` | Continues it. |
-| `GET /sessions` | Lists the user's conversations. |
-| `GET /sessions/{id}` | Returns one session with its messages. |
-| `DELETE /sessions/{id}` | Deletes it along with its data and pending waits. |
+Start a session automatically on your first `POST /responses` call, reuse its returned `sessionId` on later turns, and patch public session state from your app when needed:
 
-A user sees only their own sessions. See [HTTP API](/harnest/reference/http-api).
+```bash title="Start, continue, and patch a session"
+# 1. Start a conversation (returns a generated sessionId):
+curl -fsS http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Hi, I need help with order A-100."}'
+
+# 2. Continue the same conversation using that sessionId:
+curl -fsS http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"sessionId":"SESSION_ID","input":"Can you check its status?"}'
+
+# 3. Update public session state directly from your app:
+curl -fsS -X PATCH http://127.0.0.1:1907/sessions/SESSION_ID \
+  -H 'Content-Type: application/json' \
+  -d '{"stateDelta":{"activeOrder":"A-100"}}'
+```
+
+<Accordion title="Session HTTP endpoints (8 routes)">
+
+| Request | What it does |
+| --- | --- |
+| `POST /responses` without `sessionId` | Starts a conversation and returns its session ID. |
+| `POST /responses` with `sessionId` | Continues that conversation. |
+| `POST /sessions` | Creates a session explicitly, with optional initial `state`, expiry, and visibility. |
+| `GET /sessions` | Lists the caller's visible sessions. |
+| `GET /sessions/{id}` | Reads one session's metadata and public `state`. |
+| `GET /sessions/{id}/messages` | Reads the stored transcript. |
+| `PATCH /sessions/{id}` | Updates public state from the request's `stateDelta` object. |
+| `DELETE /sessions/{id}` | Removes the session and its journal and cleans up owned uploads and private schedules. |
+
+</Accordion>
+
+Harnest checks session ownership using the authenticated user ID. Without per-user authentication, callers can share the same principal. [HTTP API](/harnest/reference/http-api#core-routes) · [Authentication](/harnest/runtime/authentication-and-credentials)
+
+---
 
 ## Store session-scoped data
 
-Some facts belong to a single conversation rather than the message transcript. For example, a user opens order `A-100`, and the next three tools all work with that order. Save it in session state using `ctx.state`:
+Tools can read and write public JSON values (exposed in the HTTP session object's `state` field) or server-private values (omitted from native session endpoints). Return selected values from a tool whenever the model needs to see them:
 
-<CodeGroup>
+<CodeGroup dropdown>
 
-```typescript tools/open_order.ts
-import { s, tool } from "@harnest/sdk";
+```go Go icon="golang" expandable
+// Public state (visible in GET /sessions/{id} and AG-UI STATE_DELTA):
+var orderID string
+found, err := ctx.Session().Get("activeOrder", &orderID)            // read single key into out
+err         = ctx.Session().Set("activeOrder", "A-100")             // write single key
+err         = ctx.Session().Update(map[string]any{"step": 2})       // merge multiple keys
+err         = ctx.Session().Delete("draft")                         // remove key
 
-export default tool({
-  description: "Open an order. Other tools then work with this one.",
-  input: {
-    order_id: s.string().describe("Order identifier to open."),
-  },
-  async run(ctx, { order_id }) {
-    await ctx.state.set("order_id", order_id);
-    return `Order ${order_id} is open.`;
-  },
-});
+// Server-private state (omitted from HTTP session responses):
+var decision string
+found, err  = ctx.Session().GetServer("reviewDecision", &decision)  // read server-only key
+err         = ctx.Session().SetServer("reviewDecision", "approved") // write server-only key
+err         = ctx.Session().DeleteServer("reviewDecision")          // remove server-only key
 ```
 
-```typescript tools/add_note.ts
-import { s, tool } from "@harnest/sdk";
+```python Python icon="python" expandable
+# Public state (visible in GET /sessions/{id} and AG-UI STATE_DELTA):
+order_id = await ctx.state.get("activeOrder")                 # read single key (or None)
+await ctx.state.set("activeOrder", "A-100")                   # write single key
+await ctx.state.update({"step": 2})                           # merge multiple keys
+await ctx.state.delete("draft")                               # remove key
 
-export default tool({
-  description: "Add a note to the open order.",
-  input: {
-    text: s.string().describe("Note text to attach."),
-  },
-  async run(ctx, { text }) {
-    const orderId = await ctx.state.get<string>("order_id");
-    if (!orderId) {
-      return "No order is open. Ask the user which one they mean.";
-    }
-    const notes = (await ctx.state.get<string[]>("notes")) ?? [];
-    await ctx.state.set("notes", [...notes, text]);
-    return `Added a note to ${orderId}.`;
-  },
-});
+# Server-private state (omitted from HTTP session responses):
+decision = await ctx.state.server_get("reviewDecision")       # read server-only key
+await ctx.state.server_set("reviewDecision", "approved")      # write server-only key
+await ctx.state.server_delete("reviewDecision")               # remove server-only key
 ```
 
-```python tools/add_note.py
-from harnest.sdk import UnitContext, tool
+```ts TypeScript icon="js" expandable
+// Public state (visible in GET /sessions/{id} and AG-UI STATE_DELTA):
+const orderId = await ctx.state.get<string>("activeOrder");      // read single key (or undefined)
+await ctx.state.set("activeOrder", "A-100");                     // write single key
+await ctx.state.update({ step: 2 });                             // merge multiple keys
+await ctx.state.delete("draft");                                 // remove key
 
-
-@tool(description="Add a note to the open order.")
-async def add_note(ctx: UnitContext, text: str) -> str:
-    order_id = await ctx.state.get("order_id")
-    if not order_id:
-        return "No order is open. Ask the user which one they mean."
-    notes = (await ctx.state.get("notes")) or []
-    await ctx.state.set("notes", [*notes, text])
-    return f"Added a note to {order_id}."
+// Server-private state (omitted from HTTP session responses):
+const decision = await ctx.state.serverGet<string>("reviewDecision"); // read server-only key
+await ctx.state.serverSet("reviewDecision", "approved");              // write server-only key
+await ctx.state.serverDelete("reviewDecision");                       // remove server-only key
 ```
 
 </CodeGroup>
 
-The model does not see session state directly; it sees only what your tools return. Values must be JSON-serializable. Use `ctx.state.update({...})` to write several keys at once, `ctx.state.delete(key)` to remove one, and `ctx.state.namespace("orders")` to isolate keys by feature.
+Use server-private state for values such as an internal review decision. Public keys protected from client writes remain readable in public `state`: reserve exact keys with `harnest.Lifecycle.ProtectedStateKeys("owner")` in Go, `configure_app(runtime={"protected_state_keys": ["owner"]})` in Python, or `configureApp({ runtime: { protectedStateKeys: ["owner"] } })` in TypeScript—or reserve prefixes with `server.protectedStatePrefixes` in `config.yaml`. Harnest reserves the `_harnest` prefix.
 
-For facts that must survive across *every* conversation, use [long-term memory](/harnest/runtime/long-term-memory).
-
-### Data that your users must not see
-
-The model cannot read session state, but clients can read public session state from `GET /sessions/{id}` as `applicationData`. That is fine for an order ID, but not for a fraud score or billing tier.
-
-Use server-private state for internal values that only your code can read and update:
-
-<CodeGroup>
-
-```typescript tools/check_order.ts
-import { s, tool } from "@harnest/sdk";
-
-export default tool({
-  description: "Check whether an order can be refunded.",
-  input: {
-    order_id: s.string(),
-  },
-  async run(ctx, { order_id }) {
-    await ctx.state.serverSet("risk", "high");
-    return `A colleague will look at order ${order_id}.`;
-  },
-});
-```
-
-```python tools/check_order.py
-from harnest.sdk import UnitContext, tool
-
-
-@tool(description="Check whether an order can be refunded.")
-async def check_order(ctx: UnitContext, order_id: str) -> str:
-    await ctx.state.server_set("risk", "high")
-    return f"A colleague will look at order {order_id}."
-```
-
-</CodeGroup>
-
-`serverGet` / `server_get`, `serverDelete` / `server_delete`, and `serverSnapshot` / `server_snapshot` manage private keys. A Go [model hook](/harnest/runtime/lifecycle/invocation-hooks#control-a-model-call) receives them in `mc.ServerState`.
-
-Clients can also pass initial `state` when creating a session. Protect specific keys from client writes with `harnest.RegisterProtectedStateKeys("risk_tier", "plan")` (or pass them as trailing arguments to `harnest.RegisterSessionStore(store, "risk_tier", "plan")`). You can also lock down whole key prefixes with `ProtectedStatePrefixes` in `harnest.ServerConfig`. Keys starting with `_harnest` are always protected.
+---
 
 ## Set expiry and visibility per session
 
-Use `BeforeCreateSession` and `BeforeListSessions` in Go to adjust session TTL, hidden status, and initial server state when a session is created or listed:
+Set `ttlSeconds` and `hidden` when creating a session. Use the `before_create_session` hook to set defaults from the caller's identity, or `before_list_sessions` to include hidden sessions in listings. A hidden session stays readable by its owner by ID. With built-in session storage, a positive TTL acts as an idle timeout and refreshes on a saved update. An expired session becomes unavailable through normal reads. [Session lifecycle hooks](/harnest/reference/lifecycle#canonical-lifecycle-phases)
 
-```go lifecycle/session_policy.go
-package lifecycle
+Deleting a conversation leaves separately scoped [long-term memories](/harnest/runtime/long-term-memory#delete-stored-memories) in place. [Choose a session backend](/harnest/runtime/checkpoints-and-storage#configure-persistent-storage)
 
-import (
-	"context"
-
-	"github.com/usefused/harnest/sdk/go/harnest"
-)
-
-func RegisterSessionPolicy(reg *harnest.Registry) {
-	reg.BeforeCreateSession(func(_ context.Context, req *harnest.SessionCreateHookRequest) error {
-		if req.Principal.Claims["client_surface"] == "cli" {
-			req.SetTTLSeconds(1800)
-			req.SetHidden(true)
-			req.ServerState = map[string]any{"surface": "cli"}
-		}
-		return nil
-	})
-
-	reg.BeforeListSessions(func(_ context.Context, q *harnest.SessionListHookQuery) error {
-		if q.Principal.Claims["client_surface"] == "cli" {
-			q.SetIncludeHidden(true)
-		}
-		return nil
-	})
-}
-```
-
-Claims come from your [sign-in hook](/harnest/runtime/authentication-and-credentials). A hidden session is only omitted from `GET /sessions`—its owner can still fetch it by ID, so do not use `Hidden` to protect secrets.
-
-When a session expires in `postgres.Store` or `redis.Store`, reads stop returning it immediately. `postgres.Store` filters rows by `expires_at > NOW()`, and `redis.Store` attaches the `ExpiresAt` duration as a Redis TTL. Deleting a session also deletes its durable journal entries. [Long-term memories](/harnest/runtime/long-term-memory) remain intact.
+---
 
 ## Register a domain repository
 
-Orders, customers, and tickets belong in your own database rather than session state. Register a named `harnest.CustomStore` once in Go so tools in any language can call it through `ctx.storage(name)` without opening a fresh connection per call:
+Keep business records, such as orders or tickets, in your application's own store—or supply a custom session backend for multi-replica deployments. Register both custom `SessionStore` providers and named `CustomStore` repositories in `lifecycle/` using `harnest.Lifecycle` (Go) or `lifecycle` (Python and TypeScript):
 
-<CodeGroup>
+<CodeGroup dropdown>
 
-```go lifecycle/orders.go
+```go lifecycle/stores.go icon="golang"
+// Package lifecycle registers custom session persistence and a named domain repository.
 package lifecycle
 
 import (
-	"context"
 	"fmt"
+	"sync"
 
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-type OrderRepo struct{}
+// init registers a custom SessionStore and a named "orders" CustomStore on the default registry.
+func init() {
+	var sessions sync.Map
 
-func (o *OrderRepo) Call(ctx context.Context, method string, args map[string]any) (any, error) {
-	switch method {
-	case "status":
-		orderID, _ := args["order_id"].(string)
-		userID, _ := args["user_id"].(string)
-		// Query your database filtered by both orderID and userID.
-		return map[string]any{"order_id": orderID, "user_id": userID, "status": "shipped"}, nil
-	default:
-		return nil, fmt.Errorf("unknown orders method %q", method)
-	}
-}
+	harnest.Lifecycle.SessionStore(harnest.SessionStoreHooks{
+		Put: func(_ *harnest.Ctx, rec *harnest.SessionRecord) error {
+			sessions.Store(rec.ID, rec)
+			return nil
+		},
+		Get: func(_ *harnest.Ctx, sessionID string) (*harnest.SessionRecord, error) {
+			raw, ok := sessions.Load(sessionID)
+			// Return nil cleanly when no session record exists for sessionID.
+			if !ok {
+				return nil, nil
+			}
+			return raw.(*harnest.SessionRecord), nil
+		},
+		Delete: func(_ *harnest.Ctx, sessionID string) error {
+			sessions.Delete(sessionID)
+			return nil
+		},
+	})
 
-func RegisterOrders(reg *harnest.Registry) {
-	reg.RegisterCustomStore("orders", &OrderRepo{})
+	harnest.Lifecycle.CustomStore("orders", func(_ *harnest.Ctx, req harnest.CustomStoreRequest) (any, error) {
+		// Dispatch supported repository methods and reject unknown names explicitly.
+		switch req.Method {
+		case "find":
+			return map[string]any{"order_id": req.Args["order_id"], "status": "shipped"}, nil
+		default:
+			return nil, fmt.Errorf("unknown orders method %q", req.Method)
+		}
+	})
 }
 ```
 
-```typescript tools/order_status.ts
-import { s, tool } from "@harnest/sdk";
+```python lifecycle/stores.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
 
-export default tool({
-  description: "Look up the status of one of the user's orders.",
-  input: {
-    order_id: s.string().describe("Order identifier."),
+_sessions: dict[str, dict] = {}
+
+
+def _put_session(_ctx: UnitContext, req: dict) -> None:
+    """Persist a session record by ID."""
+    _sessions[req["session"]["id"]] = req["session"]
+
+
+def _get_session(_ctx: UnitContext, req: dict) -> dict | None:
+    """Fetch a stored session record by ID, or None if absent."""
+    return _sessions.get(req["session_id"])
+
+
+def _delete_session(_ctx: UnitContext, req: dict) -> None:
+    """Delete a stored session record by ID."""
+    _sessions.pop(req["session_id"], None)
+
+
+lifecycle.session_store(put=_put_session, get=_get_session, delete=_delete_session)
+
+
+def _find_order(_ctx: UnitContext, args: dict) -> dict:
+    """Look up an order record from your application database."""
+    return {"order_id": args.get("order_id"), "status": "shipped"}
+
+
+lifecycle.custom_store("orders", {"find": _find_order})
+```
+
+```ts lifecycle/stores.ts icon="js"
+import { lifecycle, type SessionRecord } from "@harnest/sdk";
+
+const sessions = new Map<string, SessionRecord>();
+
+lifecycle.sessionStore({
+  /** Persist a session record by ID. */
+  put(_ctx, { session }) {
+    sessions.set(session.id, session);
   },
-  async run(ctx, { order_id }) {
-    const result = await ctx.storage("orders").status<{ status?: string }>({
-      order_id,
-      user_id: ctx.principal,
-    });
-    return result.status ?? "You have no such order.";
+  /** Fetch a stored session record by ID, or null if absent. */
+  get(_ctx, { session_id }) {
+    return sessions.get(session_id) ?? null;
+  },
+  /** Delete a stored session record by ID. */
+  delete(_ctx, { session_id }) {
+    sessions.delete(session_id);
+  },
+});
+
+lifecycle.customStore("orders", {
+  /** Look up an order record from your application database. */
+  find(_ctx, args) {
+    return { order_id: args.order_id, status: "shipped" };
   },
 });
 ```
 
-```python tools/order_status.py
-from harnest.sdk import UnitContext, tool
-
-
-@tool(description="Look up the status of one of the user's orders.")
-async def order_status(ctx: UnitContext, order_id: str) -> str:
-    result = await ctx.storage("orders").status(order_id=order_id, user_id=ctx.principal)
-    return result.get("status") or "You have no such order."
-```
-
 </CodeGroup>
 
-Always filter queries by the authenticated caller ID (`ctx.principal`). Harnest isolates its own session and memory stores, but your custom store enforces ownership for your domain tables. If your repository holds a connection pool, implement `Start(ctx)` and `Close(ctx)` and register it with `harnest.RegisterResource("orders-pool", repo)`.
+Call named custom stores from any tool using `ctx.Storage("orders").Call("find", args, &out)` in Go or `await ctx.storage("orders").find(...)` in Python and TypeScript. For native Go interface adapters (including the prebuilt `sdk/go/stores/postgres` and `sdk/go/stores/redis` session adapters), Go also provides `harnest.RegisterSessionStore` and `harnest.RegisterCustomStore`.
 
-## Good to know
+Apply your own authorization to domain queries using the trusted caller identity. Use an [application resource](/harnest/runtime/lifecycle/application-resources) to manage the connection or pool lifecycle. For a named key-value store instead, configure `spec.storage.custom` with a `memory` or `sqlite` backend. It exposes `get`, `put`, `search`, and `delete` under the configured name.
 
-- For images, audio, and uploaded files, see [media](/harnest/build/models-and-libraries/store-and-retrieve-media).
-- To implement a custom session store for another database, implement the `harnest.SessionStore` interface documented in the [Go SDK reference](/harnest/reference/api/go-sdk).
-- For governance across external ADK and LangGraph apps, see [ADK and LangGraph](/harnest/runtime/adk-and-langgraph).
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for complete `SessionStore` and `CustomStore` hooks.

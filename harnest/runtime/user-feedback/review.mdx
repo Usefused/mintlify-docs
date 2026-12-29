@@ -1,5 +1,4 @@
 ---
-icon: "inbox"
 title: "Review feedback"
 sidebarTitle: "Review feedback"
 description: "Read the votes, and turn bad answers into tests."
@@ -7,17 +6,23 @@ description: "Read the votes, and turn bad answers into tests."
 
 A thumbs-down rating tells you something went wrong. It helps only when someone reviews it, understands why, and prevents the same failure in future releases. Harnest provides a feedback inbox in Studio and over HTTP for this workflow.
 
+---
+
 ## In Studio
 
 Run `harnest serve .`, rate an answer, and open **Feedback**. You can filter by rating, reason, and date, and mark votes as reviewed when you finish investigating them.
 
 For a bad answer, click **Draft eval** to turn the failure into a test case in your [evaluations](/harnest/build/evaluations). Write a clean prompt and expected answer of your own rather than copying private user messages verbatim.
 
+---
+
 ## In production
 
 When deploying a compiled agent without Studio, build your admin view on top of the feedback inbox API. First grant the `harnest:feedback:review` claim in your [authentication hook](/harnest/runtime/authentication-and-credentials) so only authorized reviewers can read all votes and comments:
 
-```go lifecycle/auth.go
+<CodeGroup dropdown>
+
+```go lifecycle/auth.go icon="golang"
 package lifecycle
 
 import (
@@ -27,9 +32,11 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-func RegisterAuth(reg *harnest.Registry) {
-	reg.OnAuthenticate(func(ctx context.Context, req harnest.AuthRequest) (*harnest.AuthPrincipal, error) {
+// init registers an authenticate hook that grants reviewer inbox access to support leads.
+func init() {
+	harnest.Lifecycle.OnAuthenticate(func(ctx context.Context, req harnest.AuthRequest) (*harnest.AuthPrincipal, error) {
 		user, err := checkToken(ctx, req.Header("authorization"))
+		// Reject invalid or missing tokens before evaluating reviewer claims.
 		if err != nil {
 			return nil, errors.New("unauthorized")
 		}
@@ -42,6 +49,55 @@ func RegisterAuth(reg *harnest.Registry) {
 	})
 }
 ```
+
+```python lifecycle/auth.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
+
+
+@lifecycle.authenticate
+async def authenticate_reviewer(ctx: UnitContext, request: dict) -> dict:
+    """Authenticate callers and attach the boolean feedback reviewer claim."""
+    headers = request.get("headers") or {}
+    user = await check_token(str(headers.get("authorization") or ""))
+    # Reject invalid or missing tokens with HTTP 401.
+    if user is None:
+        return {"status_code": 401, "error": "unauthorized"}
+    return {
+        "principal": {
+            "user_id": user.id,
+            "claims": {
+                "harnest:feedback:review": user.has_role("support-lead"),
+            },
+        }
+    }
+```
+
+```ts lifecycle/auth.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.authenticate({
+  description: "Authenticate callers and grant reviewer inbox access to support leads.",
+  /** Verify the caller token and set the boolean feedback reviewer claim. */
+  async run(_ctx, request) {
+    const headers = (request.headers as Record<string, string> | undefined) ?? {};
+    const user = await checkToken(headers.authorization ?? headers.Authorization ?? "");
+    // Reject invalid or missing tokens with HTTP 401.
+    if (!user) {
+      return { status_code: 401, error: "unauthorized" };
+    }
+    return {
+      principal: {
+        user_id: user.id,
+        claims: {
+          "harnest:feedback:review": user.hasRole("support-lead"),
+        },
+      },
+    };
+  },
+});
+```
+
+</CodeGroup>
 
 The claim value must be a boolean (`true` or `false`).
 
@@ -66,6 +122,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' -I https://support.example.com/feedbac
 
 </CodeGroup>
 
+<Accordion title="Inbox query filters">
+
 | Filter | Meaning |
 |---|---|
 | `rating` | `positive` or `negative`. |
@@ -73,5 +131,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' -I https://support.example.com/feedbac
 | `reason` | One of your configured reason codes. |
 | `since`, `until` | Unix timestamp bounds (seconds since epoch). |
 | `limit`, `cursor` | Up to 100 items per page. Pass `nextCursor` back as `cursor`. |
+
+</Accordion>
 
 The response also includes aggregate counts that ignore filters other than the date bounds. Pass the vote's `revision` when marking it reviewed—if the user updated their vote in the meantime, the API returns `412` so you can reload before acknowledging it.

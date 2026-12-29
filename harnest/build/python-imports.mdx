@@ -1,93 +1,188 @@
 ---
-icon: "code"
 title: "Imports and editor setup"
 sidebarTitle: "Imports and editor"
-description: "Where to import Harnest SDKs across Go, TypeScript, and stdlib Python, and how to get editor completion."
+description: "Where to import Harnest SDKs across Go, Python, and TypeScript, how to share code in lib/, and how to get full IDE completion."
 ---
 
-Harnest gives each authoring language one consistent SDK package. Go agents and Go folder units use native Go modules (`github.com/usefused/harnest/sdk/go/harnest`), TypeScript units use `@harnest/sdk`, and Python folder units use the stdlib-only `harnest.sdk` package directly on your host Python 3.13+.
+Harnest gives each authoring language one consistent SDK package: `github.com/usefused/harnest/sdk/go/harnest` in Go, `harnest.sdk` in Python (3.13+, zero third-party dependencies), and `@harnest/sdk` in TypeScript/JavaScript.
 
-```bash
-harnest units sync
+---
+
+## Install and sync SDKs for editor completion
+
+Use `harnest units sync` to write version-matched local SDK shims into `.harnest/sdk` for folder projects. Use `harnest sdk install python` or `harnest sdk install node` to install the offline SDK directly into your Python environment (`.venv` / `HARNEST_PYTHON` / `python3`) or Node project for embedded apps, tests, and IDE resolution:
+
+<CodeGroup dropdown>
+
+```bash Go icon="golang"
+# Pull the Go SDK and optional in-process embedded runtime into go.mod.
+go get github.com/usefused/harnest/sdk/go harnest.dev/harnest/embedded
+go mod tidy
 ```
 
-Run `harnest units sync` after scaffolding a project or adding a unit in a new language. It updates the local unit SDK shims and metadata in your project so your editor gets full autocomplete and hover documentation without virtual environments or package installs.
+```bash Python icon="python"
+# Sync local folder-unit shims and generated models into .harnest/sdk.
+harnest units sync
+
+# Install the offline Python SDK into your active .venv (or HARNEST_PYTHON / python3).
+harnest sdk install python
+```
+
+```bash TypeScript icon="js"
+# Sync local folder-unit shims and generated models into .harnest/sdk.
+harnest units sync
+
+# Install the offline @harnest/sdk package into your Node/TypeScript project.
+harnest sdk install node
+```
+
+</CodeGroup>
+
+---
 
 ## Import map
 
-| Language | Package | Key exports | Reference |
-|---|---|---|---|
-| Go root agent (`agent.go`) | `github.com/usefused/harnest/sdk/go/harnest` | `NewAgent`, `NewGraph`, `NewModel`, `Tool`, `ClientTool`, `Task`, `Cron`, `MCP`, `RegisterSessionStore`, `RegisterSandbox` | [Go SDK](/harnest/reference/api/go-sdk) |
-| Go folder unit | `github.com/usefused/harnest/sdk/go/harnest` | `NewTool`, `NewTask`, `NewCron`, `NewHook`, `DockerSandbox` | [Go SDK](/harnest/reference/api/go-sdk) |
-| TypeScript / JS unit | `@harnest/sdk` | `tool`, `task`, `cron`, `hook`, `lifecycle`, `s`, `configureApp` | [Node SDK](/harnest/reference/api/node-sdk) |
-| Python unit (stdlib-only) | `harnest.sdk` | `tool`, `task`, `cron`, `hook`, `lifecycle`, `configure_app`, `UnitContext`, `Suspension`, `RetryableError`, `retryable` | [Python SDK](/harnest/reference/api/python-sdk) |
+Import every agent, unit, lifecycle, decision, and runtime symbol from a single SDK package per language:
 
-For an index of every SDK, CLI command, and governance package, see the [API reference overview](/harnest/reference/api/overview).
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+import (
+	"github.com/usefused/harnest/sdk/go/harnest" // All authoring, folder units, lifecycle, decisions, and stores
+	"harnest.dev/harnest/embedded"               // Optional in-process embedded runtime (Start, StartBundle)
+)
+
+// Root agents (agent.go):
+// NewAgent, NewGraph, NewModel, Tool, ClientTool, Task, Cron, NewMCPServer,
+// Lifecycle, Decide, Predicate, Choice, Score, NewBoundJudge,
+// RegisterSessionStore, RegisterSandbox
+
+// Folder units (tools/*.go, tasks/*.go, cron/*.go, lifecycle/*.go):
+// NewTool, NewClientTool, NewTask, NewCron, NewHook, NewMCP, DockerSandbox,
+// Lifecycle, Decide
+```
+
+```python Python icon="python" expandable
+from harnest.sdk import (
+    # App authoring & unit decorators (agent.py, tools/*.py, lifecycle/*.py):
+    Agent, Graph, Model, tool, task, cron, hook, lifecycle, configure_app, UnitContext,
+    # Typed decisions & reusable judges:
+    decide, predicate, choice, score, BoundJudge,
+    # Flow control, retries & embedded runtime:
+    Suspension, RetryableError, retryable, Runtime, govern,
+)
+```
+
+```ts TypeScript icon="js" expandable
+import {
+  // App authoring, schema builder & unit builders (agent.ts, tools/*.ts, lifecycle/*.ts):
+  agent, graph, model, tool, task, cron, hook, lifecycle, s, configureApp,
+  // Typed decisions & reusable judges:
+  decide, predicate, choice, score, BoundJudge,
+  // Embedded runtime:
+  Runtime,
+} from "@harnest/sdk";
+```
+
+</CodeGroup>
+
+Browse full signatures in the [Go SDK](/harnest/reference/api/go-sdk), [Python SDK](/harnest/reference/api/python-sdk), [Node / TS SDK](/harnest/reference/api/node-sdk), or [API reference overview](/harnest/reference/api/overview).
+
+---
 
 ## Sharing code across units
 
-<Tabs>
-  <Tab title="Go">
-    Put shared structs, HTTP clients, and business logic in `internal/` or any package inside your Go module. Import them with normal Go import paths.
+Put project-wide helpers in top-level `lib/` so `agent.*`, `tools/`, `tasks/`, `cron/`, and `lifecycle/` can import them without exposing them as model-callable tools. For folder-local helpers inside `tools/` or `lifecycle/`, use a `_`-prefixed directory such as `tools/_lib/` (or `internal/` in Go).
 
-    ```go tools/find_order.go
-    package main
+<CodeGroup dropdown>
 
-    import (
-    	"context"
+```go tools/find_order.go icon="golang"
+package tools
 
-    	"example.com/support/internal/orders"
-    	"github.com/usefused/harnest/sdk/go/unit"
-    )
-    ```
+import (
+	"example.com/support/lib"
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-    Go tools and your root `agent.go` compile together into a single binary with full compiler checks.
-  </Tab>
-  <Tab title="TypeScript / JavaScript">
-    Put shared helpers in a folder prefixed with `_` (such as `tools/_lib/`) and import them with relative paths.
+type FindOrderInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier"`
+}
 
-    ```typescript tools/check_stock.ts
-    import { s, tool } from "@harnest/sdk";
-    import { formatSku } from "./_lib/catalog";
-    ```
+// Look up an order using a shared helper from top-level lib/.
+var FindOrder = harnest.NewTool(func(_ *harnest.Ctx, in FindOrderInput) (any, error) {
+	order, ok := lib.FindOrder(in.OrderID)
+	// Return a clear fallback when no matching order exists.
+	if !ok {
+		return "Order not found.", nil
+	}
+	return order, nil
+})
+```
 
-    Use the built-in `s` schema builder (`s.string()`, `s.number()`, `s.integer()`, `s.boolean()`, `s.enum()`, `s.array()`, `s.object()`, `.optional()`, `.describe()`, `.min()`, `.max()`) so you do not need extra schema dependencies.
-  </Tab>
-  <Tab title="Python (stdlib-only)">
-    Python folder units run directly on your host `python3` with zero virtual environments and zero third-party wheels. Keep helpers in `_`-prefixed files or folders such as `tools/_lib/` and rely on the Python standard library.
+```python tools/format_note.py icon="python"
+from harnest.sdk import UnitContext, tool
+from lib.templates import render_note
 
-    ```python tools/format_note.py
-    from harnest.sdk import UnitContext, tool
-    from ._lib.templates import render_note
-    ```
 
-    Because `harnest.sdk` uses only the Python standard library in worker mode, Python units start quickly and stay portable across developer machines and servers.
-  </Tab>
-</Tabs>
+@tool
+def format_note(ctx: UnitContext, title: str, body: str) -> str:
+    """Format a customer note using a shared helper in top-level lib/."""
+    ctx.log("info", f"formatting note {title}")
+    return render_note(title, body)
+```
+
+```ts tools/check_stock.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+import { formatSku } from "../lib/catalog";
+
+export default tool({
+  description: "Normalize a SKU using a shared helper in top-level lib/ and check stock.",
+  input: {
+    sku: s.string("Raw product SKU"),
+  },
+  /** Normalize the incoming SKU and return mock stock availability. */
+  async run(_ctx, { sku }) {
+    const normalized = formatSku(sku);
+    return { sku: normalized, in_stock: true };
+  },
+});
+```
+
+</CodeGroup>
+
+### Import rules by language
+
+- **Go:** Put shared structs, HTTP clients, and helpers in `lib/` (`package lib`) or `internal/` and import them using your module path from `go.mod`. Go tools and `agent.go` compile together into one binary with full compiler checks.
+- **Python:** Import top-level helpers with `from lib.templates import render_note`. If you keep helpers beside a unit in `tools/_lib/templates.py`, import them with `from _lib.templates import render_note` (no leading dot), because Harnest adds both the project root and the unit's directory to `sys.path`.
+- **TypeScript / JavaScript:** Import top-level helpers with relative paths such as `../lib/catalog`, or folder-local helpers with `./_lib/catalog`. Use the built-in `s` schema builder (`s.string()`, `s.number()`, `s.integer()`, `s.boolean()`, `s.enum()`, `s.array()`, `s.object()`, `.optional()`, `.describe()`, `.min()`, `.max()`) for typed tool input inference with zero extra dependencies.
+
+---
 
 ## IDE autocomplete and type checking
 
 <Tabs>
   <Tab title="Go (gopls)">
-    Open the project folder containing `go.mod`. Run `go mod tidy` if you add Go dependencies. `gopls` automatically resolves `github.com/usefused/harnest/sdk/go` and `github.com/usefused/harnest/sdk/go/unit`.
+    Open the project folder containing `go.mod`. Run `go mod tidy` after adding Go dependencies so `gopls` resolves `github.com/usefused/harnest/sdk/go/harnest` and your `lib/` or `internal/` packages.
   </Tab>
-  <Tab title="VS Code / Cursor (TypeScript)">
-    Run `harnest units sync` so the `@harnest/sdk` type declarations are present locally. TypeScript picks them up automatically without extra runtime setup.
+  <Tab title="Python (Pylance / Pyright / PyCharm)">
+    Run `harnest units sync` for folder projects, and `harnest sdk install python` to install `harnest.sdk` into your active `.venv` or Python 3.13+ interpreter. If your project uses third-party libraries in `.venv`, select `.venv/bin/python` in your editor — Harnest picks up `.venv/bin/python` (or `HARNEST_PYTHON`) automatically at runtime.
   </Tab>
-  <Tab title="Python">
-    Run `harnest units sync` so the local stdlib `harnest.sdk` package is visible to Pylance, Pyright, or PyCharm. No virtualenv or interpreter switch is needed because units execute on your system Python 3.13+.
+  <Tab title="TypeScript (VS Code / Cursor)">
+    Run `harnest units sync` and `harnest sdk install node` so `@harnest/sdk` type declarations are available locally. Ensure `tsconfig.json` includes `tools`, `tasks`, `cron`, `lifecycle`, and `lib`.
   </Tab>
 </Tabs>
+
+---
 
 ## Public API stability
 
 Everything documented under the [API reference](/harnest/reference/api/overview) is public. Names prefixed with `_` are internal and may change between releases.
 
 <CardGroup cols={2}>
-  <Card title="Multi-language tools" icon="globe" href="/harnest/build/agent-tools/multi-language">
-    Mix Go, TypeScript, Python, and WASM units in the same project.
+  <Card title="Data models and shared libraries" icon="cubes" href="/harnest/build/data-models-and-shared-libraries">
+    Share domain logic, types, and schemas in `lib/`.
   </Card>
-  <Card title="Unit protocol" icon="plug" href="/harnest/build/unit-protocol">
-    Inspect the stdio JSON-RPC protocol used by polyglot units.
+  <Card title="Multi-language tools" icon="globe" href="/harnest/build/agent-tools/multi-language">
+    Mix Go, Python, TypeScript, and WASM units in the same project.
   </Card>
 </CardGroup>

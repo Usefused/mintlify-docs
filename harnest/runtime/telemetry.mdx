@@ -1,5 +1,4 @@
 ---
-icon: "chart-line"
 title: "Telemetry"
 sidebarTitle: "Overview"
 description: "See what your agent did, how long it took, and where it failed."
@@ -7,13 +6,53 @@ description: "See what your agent did, how long it took, and where it failed."
 
 When an agent produces an unexpected answer, you need to see what happened inside: which tools ran, which step was slow, and where an error occurred. Telemetry records this as **traces** and **logs**.
 
-A trace represents one invocation as a tree of timed spans. Harnest creates spans for the agent run, each model call, and each tool call automatically. You can also emit structured logs from your units and register custom Go `SpanExporter` implementations.
+A trace represents one invocation as a tree of timed spans. Harnest creates spans for the agent run, each model call, and each tool call automatically. You can also emit structured logs from your units and register custom span exporters in Go, Python, or TypeScript.
 
-## Log from tools and register a custom span exporter
+---
 
-<CodeGroup>
+## Log from tools
 
-```typescript tools/search_catalog.ts
+Emit diagnostic log lines from any tool using `ctx.Log` (Go) or `ctx.log` (Python and TypeScript):
+
+<CodeGroup dropdown>
+
+```go tools/search_catalog.go icon="golang"
+package tools
+
+import (
+	"fmt"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// SearchCatalogInput holds the catalog query string.
+type SearchCatalogInput struct {
+	Query string `json:"query" desc:"Search text."`
+}
+
+// SearchCatalog logs search metrics without recording raw user queries.
+var SearchCatalog = harnest.NewTool(func(ctx *harnest.Ctx, in SearchCatalogInput) (any, error) {
+	ctx.Log("info", fmt.Sprintf("catalog search started for %d chars", len(in.Query)))
+	results := []string{"one", "two", "three"}
+	ctx.Log("info", fmt.Sprintf("catalog search completed results=%d", len(results)))
+	return results, nil
+}).WithDescription("Search the product catalog.")
+```
+
+```python tools/search_catalog.py icon="python"
+from harnest.sdk import UnitContext, tool
+
+
+@tool(description="Search the product catalog.")
+async def search_catalog(ctx: UnitContext, query: str) -> list[str]:
+    """Search the catalog while logging privacy-safe query length and hit count."""
+    ctx.log("info", f"catalog search started for {len(query)} chars")
+    results = ["one", "two", "three"]
+    ctx.log("info", f"catalog search completed results={len(results)}")
+    return results
+```
+
+```ts tools/search_catalog.ts icon="js"
 import { s, tool } from "@harnest/sdk";
 
 export default tool({
@@ -21,6 +60,7 @@ export default tool({
   input: {
     query: s.string().describe("Search text."),
   },
+  /** Search the catalog while logging privacy-safe query length and hit count. */
   async run(ctx, { query }) {
     ctx.log("info", `catalog search started for ${query.length} chars`);
     const results = ["one", "two", "three"];
@@ -30,49 +70,83 @@ export default tool({
 });
 ```
 
-```python tools/search_catalog.py
-from harnest.sdk import UnitContext, tool
+</CodeGroup>
 
+---
 
-@tool(description="Search the product catalog.")
-async def search_catalog(ctx: UnitContext, query: str) -> list[str]:
-    ctx.log("info", f"catalog search started for {len(query)} chars")
-    results = ["one", "two", "three"]
-    ctx.log("info", f"catalog search completed results={len(results)}")
-    return results
-```
+## Register a custom span exporter
 
-```go lifecycle/telemetry.go
+Register a custom telemetry exporter in `lifecycle/` with `harnest.Lifecycle.Telemetry` (Go) or `lifecycle.telemetry` (Python and TypeScript):
+
+<CodeGroup dropdown>
+
+```go lifecycle/telemetry.go icon="golang"
 package lifecycle
 
 import (
-	"context"
 	"log"
 
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-type LogExporter struct{}
-
-func (l *LogExporter) ExportSpans(_ context.Context, spans []harnest.ExportedSpan) error {
-	for _, s := range spans {
-		log.Printf("span trace=%s name=%s err=%s", s.TraceID, s.Name, s.Error)
-	}
-	return nil
+// init registers a custom span exporter that logs completed spans and flushes on shutdown.
+func init() {
+	harnest.Lifecycle.Telemetry(harnest.TelemetryHooks{
+		Export: func(_ *harnest.Ctx, spans []harnest.ExportedSpan) error {
+			for _, s := range spans {
+				log.Printf("span trace=%s name=%s err=%s", s.TraceID, s.Name, s.Error)
+			}
+			return nil
+		},
+		Shutdown: func(_ *harnest.Ctx) error {
+			return nil
+		},
+	})
 }
+```
 
-func (l *LogExporter) Shutdown(_ context.Context) error { return nil }
+```python lifecycle/telemetry.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
 
-func RegisterTelemetry(reg *harnest.Registry) {
-	reg.RegisterTelemetryExporter(&LogExporter{})
-}
+
+def export_spans(ctx: UnitContext, batch: dict) -> None:
+    """Forward each completed span summary to the worker log stream."""
+    for span in batch.get("spans") or []:
+        ctx.log("info", f"span trace={span.get('trace_id', '')} name={span.get('name', '')} err={span.get('error', '')}")
+
+
+def shutdown_exporter() -> None:
+    """Flush any buffered spans when the server shuts down."""
+    return None
+
+
+lifecycle.telemetry(export=export_spans, shutdown=shutdown_exporter)
+```
+
+```ts lifecycle/telemetry.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.telemetry({
+  /** Forward each completed span summary to the worker log stream. */
+  export(ctx, batch) {
+    for (const span of batch.spans) {
+      ctx.log("info", `span trace=${span.trace_id} name=${span.name} err=${span.error ?? ""}`);
+    }
+  },
+  /** Flush any buffered spans when the server shuts down. */
+  shutdown() {},
+});
 ```
 
 </CodeGroup>
 
+---
+
 ## Inspect traces locally
 
 Run `harnest serve . --reload`, send a message in Studio, and open the trace panel for the reply. Local traces stay in memory and clear when you stop the server.
+
+---
 
 ## Export over OTLP
 
@@ -83,6 +157,8 @@ export OTEL_SERVICE_NAME=support-agent
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 harnest serve .
 ```
+
+---
 
 ## What is recorded
 
@@ -97,6 +173,8 @@ Conversations can contain personal information, so Harnest omits message content
 
 Your own log lines are not redacted automatically—avoid logging prompt text, raw credentials, or personal data.
 
+---
+
 ## Next steps
 
 <CardGroup cols={2}>
@@ -104,7 +182,7 @@ Your own log lines are not redacted automatically—avoid logging prompt text, r
     Configure an OTLP collector with environment variables.
   </Card>
   <Card title="Several destinations" icon="arrows-split-up-and-left" href="/harnest/runtime/telemetry/multiple-sinks">
-    Fan out spans to multiple backends from Go.
+    Fan out spans to multiple backends from Go, Python, or TypeScript.
   </Card>
   <Card title="Threadify" icon="diagram-project" href="/harnest/runtime/telemetry/threadify">
     Link agent sessions to business processes.
@@ -114,4 +192,4 @@ Your own log lines are not redacted automatically—avoid logging prompt text, r
   </Card>
 </CardGroup>
 
-See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SpanExporter` and `ExportedSpan`.
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for telemetry exporter types and `ExportedSpan` fields.

@@ -1,46 +1,57 @@
 ---
-icon: "flask"
 title: "Test your agent"
 sidebarTitle: "Testing"
 description: "Check your tools quickly, run smoke tests against the compiled agent, and score answers with evals."
 ---
 
-A model gives a different answer each time. Your own code does not. Test each layer in the way that fits it best:
+A model gives a different answer each time, while your own tools and helpers are deterministic. Harnest separates verification into offline unit tests (fast and free), live smoke tests against the compiled binary, and model-scored evaluations so you catch code bugs before spending model tokens.
 
-| Check | Verifies | Needs a model | Command |
-|---|---|---|---|
-| **Unit tests** | Your tools, helpers, and hooks | No | `harnest test .` |
-| **Smoke tests** | That the compiled agent responds end to end | Yes | `harnest test . --smoke` |
-| **[Evaluations](/harnest/build/evaluations)** | That answers meet quality criteria | Yes | `harnest test . --evals` |
-
-Most bugs live in your own code. Unit tests catch those in seconds and cost nothing.
+---
 
 ## Run tests with the CLI
 
-```bash
-harnest test .                 # Compile checks + unit tests
-harnest test . --smoke         # Also run smoke tests against the agent
+Run one command for compile checks and unit tests, then opt into live smoke tests or evaluations when needed:
+
+```bash title="Test lanes"
+harnest test .                 # Compile checks + tests/unit/
+harnest test . --smoke         # Also boot the compiled agent and run tests/smoke/
 harnest test . --evals         # Also run evaluation sets in tests/evals/
 ```
 
 `harnest test` compiles and validates your project first, catching mismatched unit names, invalid `config.yaml` fields, broken skill frontmatter, and schema issues before running your tests.
 
+| Check | Verifies | Needs a model | Command |
+| --- | --- | --- | --- |
+| **Unit tests** | Your tools, helpers, and hooks | No | `harnest test .` |
+| **Smoke tests** | That the compiled agent responds end to end | Optional (HTTP endpoints or full turns) | `harnest test . --smoke` |
+| **[Evaluations](/harnest/build/evaluations)** | That answers meet quality criteria | Yes | `harnest test . --evals` |
+
+---
+
 ## Unit tests
 
-Put fast, deterministic tests alongside the language they test:
+Put fast, offline tests under `tests/unit/`. When you run `harnest test .`, Harnest discovers and runs each language automatically:
 
-<CodeGroup>
+- **Go (`tests/unit/*_test.go`):** runs `go test ./tests/unit/...` using `package unit_test`.
+- **Python (`tests/unit/test_*.py`):** runs `python -m unittest discover -s tests/unit -p test_*.py`, so tests must subclass `unittest.TestCase`.
+- **TypeScript / JavaScript (`tests/unit/*.test.{ts,js,mjs}`):** runs `node --test` using `node:test` and `node:assert/strict`.
 
-```go tools/find_order_test.go
-package main
+<CodeGroup dropdown>
+
+```go tests/unit/find_order_test.go icon="golang"
+// Package unit_test verifies pure order-lookup logic offline without live model calls.
+package unit_test
 
 import (
-	"context"
 	"testing"
+
+	"support-agent/internal/orders"
 )
 
-func TestFindOrder(t *testing.T) {
-	got, err := findOrderHandler(context.Background(), OrderInput{OrderID: "A-100"})
+// TestLookupOrder checks that known orders return their expected delivery summary.
+func TestLookupOrder(t *testing.T) {
+	got, err := orders.Lookup("A-100")
+	// Fail immediately if a known order triggers a lookup error.
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -50,35 +61,133 @@ func TestFindOrder(t *testing.T) {
 }
 ```
 
-```python tests/unit/test_format_note.py
+```python tests/unit/test_format_note.py icon="python"
+"""Offline unit tests for order note formatting."""
+
+import unittest
+
 from tools.format_note import format_note
 
 
-def test_formats_order_note():
-    assert format_note("A-100", "shipped") == "Order A-100 is shipped."
+class FormatNoteTests(unittest.TestCase):
+    """Verify note formatting without starting the Harnest runtime."""
+
+    def test_formats_order_note(self) -> None:
+        """Invoke the underlying handler on a @tool UnitDefinition directly."""
+        self.assertEqual(format_note.run("A-100", "shipped"), "Order A-100 is shipped.")
 ```
 
-```bash Run unit tests
-harnest test .
+```ts tests/unit/find_order.test.ts icon="js"
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { lookupOrder } from "../../lib/orders.ts";
+
+// Verify pure order-lookup logic offline without starting a server.
+test("finds a known order summary", () => {
+  assert.equal(lookupOrder("A-100"), "A-100: delivered on Monday");
+});
 ```
 
 </CodeGroup>
 
-Keep unit tests independent of live model calls and external APIs. Put pure business logic into shared helpers (such as `internal/` in Go or `_lib/` in TypeScript and Python) so you can assert behavior directly without starting a server.
+Run the unit lane from the project root:
+
+```bash
+harnest test .
+```
+
+Keep unit tests independent of live model calls and external APIs. Put pure business logic into shared helpers (such as `internal/` in Go or `lib/` in Python and TypeScript) so tests can import and call them directly. In Python, decorating a function with `@tool` returns a `UnitDefinition`, so unit tests either import a plain helper function or call `unit.run(...)` instead of calling the decorated object directly.
+
+---
 
 ## Smoke tests
 
-Smoke tests live in `tests/smoke/` and run only when you pass `--smoke`. They start the compiled agent and send real requests through it, confirming that routing, instructions, tools, MCP connections, and storage work together.
+Smoke tests live in `tests/smoke/` and run only when you pass `--smoke`. Harnest compiles your agent, starts an ephemeral loopback HTTP server, verifies `/healthz` and `/agent` return HTTP 200, and exposes the server URL in `HARNEST_TEST_BASE_URL` to Go (`tests/smoke/*_test.go`), Python (`tests/smoke/test_*.py`), and Node/TypeScript (`tests/smoke/*.test.{ts,js,mjs}`) tests.
 
-Because smoke tests call a real model and real downstream services:
+<CodeGroup dropdown>
+
+```go tests/smoke/health_test.go icon="golang"
+// Package smoke_test verifies live HTTP endpoints exposed by the compiled agent.
+package smoke_test
+
+import (
+	"net/http"
+	"os"
+	"testing"
+)
+
+// TestHealthz confirms the booted loopback server answers GET /healthz with HTTP 200.
+func TestHealthz(t *testing.T) {
+	base := os.Getenv("HARNEST_TEST_BASE_URL")
+	// Skip gracefully when running go test directly without harnest test --smoke.
+	if base == "" {
+		t.Skip("HARNEST_TEST_BASE_URL not set")
+	}
+	resp, err := http.Get(base + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want 200", resp.StatusCode)
+	}
+}
+```
+
+```python tests/smoke/test_health.py icon="python"
+"""Live HTTP smoke tests run by `harnest test . --smoke`."""
+
+import os
+import unittest
+import urllib.request
+
+
+class SmokeTests(unittest.TestCase):
+    """Check the compiled agent's loopback HTTP server."""
+
+    def test_healthz(self) -> None:
+        """Confirm GET /healthz responds with HTTP 200."""
+        base = os.environ.get("HARNEST_TEST_BASE_URL")
+        # Skip gracefully when running unittest directly outside `harnest test --smoke`.
+        if not base:
+            self.skipTest("HARNEST_TEST_BASE_URL not set")
+        with urllib.request.urlopen(f"{base}/healthz") as resp:
+            self.assertEqual(resp.status, 200)
+```
+
+```ts tests/smoke/health.test.ts icon="js"
+import assert from "node:assert/strict";
+import test from "node:test";
+
+// Confirm the compiled agent's loopback HTTP server responds to GET /healthz.
+test("healthz returns HTTP 200", async (t) => {
+  const base = process.env.HARNEST_TEST_BASE_URL;
+  // Skip gracefully when running node --test directly outside `harnest test --smoke`.
+  if (!base) {
+    t.skip("HARNEST_TEST_BASE_URL not set");
+    return;
+  }
+  const resp = await fetch(`${base}/healthz`);
+  assert.equal(resp.status, 200);
+});
+```
+
+</CodeGroup>
+
+When smoke tests also send full turns to `/responses` using a real model and downstream services:
 
 - Use dedicated test accounts or sandbox credentials.
 - Check for key facts (such as `"Monday"` or a tool call name) instead of exact sentences.
 - Keep smoke test suites small so CI runs stay fast and affordable.
 
+---
+
 ## Evaluations
 
 Evaluations live in `tests/evals/` and run with `harnest test . --evals`. They score agent responses across curated conversations using deterministic checks or model judges. See [Evaluations](/harnest/build/evaluations) for dataset formats and scoring options.
+
+---
 
 ## Run in CI
 
@@ -88,6 +197,10 @@ harnest compile . --output ./dist/agent --format executable
 ```
 
 This CI job requires no model API keys. Run `harnest test . --smoke` and `harnest test . --evals` in a separate job that provides test credentials.
+
+---
+
+## Next steps
 
 <CardGroup cols={2}>
   <Card title="Evaluations" icon="clipboard-check" href="/harnest/build/evaluations">

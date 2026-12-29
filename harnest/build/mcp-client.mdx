@@ -1,146 +1,271 @@
 ---
-icon: "plug"
 title: "MCP Client"
 sidebarTitle: "Overview"
 description: "Give an agent tools that run on another server."
 ---
 
-MCP (Model Context Protocol) is a standard way for a server to offer tools to AI agents. Many products publish an MCP server, and your own teams may run some too. Connect one, and the agent can use its tools as if you had written them yourself.
+Connect any Model Context Protocol (MCP) server so your Harnest agent can call remote or shared tools, read documents, and render prompts alongside local tools. Use MCP when tools already live on another service or span multiple agents; for single-agent logic, write a local [Agent Tool](/harnest/build/agent-tools) in Go, Python, or TypeScript instead.
 
-Use MCP when the tools already exist somewhere else, or when several agents should share them. If only this agent needs a tool, [write it in Python](/harnest/build/agent-tools) instead. It is simpler and faster.
+---
 
-## Connect a server
+## Connect an MCP server
 
-Add one file per server to the `mcp/` folder. The file name becomes the name of the connection. The file must have a function called `client` that takes no arguments.
+Add one YAML file per connection under `mcp/`. The filename stem becomes the server ID, and Harnest discovers and attaches it automatically across Go, Python, and TypeScript projects without editing your root agent config.
 
-<CodeGroup>
+<Tabs>
+  <Tab title="Streamable HTTP (remote)">
+    ```yaml mcp/catalog.yaml
+    transport: streamable_http                      # recommended for remote servers (use "sse" only for legacy servers)
+    url: https://mcp.example.com/mcp
+    headersEnv:
+      Authorization: "Bearer ${CATALOG_MCP_TOKEN}"  # expanded from env at connect time; omit for public servers
+    allowTools: []                                  # optional allowlist (empty = expose all tools)
+    denyTools: []                                   # optional denylist
+    # prefix: catalog                               # optional tool name prefix to avoid collisions
+    ```
+  </Tab>
+  <Tab title="Local stdio">
+    ```yaml mcp/filesystem.yaml
+    transport: stdio
+    command:
+      - npx
+      - -y
+      - "@modelcontextprotocol/server-filesystem"
+      - ./docs
+    ```
+  </Tab>
+  <Tab title="Go folder unit (mcp/*.go)">
+    ```go mcp/catalog.go icon="golang"
+    package mcp
 
-```python mcp/catalog.py
-import os
+    import "github.com/usefused/harnest/sdk/go/harnest"
 
-from harnest.mcp import MCPClient
+    // Catalog connects the catalog MCP server as an auto-discovered Go folder unit.
+    var Catalog = harnest.NewMCP(harnest.MCPConfig{
+    	Transport:  "streamable_http",
+    	URL:        "https://mcp.example.com/mcp",
+    	HeadersEnv: map[string]string{"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+    	AllowTools: []string{"search_products", "get_product"},
+    })
+    ```
+  </Tab>
+</Tabs>
 
-def client():
-    """Connect to the catalog MCP server."""
-    return MCPClient.streamable_http(
-        os.environ["CATALOG_MCP_URL"],
-        headers={"Authorization": f"Bearer {os.environ['CATALOG_MCP_TOKEN']}"},
-    )
+You can also scaffold a secret-free `mcp/<name>.yaml` from the CLI — pass the environment variable **name** (or `--oauth` for per-user OAuth 2.1), never a raw token:
+
+```bash
+harnest add mcp catalog --url https://mcp.example.com/mcp --token-env CATALOG_MCP_TOKEN
+# Custom header (e.g. raw API key): add --token-header X-API-Key --token-prefix=
+# Legacy SSE server: add --transport sse
+# Per-user OAuth 2.1 + PKCE (cannot be combined with --token-env):
+harnest add mcp github --url https://api.githubcopilot.com/mcp/ --oauth --oauth-scope repo
 ```
 
-```python Local server
-from harnest.mcp import MCPClient
+| Server | Transport |
+| --- | --- |
+| A remote MCP server (recommended) | `streamable_http` |
+| A local subprocess on the same host | `stdio` |
+| A legacy server supporting only SSE | `sse` |
+| A REST API with a local OpenAPI spec | [`openapi`](/harnest/build/openapi-mcp) |
 
-def client():
-    """Start a local MCP server as a subprocess."""
-    return MCPClient.stdio("npx", "-y", "@modelcontextprotocol/server-filesystem", "./docs")
-```
-
-```python Limit the tools
-import os
-
-from harnest.mcp import MCPClient
-
-def client():
-    """Expose two tools, and name them catalog_*."""
-    return MCPClient.streamable_http(
-        os.environ["CATALOG_MCP_URL"],
-        tools=["search_products", "get_product"],
-        prefix="catalog",
-    )
-```
-
-</CodeGroup>
-
-The agent finds the server's tools by itself. You do not list them in `agent.py`. Harnest connects when the agent first needs the server, not when it compiles the project, so the URL and token only have to exist where the agent runs.
-
-| Server | Use |
-|---|---|
-| A remote server, which is most of them | `MCPClient.streamable_http(url)` |
-| A program on the same machine | `MCPClient.stdio(command, ...)` |
-| An older server that only supports SSE | `MCPClient.sse(url)` |
-| A REST API with an OpenAPI spec | [`MCPClient.from_openapi(...)`](/harnest/build/openapi-mcp) |
+---
 
 ## Check the connection
 
-See what the server offers before you involve a model:
+Inspect tools, resources, and prompts exposed by any `streamable_http`, `sse`, or `stdio` MCP server without calling a model:
 
 ```bash
 harnest mcp inspect catalog
 ```
 
-If this command works, the agent can use the server. If it fails, the problem is the URL, the token, or the network.
+If this command succeeds, your URL, headers, and network policy are working.
 
-## Create the file from the command line
-
-<Tabs>
-  <Tab title="Bearer token">
-    ```bash
-    harnest add mcp catalog \
-      --url https://mcp.example.com/mcp \
-      --token-env CATALOG_MCP_TOKEN
-    ```
-  </Tab>
-  <Tab title="API key">
-    ```bash
-    harnest add mcp internal \
-      --url https://mcp.example.com/mcp \
-      --token-env INTERNAL_MCP_KEY \
-      --token-header X-API-Key \
-      --token-prefix=
-    ```
-  </Tab>
-</Tabs>
-
-| Flag | Behavior |
-|---|---|
-| `--url` | Required HTTP or HTTPS MCP endpoint |
-| `--transport` | `streamable-http` by default; use `sse` only for a legacy server |
-| `--token-env` | Environment variable that supplies the token; omit for an unauthenticated server |
-| `--token-header` | Destination header; defaults to `Authorization` |
-| `--token-prefix` | Text before the token; defaults to `Bearer `; use an empty value for a raw token |
-| `--project` | Agent root; defaults to the current directory |
-
-
-Pass the *name* of the environment variable, never the token itself. The command refuses token values so they do not end up in your source code.
+---
 
 ## Call a tool from your own code
 
-Sometimes your code, not the model, should choose the remote tool. Use `context.mcp`. Permissions, approvals, and hooks still apply.
+Sometimes your own tool should invoke a remote MCP tool deterministically instead of leaving the choice to the model. Use the `ctx` MCP handle—permissions, approvals, and lifecycle hooks still apply:
 
-```python tools/search_catalog.py
-from harnest import context
-from harnest.agent import tool
+<CodeGroup dropdown>
+
+```go tools/search_catalog.go icon="golang"
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+type SearchCatalogInput struct {
+	Query string `json:"query" desc:"Product search query."`
+}
+
+// Search the product catalog through the configured catalog MCP server.
+var SearchCatalog = harnest.NewTool(func(ctx *harnest.Ctx, in SearchCatalogInput) (any, error) {
+	var result any
+	err := ctx.MCP("catalog").Call("search_products", map[string]any{"query": in.Query}, &result)
+	return result, err
+})
+```
+
+```python tools/search_catalog.py icon="python"
+from harnest.sdk import tool
+
 
 @tool
-async def search_catalog(query: str):
-    """Search the product catalog."""
-    return await context.mcp("catalog").call_tool("search_products", {"query": query})
+async def search_catalog(ctx, query: str):
+    """Search the product catalog through the configured catalog MCP server."""
+    return await ctx.mcp("catalog").call("search_products", {"query": query})
 ```
+
+```ts tools/search_catalog.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Search the product catalog through the configured catalog MCP server.",
+  input: { query: s.string("Product search query.") },
+  /** Forward the search query to the catalog MCP server. */
+  async run(ctx, input) {
+    return ctx.mcp("catalog").call("search_products", { query: input.query });
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Embedded and code-only apps
+
+When embedding Harnest directly in code without a folder project (no `mcp/` directory), register MCP servers in your entrypoint instead:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// catalog connects to the remote catalog MCP server in a code-only app.
+var catalog = harnest.NewMCPServer("catalog", harnest.MCPConfig{
+	Transport:  "streamable_http",
+	URL:        "https://mcp.example.com/mcp",
+	HeadersEnv: map[string]string{"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+	AllowTools: []string{"search_products", "get_product"},
+	Prefix:     "catalog",
+})
+
+// RootAgent attaches the inline catalog MCP connection directly in code.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:        "support",
+	Instruction: "Help customers find products.",
+	Model:       harnest.FromOpenAIEnvironment(),
+	MCP:         []*harnest.MCPServer{catalog},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model, configure_app
+
+configure_app(
+    mcp_servers={
+        "catalog": {
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/mcp",
+            "headersEnv": {"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+            "allowTools": ["search_products", "get_product"],
+            "prefix": "catalog",
+        }
+    }
+)
+
+root_agent = Agent(
+    "support",
+    instructions="Help customers find products.",
+    model=Model(),
+    mcp_servers=["catalog"],
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, configureApp, model } from "@harnest/sdk";
+
+configureApp({
+  mcpServers: {
+    catalog: {
+      transport: "streamable_http",
+      url: "https://mcp.example.com/mcp",
+      headersEnv: { Authorization: "Bearer ${CATALOG_MCP_TOKEN}" },
+      allowTools: ["search_products", "get_product"],
+      prefix: "catalog",
+    },
+  },
+});
+
+export default agent({
+  name: "support",
+  instructions: "Help customers find products.",
+  model: model(),
+  mcpServers: ["catalog"],
+});
+```
+
+</CodeGroup>
+
+---
 
 ## Use the caller's own account
 
-The examples above use one token for everyone. When each user should see only their own data, get a token for the current user from your [credential provider](/harnest/runtime/authentication-and-credentials) (`RegisterCredentialProvider` / `RegisterScopedCredentialProvider` in Go), and attach it per connection. See the [Go SDK reference](/harnest/reference/api/go-sdk).
+`headersEnv` uses one shared credential for all callers. When each signed-in user should access their own account on a remote `streamable_http` or `sse` MCP server, choose between **built-in MCP OAuth 2.1** (recommended) and custom per-caller headers:
+
+### Per-user MCP OAuth 2.1 (PKCE)
+
+Add an `oauth:` block in `mcp/<name>.yaml` (or run `harnest add mcp <name> --url <url> --oauth --oauth-scope <scope>`) so Harnest runs OAuth 2.1 authorization-code + PKCE per authenticated user, including RFC 9728 / OAuth metadata discovery and RFC 7591 dynamic client registration when `clientId` is omitted:
+
+```yaml title="mcp/github.yaml — all oauth: fields" expandable
+transport: streamable_http
+url: https://api.githubcopilot.com/mcp/
+oauth:
+  enabled: true                       # optional — defaults to true whenever an oauth block is present
+  scopes:                             # optional — OAuth scopes requested during authorization
+    - repo
+  clientId: ""                        # optional — omit for RFC 7591 dynamic client registration
+  clientSecretEnv: GITHUB_MCP_SECRET  # optional — uppercase env var name for confidential clients (never an inline secret)
+  authorizationUrl: ""                # optional — explicit http(s) authorization endpoint override
+  tokenUrl: ""                        # optional — explicit http(s) token endpoint override
+  registrationUrl: ""                 # optional — explicit http(s) dynamic registration endpoint override
+  redirectUrl: ""                     # optional — explicit http(s) callback URL override (defaults to /mcp/{server}/oauth/callback)
+  resource: ""                        # optional — explicit RFC 8707 resource indicator URL
+```
+
+When you serve the agent (`harnest serve .`), Harnest mounts user-scoped OAuth endpoints automatically (`GET /mcp/oauth/status`, `GET /mcp/{server}/oauth/status`, `POST /mcp/{server}/oauth/start`, `GET /mcp/{server}/oauth/callback`, `DELETE /mcp/{server}/oauth`, and `POST /mcp/{server}/oauth/disconnect`). Call `POST /mcp/{server}/oauth/start` (optionally passing `{ "returnUrl": "...", "scopes": [...] }`) and open the returned `authorizationUrl` in the user's browser; after callback completion, Harnest isolates and refreshes tokens per authenticated user. OAuth MCP servers start lazily (a `401` before any user connects never blocks startup), and if an unconnected user triggers a tool, Harnest returns a structured `oauth_authorization_required` error with `startPath` and `statusPath`. See the [HTTP API reference](/harnest/reference/http-api#mcp-oauth-routes) for every route.
+
+Code-first projects can declare the same OAuth configuration using `harnest.MCPOAuthConfig` (`MCPConfig.OAuth`) in Go, `MCPOAuth` (`mcp_servers[name]["oauth"]`) in Python, or `MCPOAuth` (`mcpServers[name].oauth`) in TypeScript.
+
+### Custom per-caller headers
+
+For non-OAuth user tokens, resolve a per-caller credential in your unified credential provider (`harnest.Lifecycle.Credentials` in Go, `@lifecycle.credentials` in Python, or `lifecycle.credentials` in TypeScript) and attach caller-specific headers in a `before_mcp` hook (`harnest.Lifecycle.BeforeMCP`, `@lifecycle.before_mcp`, or `lifecycle.beforeMcp`). See [Authentication and credentials](/harnest/runtime/authentication-and-credentials) and the [Lifecycle reference](/harnest/reference/lifecycle).
+
+---
 
 ## Know the limits
 
-- Harnest sends each tool call once. It does not repeat a call after a lost connection, because the tool may already have run.
-- Two servers can have tools with the same name. Harnest keeps them apart, but a `prefix` makes it clearer for the model.
-- To ship a connection together with skills, use an [Agent Plugin](/harnest/build/agent-plugins). To ship it with Python code, use a [Harnest Extension](/harnest/build/extensions).
+- Harnest sends each MCP tool call once. It does not retry automatically after a dropped connection because the remote action may have already executed.
+- Two MCP servers can expose tools with the same name. Set `prefix` on each connection to keep tool names unambiguous for the model.
+- To ship an MCP connection together with skills, use an [Agent Plugin](/harnest/build/agent-plugins). To ship it with Go, Python, or TypeScript code and lifecycle hooks, use a [Harnest Extension](/harnest/build/extensions).
+
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Resources and prompts" icon="book-open" href="/harnest/build/mcp-client/resources-and-prompts">
-    Let the agent read documents the server offers.
+    Opt in to documents and prompt templates offered by the server.
   </Card>
   <Card title="Permissions" icon="lock" href="/harnest/build/mcp-client/permissions">
-    Give each caller access to only some tools.
+    Filter tools, require approval, or enforce per-user permissions.
   </Card>
   <Card title="Subscriptions" icon="bell" href="/harnest/build/mcp-client/subscriptions">
-    Run your code when remote data changes.
+    Subscribe to MCP resource updates while the agent runs.
   </Card>
   <Card title="OpenAPI" icon="code" href="/harnest/build/openapi-mcp">
-    Turn a REST API into tools.
+    Turn a local OpenAPI specification into agent tools.
   </Card>
 </CardGroup>

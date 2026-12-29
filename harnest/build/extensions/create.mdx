@@ -1,36 +1,42 @@
 ---
-icon: "plus"
 title: "Create an extension"
 sidebarTitle: "Create an extension"
-description: "Scaffold a Go Harnest Extension, add tools and lifecycle hooks, compile it, and share it with other agents."
+description: "Scaffold a Go, Python, or TypeScript Harnest Extension, add tools and lifecycle hooks, verify it, and share it with other agents."
 ---
 
-This guide builds the `stock` extension from the [overview](/harnest/build/extensions). By the end you will have a Go extension compiled into an agent and ready to install into other agents.
+Build the reusable `stock` extension in Go, Python, or TypeScript and verify it inside a live agent with `harnest test`. Once verified, the extension folder can be installed into any other Harnest agent regardless of language.
 
 <Steps>
   <Step title="Scaffold the extension">
-    Run this inside your agent folder (or add `--output ./extensions` to scaffold outside an agent):
+    Run this inside your agent folder (or pass `--output ./extensions` to scaffold outside an agent):
 
     ```bash
-    harnest extensions init stock --contribute tools --capability content.tools --capability lifecycle.tool
+    harnest extensions init stock --contribute tools --contribute lifecycle --capability lifecycle.tool
     ```
+
+    `harnest extensions init` automatically matches the language of your project (Go, Python, or TypeScript; folders without code default to Go). Passing `--contribute tools` creates the `tools/` folder and automatically adds `content.tools` to `capabilities`.
 
     This creates:
 
     ```text
     extensions/stock/
-      extension.yaml     # identity, Go runtime metadata, and capabilities
-      extension.go       # Go extension definition using github.com/usefused/harnest/sdk/go/harnest
-      tools/             # optional folder for contributed tools
+      extension.yaml                      # identity, runtime metadata, contributions, and capabilities
+      extension.go | .py | .ts            # language entrypoint
+      tools/                              # folder for contributed tools
+      lifecycle/                          # folder for contributed lifecycle hooks
     ```
 
-    When you initialize inside a native Go agent, Harnest ensures `go.mod` and the offline `.harnest/sdk/go` module exist so your editor gets immediate autocomplete.
+    - In a **Go** agent, Harnest ensures `go.mod` and the offline `.harnest/sdk/go` module exist so your editor gets immediate autocomplete.
+    - In a **Python** agent, activate your virtual environment and run `harnest sdk install python` for editor imports.
+    - In a **TypeScript** agent, run `harnest sdk install node` (or `harnest units sync`) so your editor resolves `@harnest/sdk`.
   </Step>
 
   <Step title="Check extension.yaml">
-    Confirm `runtime.language: go`, `runtime.entrypoint: extension.go`, and every capability your extension uses:
+    Confirm `runtime.language`, `runtime.entrypoint`, `contributes`, and every capability your extension uses:
 
-    ```yaml extensions/stock/extension.yaml
+    <CodeGroup dropdown>
+
+    ```yaml Go icon="golang"
     apiVersion: harnest.dev/v1alpha1
     kind: Extension
     metadata:
@@ -40,18 +46,62 @@ This guide builds the `stock` extension from the [overview](/harnest/build/exten
       language: go
       entrypoint: extension.go
     contributes:
+      lifecycle:
+        - lifecycle
       tools:
         - tools
     capabilities:
       - content.tools
       - lifecycle.tool
     ```
+
+    ```yaml Python icon="python"
+    apiVersion: harnest.dev/v1alpha1
+    kind: Extension
+    metadata:
+      name: stock
+      version: 0.1.0
+    runtime:
+      language: python
+      entrypoint: extension:extension
+    contributes:
+      lifecycle:
+        - lifecycle
+      tools:
+        - tools
+    capabilities:
+      - content.tools
+      - lifecycle.tool
+    ```
+
+    ```yaml TypeScript icon="js"
+    apiVersion: harnest.dev/v1alpha1
+    kind: Extension
+    metadata:
+      name: stock
+      version: 0.1.0
+    runtime:
+      language: typescript
+      entrypoint: extension.ts
+    contributes:
+      lifecycle:
+        - lifecycle
+      tools:
+        - tools
+    capabilities:
+      - content.tools
+      - lifecycle.tool
+    ```
+
+    </CodeGroup>
   </Step>
 
-  <Step title="Register tools and lifecycle hooks in extension.go">
-    Build your extension with `harnest.NewExtension(name, version)` and register it in `init()`:
+  <Step title="Register tools and lifecycle hooks">
+    Add your extension entrypoint in `extensions/stock/`:
 
-    ```go extensions/stock/extension.go
+    <CodeGroup dropdown>
+
+    ```go extensions/stock/extension.go icon="golang"
     // Application-local stock Harnest Extension for Fused.
     package extension
 
@@ -63,11 +113,11 @@ This guide builds the `stock` extension from the [overview](/harnest/build/exten
     	"os"
 
     	"github.com/usefused/harnest/sdk/go/harnest"
-    	"github.com/usefused/harnest/sdk/go/unit"
     )
 
+    // checkStockInput carries the SKU supplied by the model.
     type checkStockInput struct {
-    	SKU string `json:"sku" jsonschema:"required,description=Product SKU to look up."`
+    	SKU string `json:"sku" desc:"Product SKU to look up."`
     }
 
     // Extension owns reusable stock tools and order-limit lifecycle checks.
@@ -77,32 +127,37 @@ This guide builds the `stock` extension from the [overview](/harnest/build/exten
     	).
     	ContributeLifecycle(registerHooks, "lifecycle.tool")
 
+    // init registers this extension with the process-wide Harnest registry on import.
     func init() {
-    	// Register this extension with the process-wide Harnest app registry on import.
     	harnest.RegisterExtension(Extension)
     }
 
     // checkStock fetches current inventory for a SKU from the stock service.
-    func checkStock(ctx *unit.Ctx, in checkStockInput) (any, error) {
+    func checkStock(ctx *harnest.Ctx, in checkStockInput) (any, error) {
     	url := fmt.Sprintf("%s/items/%s", os.Getenv("STOCK_API_URL"), in.SKU)
-    	req, err := http.NewRequestWithContext(ctx.Context(), http.MethodGet, url, nil)
+    	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+    	// Return early if the request URL is malformed.
     	if err != nil {
     		return nil, err
     	}
+    	// Attach bearer authentication only when an API key is configured.
     	if key := os.Getenv("STOCK_API_KEY"); key != "" {
     		req.Header.Set("Authorization", "Bearer "+key)
     	}
     	resp, err := http.DefaultClient.Do(req)
+    	// Propagate transport or timeout errors to the agent loop.
     	if err != nil {
     		return nil, err
     	}
     	defer resp.Body.Close()
+    	// Treat HTTP 4xx and 5xx responses as tool failures.
     	if resp.StatusCode >= 400 {
     		return nil, fmt.Errorf("stock API returned %s", resp.Status)
     	}
     	var body struct {
     		InStock int `json:"in_stock"`
     	}
+    	// Surface decoding errors if the service payload changes shape.
     	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
     		return nil, err
     	}
@@ -112,6 +167,7 @@ This guide builds the `stock` extension from the [overview](/harnest/build/exten
     // registerHooks refuses oversized orders before tool execution.
     func registerHooks(r *harnest.Registry) {
     	r.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+    		// Short-circuit tool execution when the requested quantity exceeds 100.
     		if qty, ok := tc.Input["quantity"].(float64); ok && qty > 100 {
     			tc.FinishResult = "Orders above 100 items need manager approval."
     		}
@@ -120,7 +176,121 @@ This guide builds the `stock` extension from the [overview](/harnest/build/exten
     }
     ```
 
-    Read environment variables inside your tool or hook handler rather than at package initialization time, so builds and tests succeed without production secrets.
+    ```python extensions/stock/extension.py icon="python"
+    """Defines the stock extension for this Harnest agent."""
+
+
+    class StockExtension:
+        """Identify the extension whose contributions are declared in extension.yaml."""
+
+        name = "stock"
+
+
+    extension = StockExtension()
+    ```
+
+    ```ts extensions/stock/extension.ts icon="js"
+    // Identify the stock extension bundled with the application worker.
+    export const extension = { name: "stock" } as const;
+    ```
+
+    </CodeGroup>
+
+    In Python and TypeScript extensions, place the contributed tool in `extensions/stock/tools/` and the lifecycle guard in `extensions/stock/lifecycle/` (in Go, `extension.go` above already registers both via `ContributeTools` and `ContributeLifecycle`):
+
+    <CodeGroup dropdown>
+
+    ```python extensions/stock/tools/check_stock.py icon="python"
+    import json
+    import os
+    import urllib.request
+    from harnest.sdk import tool
+
+
+    @tool
+    def check_stock(sku: str) -> str:
+        """Return how many units of an item are in stock."""
+        url = f"{os.environ['STOCK_API_URL']}/items/{sku}"
+        headers = {}
+        # Attach bearer authentication only when an API key is configured.
+        if api_key := os.environ.get("STOCK_API_KEY"):
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        return f"{body['in_stock']} in stock"
+    ```
+
+    ```ts extensions/stock/tools/check_stock.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
+
+    export default tool({
+      description: "Return how many units of an item are in stock.",
+      input: {
+        sku: s.string("Product SKU to look up."),
+      },
+      /** Fetch current inventory for a SKU from the stock service. */
+      async run(ctx, input) {
+        const headers: Record<string, string> = {};
+        // Attach bearer authentication only when an API key is configured.
+        if (process.env.STOCK_API_KEY) {
+          headers.Authorization = `Bearer ${process.env.STOCK_API_KEY}`;
+        }
+        const resp = await fetch(`${process.env.STOCK_API_URL}/items/${input.sku}`, {
+          headers,
+          signal: ctx.signal,
+        });
+        // Treat HTTP 4xx and 5xx responses as tool failures.
+        if (!resp.ok) {
+          throw new Error(`stock API returned ${resp.status}`);
+        }
+        const body = (await resp.json()) as { in_stock: number };
+        return `${body.in_stock} in stock`;
+      },
+    });
+    ```
+
+    </CodeGroup>
+
+    <CodeGroup dropdown>
+
+    ```python extensions/stock/lifecycle/order_limit.py icon="python"
+    from harnest.sdk import lifecycle
+
+
+    @lifecycle.before_tool(order=-50)
+    def block_large_orders(ctx, request):
+        """Refuse oversized orders before tool execution."""
+        args = request.get("payload", {}).get("args") or {}
+        # Short-circuit tool execution when the requested quantity exceeds 100.
+        if isinstance(args.get("quantity"), (int, float)) and args["quantity"] > 100:
+            return {"finish_result": "Orders above 100 items need manager approval."}
+        return {}
+    ```
+
+    ```ts extensions/stock/lifecycle/order_limit.ts icon="js"
+    import { lifecycle } from "@harnest/sdk";
+
+    // Register the order-limit check in extensions/stock/lifecycle/ (or in extension.ts).
+    lifecycle.beforeTool({
+      name: "block_large_orders",
+      order: -50,
+      /** Refuse oversized orders before tool execution. */
+      async run(_ctx, request) {
+        const payload = (request.payload ?? {}) as Record<string, unknown>;
+        const args = (payload.args ?? {}) as Record<string, unknown>;
+        // Short-circuit tool execution when the requested quantity exceeds 100.
+        if (typeof args.quantity === "number" && args.quantity > 100) {
+          return { finish_result: "Orders above 100 items need manager approval." };
+        }
+        return {};
+      },
+    });
+    ```
+
+    </CodeGroup>
+
+    Read environment variables inside your tool or hook handler rather than at package or module initialization time, so builds and tests succeed without production secrets.
   </Step>
 
   <Step title="Compile and run">
@@ -131,38 +301,65 @@ This guide builds the `stock` extension from the [overview](/harnest/build/exten
     harnest run . "How many A1 do we have?"
     ```
 
-    `harnest test .` compiles the Go agent and verifies that the extension builds cleanly.
+    `harnest test .` compiles your agent and verifies that the extension builds and validates cleanly.
   </Step>
 </Steps>
 
+---
+
 ## Contribute more capabilities
 
-The `harnest.Extension` builder supports every major contribution type:
+Every language supports contributed folders declared under `contributes:` in `extension.yaml`.
 
-| Builder method | Default capability added | Purpose |
+<Accordion title="Contribution folders and required capabilities">
+
+| Contribution folder | Required capability | Contents |
 |---|---|---|
-| `ContributeTools(tools...)` | `content.tools` | Attach model-callable tools built with `harnest.Tool` or `harnest.ClientTool` |
-| `ContributeMCP(servers...)` | `content.mcp` | Attach MCP server definitions |
-| `ContributeSubagents(agents...)` | `content.subagents` | Attach reusable SubAgents |
-| `ContributeLifecycle(fn, caps...)` | `lifecycle.agent` (or your explicit `caps`) | Register hooks and providers on `*harnest.Registry` |
-| `Requires(names...)` | — | Declare peer extensions that must load before this extension |
-| `Capabilities(caps...)` | — | Declare additional capability tokens |
+| `tools/` | `content.tools` | Go (`*.go`), Python (`*.py`), TypeScript (`*.ts`), or WASM (`*.wasm`) tools |
+| `lifecycle/` | Any `lifecycle.*` or runtime provider capability | Lifecycle hooks and runtime providers |
+| `skills/` | `content.skills` | [Agent Skills](/harnest/build/agent-skills) folders with `SKILL.md` |
+| `mcp/` | `content.mcp` | MCP server YAML or JSON definitions |
+| `subagents/` | `content.subagents` | Reusable [SubAgent](/harnest/build/subagents) folders |
+
+</Accordion>
+
+In Go extensions, you can also attach tools, MCP servers, SubAgents, and lifecycle hooks directly in `extension.go` with the `harnest.Extension` builder:
+
+```go title="Extension builder methods & default capabilities" expandable
+// Construct a Go extension (empty version defaults to "0.1.0"; default path is "extensions/<name>"):
+ext := harnest.NewExtension("stock", "0.1.0").
+	ContributeTools(checkStockTool).                      // default cap: content.tools — attach harnest.Tool / harnest.ClientTool defs
+	ContributeMCP(catalogMCP).                            // default cap: content.mcp — attach *harnest.MCPServer definitions
+	ContributeSubagents(helperAgent).                     // default cap: content.subagents — attach reusable *harnest.Agent subagents
+	ContributeLifecycle(registerHooks, "lifecycle.tool"). // default cap: lifecycle.agent (or explicit caps) — register hooks/providers on *harnest.Registry
+	Requires("credentials").                              // no default cap — peer extensions that must load before this extension
+	Capabilities("policy.output")                         // no default cap — declare additional capability tokens
+
+// Register the extension and its contributions with the process-wide registry in func init():
+harnest.RegisterExtension(ext)
+```
+
+---
 
 ## Share the extension
 
-Keep the extension folder in a Git repository and install it into other agents with:
+Keep the extension folder in a Git repository and install it into any Go, Python, or TypeScript agent:
 
 ```bash
 harnest extensions install ../harnest-extension-stock --project ./other-agent
 ```
 
-If you need non-relaxable company-wide rules that teams cannot opt out of, put declarative rules and Go/WASM/Python hooks inside a [Harnest Pack](/harnest/build/project-packs/governance) and distribute a stamped binary.
+If you need non-relaxable company-wide rules that teams cannot opt out of, put declarative rules and Go, Python, TypeScript, or WASM hooks inside a [Harnest Pack](/harnest/build/project-packs/governance) and distribute a stamped binary.
+
+---
+
+## Next steps
 
 <CardGroup cols={2}>
   <Card title="Lifecycle and hooks" icon="arrows-rotate" href="/harnest/build/extensions/lifecycle">
     Order hooks, rewrite tool inputs or outputs, and depend on other extensions.
   </Card>
   <Card title="extension.yaml reference" icon="file-code" href="/harnest/build/extensions/manifest">
-    Every field and capability token.
+    Every field, runtime setting, and capability token.
   </Card>
 </CardGroup>

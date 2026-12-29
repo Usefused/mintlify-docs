@@ -1,75 +1,157 @@
 ---
-icon: "message-plus"
 title: "Add a plugin to one conversation"
 sidebarTitle: "Per-session plugins"
-description: "Send a plugin with the request that starts a session."
+description: "Send a plugin archive with the request that starts a session."
 ---
 
-Sometimes you do not know the plugin when you build the agent. In a desktop app, each user may pick their own. Your app can send the plugin when it starts a conversation, and only that conversation gets it.
+Attach an [Agent Plugin](/harnest/build/agent-plugins) when starting a conversation so a desktop app or multi-tenant user can bring session-specific skills and MCP servers without rebuilding the agent. Only that session receives the uploaded plugin.
 
-Put the plugin in a ZIP file with `plugin.json` at the top level, and send it in the request that creates the session:
+---
 
-<CodeGroup>
+## Send a plugin when starting a session
 
-```python send_plugin.py
-import base64
-import hashlib
-from pathlib import Path
+Package the plugin folder as a ZIP archive with `plugin.json` at the top level:
 
-import httpx
-
-package = Path("warehouse.zip").read_bytes()
-
-response = httpx.post(
-    "http://127.0.0.1:1907/sessions",
-    json={
-        "plugins": [
-            {
-                "type": "inline",
-                "name": "warehouse",
-                "sha256": hashlib.sha256(package).hexdigest(),
-                "source": {
-                    "type": "base64",
-                    "media_type": "application/zip",
-                    "data": base64.b64encode(package).decode(),
-                },
-            }
-        ]
-    },
-)
-session = response.raise_for_status().json()
-print(session["id"], session["metadata"]["plugins"])
-```
-
-```bash Make the ZIP file
+```bash Package the plugin archive
 cd warehouse
 zip -r ../warehouse.zip plugin.json mcp.json skills
 ```
 
+Then send the base64-encoded ZIP archive in the `plugins` array when calling `POST /sessions`:
+
+<CodeGroup dropdown>
+
+```go send_plugin.go icon="golang"
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+)
+
+// main uploads warehouse.zip as a per-session plugin when creating a session.
+func main() {
+	archive, err := os.ReadFile("warehouse.zip")
+	// Abort early if the local plugin archive cannot be read.
+	if err != nil {
+		panic(err)
+	}
+	payload := map[string]any{
+		"plugins": []map[string]any{
+			{
+				"name":          "warehouse",
+				"contentBase64": base64.StdEncoding.EncodeToString(archive),
+			},
+		},
+	}
+	body, err := json.Marshal(payload)
+	// Stop if JSON serialization fails before sending the request.
+	if err != nil {
+		panic(err)
+	}
+	resp, err := http.Post("http://127.0.0.1:1907/sessions", "application/json", bytes.NewReader(body))
+	// Surface connection errors reaching the Harnest server.
+	if err != nil {
+		panic(err)
+	}
+	defer resp.Body.Close()
+	// Surface validation errors (such as invalid ZIP paths) returned by the server.
+	if resp.StatusCode != http.StatusCreated {
+		panic(fmt.Sprintf("create session failed with HTTP %d", resp.StatusCode))
+	}
+	var session map[string]any
+	// Fail if the created session payload is not valid JSON.
+	if err := json.NewDecoder(resp.Body).Decode(&session); err != nil {
+		panic(err)
+	}
+	fmt.Println(session["id"], session["metadata"])
+}
+```
+
+```python send_plugin.py icon="python"
+import base64
+import json
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+
+def create_session_with_plugin(zip_path: str) -> dict:
+    """Create a session carrying a base64-encoded per-session plugin archive."""
+    archive = Path(zip_path).read_bytes()
+    payload = {
+        "plugins": [
+            {
+                "name": "warehouse",
+                "contentBase64": base64.b64encode(archive).decode("ascii"),
+            }
+        ]
+    }
+    request = Request(
+        "http://127.0.0.1:1907/sessions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=15) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+session = create_session_with_plugin("warehouse.zip")
+print(session["id"], session["metadata"]["plugins"])
+```
+
+```ts send_plugin.ts icon="js"
+import { readFile } from "node:fs/promises";
+
+/** Create a session carrying a base64-encoded per-session plugin archive. */
+async function createSessionWithPlugin(zipPath: string): Promise<Record<string, unknown>> {
+  const archive = await readFile(zipPath);
+  const response = await fetch("http://127.0.0.1:1907/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      plugins: [
+        {
+          name: "warehouse",
+          contentBase64: archive.toString("base64"),
+        },
+      ],
+    }),
+  });
+  // Fail clearly when the server rejects malformed or unsafe archives.
+  if (!response.ok) {
+    throw new Error(`create session failed with HTTP ${response.status}`);
+  }
+  return (await response.json()) as Record<string, unknown>;
+}
+
+const session = await createSessionWithPlugin("warehouse.zip");
+console.log(session.id, (session.metadata as Record<string, unknown>).plugins);
+```
+
 </CodeGroup>
 
-Use the returned session ID for the [messages that follow](/harnest/runtime/serving/neutral-api). `sha256` is optional. If you send it, Harnest checks that the file arrived unchanged.
+Use the returned `id` for the [messages that follow](/harnest/runtime/serving/neutral-api). Each item in `plugins` accepts either:
 
-Harnest saves the ZIP with the session, so the conversation still has the plugin after a server restart.
+- An object with `name` (or `id`) and a base64-encoded ZIP archive under `contentBase64` (or the aliases `zip`, `archive`, or `data`).
+- A plain string naming an already-known plugin reference without an inline archive.
 
-## Limits
+When you upload an archive, Harnest base64-decodes it, validates that it is a well-formed ZIP file, rejects any entry containing absolute paths or `..` traversal segments with `HTTP 400`, and echoes only the plugin name and validated file list in `session.metadata.plugins` (never the raw archive bytes).
 
-- The plugins of a session cannot change. To add, update, or remove one, start a new session.
-- The agent must have a root agent (`config.yaml` or `harnest.NewAgent`). Graphs keep the tools they were built with.
-- MCP servers of type `stdio` are refused, because they would run a program from a user on your server. Use `streamable-http` or `sse`.
+---
 
-| What | Most |
-|---|---|
-| Plugins in a session | 16 |
-| Files in a plugin | 256 |
-| One file | 4 MiB |
-| The ZIP | 8 MiB |
-| Everything unpacked | 32 MiB |
+## Behavior and limits
 
-The server's own [request size limit](/harnest/reference/server-configuration) also applies, and may be lower. A file grows by a third when it is encoded for the request.
-
-Harnest refuses a ZIP with a password, with links, or with paths that point outside the plugin.
+- **In-memory storage:** Uploaded per-session plugin archives are kept in server memory until the session is deleted or the server restarts. They are not persisted across server restarts.
+- **Immutable per session:** You cannot add, replace, or remove plugins on an existing session. Start a new session to change them.
+- **Root agent required:** The project must have a root agent defined with `config.yaml`, Go `harnest.NewAgent`, Python `Agent`, or TypeScript `agent()`. Graphs keep the tools they were built with.
+- **No `stdio` MCP servers:** Per-session plugins cannot launch `stdio` subprocesses on your server. Use `streamable-http` or `sse` in `mcp.json`.
+- **Request size limit:** The server's [request body limit](/harnest/reference/server-configuration) (`maxRequestBytes`, `1 MiB` by default) applies to the full `POST /sessions` JSON body. Base64 encoding increases the archive size by roughly one-third.
 
 <Warning>
-  Harnest does not download plugins from an address. If your app lets users paste one, download it in the app, limit the size and the time, and send the file.
+  Harnest does not fetch plugin archives from remote URLs. If your application lets users supply a URL, download and size-check the archive in your own backend before sending it to `POST /sessions`.
 </Warning>

@@ -1,203 +1,261 @@
 ---
-icon: "bolt"
 title: "Use Jev for decisions"
 sidebarTitle: "Use Jev"
-description: "Connect Jev, a model made for decisions, to get a confidence with every answer."
+description: "Connect a JEV decision endpoint with Harnest's built-in apiStyle: \"jev\" adapter to get calibrated confidence and option probabilities."
 ---
 
-A general model can choose between answers, but it does not tell you how sure it is. [Jev](https://docs.typesafe.ai) from TypeSafe is made for [typed decisions](/harnest/build/models-and-libraries/typed-decisions). It returns a confidence and a probability for each option. With these, your policy can send the doubtful cases to a person.
+Dedicated decision models such as JEV return calibrated confidence scores and per-option probabilities with every verdict instead of uncalibrated chat completions. Enable Harnest's built-in JSON Evaluation Vocabulary (JEV) HTTP adapter by setting `APIStyle: "jev"` (`api_style="jev"` in Python, `apiStyle: "jev"` in TypeScript) on your decision model — your existing `Decide` / `decide` calls and `evals_improvement` checks stay unchanged.
 
-Start with your normal model. Change to Jev when you need to know how sure an answer is, or when you make many decisions and want them to be fast.
+---
 
-## Connect it
+## Connect a JEV endpoint
 
-This continues [the ticket example](/harnest/build/models-and-libraries/typed-decisions#example-send-a-ticket-to-the-right-team). The question stays the same. Only the provider and the policy change.
+This continues [the ticket example](/harnest/build/models-and-libraries/typed-decisions#example-send-a-ticket-to-the-right-team).
 
 <Steps>
-  <Step title="Install the SDK and configure credentials">
-    Add the TypeSafe SDK to your service environment, obtain a key from the [TypeSafe console](https://console.typesafe.ai), and export it:
+  <Step title="Export your JEV endpoint and credentials">
+    JEV services can run at any HTTPS address, so always supply `DECISION_BASE_URL` alongside your model slug and API key. Optional custom headers (such as a tenant or team header) are passed through `headersEnv`:
 
     ```bash
-    export TYPESAFE_API_KEY=your-key
+    export DECISION_BASE_URL=https://jev.example.com/v1/decide
+    export DECISION_MODEL=jev-1.13.0
+    export DECISION_API_KEY=your-jev-api-key
+    export DECISION_TEAM=support
     ```
   </Step>
-  <Step title="Add the provider">
-    `lib/jev.py` translates between Harnest and Jev. `lifecycle/decisions.py` opens the connection when the server starts.
+  <Step title="Register the JEV decision model">
+    Connect `DecisionModel` in `lifecycle/models.*` with `apiStyle` set to `"jev"`:
 
-    <CodeGroup>
+    <CodeGroup dropdown>
 
-    ```python lib/jev.py
-    from collections.abc import Mapping
-    from typing import Any
+    ```go lifecycle/models.go icon="golang"
+    package lifecycle
 
-    from typesafe_sdk import AsyncTypeSafeClient, Choice as JevChoice, ChoiceAnswer
+    import "github.com/usefused/harnest/sdk/go/harnest"
 
-    from harnest.decisions import (
-        Choice, ChoiceResult, DecisionCapabilities, DecisionRequest,
-        DecisionResponse, QuestionKind,
-    )
+    // init configures Harnest's built-in JEV HTTP adapter as the project's decision model.
+    func init() {
+    	harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{
+    		ID:         "decision",
+    		Provider:   "jev",
+    		APIStyle:   "jev",
+    		ModelEnv:   "DECISION_MODEL",
+    		BaseURLEnv: "DECISION_BASE_URL",
+    		APIKeyEnv:  "DECISION_API_KEY",
+    		HeadersEnv: map[string]string{
+    			"X-Team": "DECISION_TEAM",
+    		},
+    	}))
+    }
+    ```
 
-    def json_value(value: Any) -> Any:
-        """Convert Harnest's immutable state snapshot into SDK JSON containers."""
-        if isinstance(value, Mapping):
-            return {key: json_value(item) for key, item in value.items()}
-        if isinstance(value, tuple):
-            return [json_value(item) for item in value]
-        return value
+    ```python lifecycle/models.py icon="python"
+    from harnest.sdk import Model, lifecycle
 
-    class JevProvider:
-        """Adapt Jev Choice answers to Harnest's decision contract."""
-
-        version = "jev-1.13.0"
-        capabilities = DecisionCapabilities(
-            frozenset({QuestionKind.CHOICE}),
-            batching=True, probabilities=True, confidence=True,
+    # Configure Harnest's built-in JEV HTTP adapter as the project's decision model.
+    lifecycle.decision_model(
+        Model(
+            "decision",
+            provider="jev",
+            api_style="jev",
+            model_env="DECISION_MODEL",
+            base_url_env="DECISION_BASE_URL",
+            api_key_env="DECISION_API_KEY",
+            headers_env={"X-Team": "DECISION_TEAM"},
         )
-
-        def __init__(self, client: AsyncTypeSafeClient) -> None:
-            """Use a lifecycle-owned client without acquiring another connection."""
-            self.client = client
-
-        async def evaluate(self, request: DecisionRequest) -> DecisionResponse:
-            """Submit all choices together and preserve their native metadata."""
-            if any(not isinstance(q, Choice) for q in request.definition.questions):
-                raise TypeError("This adapter supports Choice questions only")
-            result = await self.client.system_one(
-                model=self.version,
-                state=json_value(request.state),
-                questions={
-                    q.name: JevChoice(
-                        instructions=q.instructions, criteria=dict(q.options),
-                    )
-                    for q in request.definition.questions
-                },
-            )
-            if result.model != self.version:
-                raise ValueError("Jev returned a different model revision")
-            answers = {}
-            for name, answer in result.answers.items():
-                if not isinstance(answer, ChoiceAnswer):
-                    raise TypeError("Expected a Jev Choice answer")
-                answers[name] = ChoiceResult(
-                    value=answer.choice,
-                    probabilities=answer.probabilities,
-                    confidence=answer.confidence,
-                )
-            return DecisionResponse(answers)
+    )
     ```
 
-    ```python lifecycle/decisions.py
-    from contextlib import asynccontextmanager
+    ```ts lifecycle/models.ts icon="js"
+    import { lifecycle, model } from "@harnest/sdk";
 
-    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
-
-    from harnest import context, lifecycle
-    from harnest.decisions import DecisionBinding, Decisions
-    from harnest.lib.jev import JevProvider
-    from harnest.lib.triage import ASK_A_PERSON, ROUTING, TRIAGE
-
-    @lifecycle.resource
-    @context.provider("decisions")
-    @asynccontextmanager
-    async def decisions():
-        """Own the Jev client and send evaluation failures to manual review."""
-        async with AsyncTypeSafeClient(
-            timeout=5, retry=RetryPolicy(max_retries=0),
-        ) as client:
-            yield Decisions(
-                providers={"jev": JevProvider(client)},
-                bindings=(DecisionBinding(
-                    TRIAGE, "jev", ROUTING,
-                    on_error=ASK_A_PERSON,
-                ),),
-                timeout_seconds=6,
-            )
-    ```
-
-    ```python lib/triage.py
-    from harnest.decisions import (
-        Choice,
-        ChoicePolicy,
-        DecisionAction,
-        DecisionDefinition,
-        DecisionOutcome,
-    )
-
-    ASK_A_PERSON = DecisionOutcome(DecisionAction.REVIEW)
-
-    TRIAGE = DecisionDefinition(
-        name="triage",
-        version="1",
-        questions=(
-            Choice(
-                name="team",
-                instructions="Which team should handle the customer message in `ticket`?",
-                options={
-                    "billing": "Charges, refunds, and invoices",
-                    "support": "Help with using the product",
-                    "other": "Anything else, or not clear",
-                },
-            ),
-        ),
-    )
-
-    ROUTING = ChoicePolicy(
-        question="team",
-        routes={
-            "billing": DecisionOutcome(DecisionAction.ROUTE, "billing"),
-            "support": DecisionOutcome(DecisionAction.ROUTE, "support"),
-            "other": ASK_A_PERSON,
-        },
-        minimum_confidence=0.8,
-        uncertain=ASK_A_PERSON,
-    )
+    // Configure Harnest's built-in JEV HTTP adapter as the project's decision model.
+    lifecycle.decisionModel(
+      model({
+        name: "decision",
+        provider: "jev",
+        apiStyle: "jev",
+        modelEnv: "DECISION_MODEL",
+        baseUrlEnv: "DECISION_BASE_URL",
+        apiKeyEnv: "DECISION_API_KEY",
+        headersEnv: { "X-Team": "DECISION_TEAM" },
+      }),
+    );
     ```
 
     </CodeGroup>
   </Step>
-  <Step title="Ask for a decision">
-    Jev is registered as `decisions`, so use it through the context, in a tool or in a step of a graph:
+  <Step title="Ask decisions and gate on confidence">
+    Call `Decide` / `decide` as usual, and combine `ChoicePolicy` with `ThresholdPolicy` so low-confidence verdicts go to manual review:
 
-    ```python tools/triage_ticket.py
-    from harnest import context
-    from harnest.agent import tool
+    <CodeGroup dropdown>
+
+    ```go tools/triage_ticket.go icon="golang"
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    type TriageInput struct {
+    	Message string `json:"message" desc:"Customer ticket text to classify"`
+    }
+
+    var (
+    	teamPolicy     = harnest.ChoicePolicy{Allowed: []string{"billing", "support", "other"}, Fallback: "other"}
+    	minConfidence  = harnest.ThresholdPolicy{Min: 0.8, Inclusive: true}
+    )
+
+    // Classify a customer ticket via the JEV decision model and escalate doubtful verdicts.
+    var TriageTicket = harnest.NewTool(func(ctx *harnest.Ctx, in TriageInput) (any, error) {
+    	answers, err := harnest.Decide(
+    		ctx,
+    		map[string]any{"ticket": in.Message},
+    		harnest.Choice("team", "Which team should handle the customer message in ticket?", "billing", "support", "other"),
+    	)
+    	// Escalate to a human reviewer if the JEV endpoint fails or times out.
+    	if err != nil {
+    		return map[string]any{"route": "person", "confidence": 0.0}, nil
+    	}
+
+    	ans := answers["team"]
+    	confidence := 0.0
+    	if ans.Confidence != nil {
+    		confidence = *ans.Confidence
+    	}
+    	team, err := teamPolicy.Resolve(ans.Choice)
+    	// Route automatically only when the label is actionable and confidence meets the threshold.
+    	if err != nil || team == "other" || !minConfidence.Allows(confidence) {
+    		return map[string]any{"route": "person", "confidence": confidence}, nil
+    	}
+    	return map[string]any{"route": team, "confidence": confidence}, nil
+    })
+    ```
+
+    ```python tools/triage_ticket.py icon="python"
+    from harnest.sdk import ChoicePolicy, ThresholdPolicy, UnitContext, choice, decide, tool
+
+    TEAM_POLICY = ChoicePolicy(allowed=("billing", "support", "other"), fallback="other")
+    MIN_CONFIDENCE = ThresholdPolicy(minimum=0.8, inclusive=True)
 
 
     @tool
-    async def triage_ticket(message: str) -> str:
-        """Find out which team should handle a message."""
-        result = await context.decisions.evaluate("triage", {"ticket": message})
-        return result.outcome.route or "Ask a colleague to read this."
+    async def triage_ticket(ctx: UnitContext, message: str) -> dict:
+        """Classify a customer ticket via the JEV decision model and escalate doubtful verdicts."""
+        try:
+            answers = await decide(
+                ctx,
+                {"ticket": message},
+                choice("team", "Which team should handle the customer message in ticket?", "billing", "support", "other"),
+            )
+        except Exception:
+            # Escalate to a human reviewer if the JEV endpoint fails or times out.
+            return {"route": "person", "confidence": 0.0}
+
+        ans = answers["team"]
+        confidence = float(ans.get("confidence") or 0.0)
+        team = TEAM_POLICY.resolve(str(ans.get("choice", "")))
+        # Route automatically only when the label is actionable and confidence meets the threshold.
+        if team == "other" or not MIN_CONFIDENCE.allows(confidence):
+            return {"route": "person", "confidence": confidence}
+        return {"route": team, "confidence": confidence}
     ```
+
+    ```ts tools/triage_ticket.ts icon="js"
+    import { ChoicePolicy, ThresholdPolicy, choice, decide, s, tool } from "@harnest/sdk";
+
+    const teamPolicy = new ChoicePolicy(["billing", "support", "other"], "other");
+    const minConfidence = new ThresholdPolicy(0.8, true);
+
+    export default tool({
+      description: "Classify a customer ticket via the JEV decision model and escalate doubtful verdicts.",
+      input: {
+        message: s.string("Customer ticket text to classify"),
+      },
+      /** Route high-confidence JEV answers automatically and send uncertain tickets to review. */
+      async run(ctx, { message }) {
+        try {
+          const answers = await decide(
+            ctx,
+            { ticket: message },
+            choice("team", "Which team should handle the customer message in ticket?", "billing", "support", "other"),
+          );
+          const ans = answers.team;
+          const confidence = ans?.confidence ?? 0;
+          const team = teamPolicy.resolve(ans?.choice ?? "");
+          // Route automatically only when the label is actionable and confidence meets the threshold.
+          if (team === "other" || !minConfidence.allows(confidence)) {
+            return { route: "person", confidence };
+          }
+          return { route: team, confidence };
+        } catch {
+          // Escalate to a human reviewer if the JEV endpoint fails or times out.
+          return { route: "person", confidence: 0 };
+        }
+      },
+    });
+    ```
+
+    </CodeGroup>
   </Step>
 </Steps>
 
-Now a ticket goes to billing only if Jev says billing *and* is at least 80% sure. In every other case, also when Jev cannot be reached, a person reads it.
+Now a ticket routes to `billing` or `support` only when JEV selects that option **and** reports at least `0.8` confidence. Calibrate your threshold against real labeled tickets to find where errors begin.
 
-0.8 is an example. Try 100 tickets that people have sorted, and choose the number below which the mistakes begin.
+---
 
-## What the code does
+## JEV wire protocol
 
-- The adapter supports `Choice` questions. For the [other kinds](/harnest/build/models-and-libraries/typed-decisions#three-kinds-of-questions), translate them too and add them to `capabilities`. See [TypeSafe's documentation](https://docs.typesafe.ai/primitives).
-- `version` fixes the model. A new model can decide differently, so change it on purpose and test again. The names are in the [model list](https://docs.typesafe.ai/models).
-- The SDK does not try again after an error, because `on_error` already has a safe answer, and the user is waiting.
-- The SDK's debug log may contain your customers' messages. Leave it off in production.
+For each `predicate`, `choice`, or `score` question, Harnest sends a `POST` request with `Authorization: Bearer <APIKey>` (when `apiKeyEnv` is set), any resolved `headersEnv` headers, and a `jev_version: "1.0"` JSON payload:
 
-## Try a complete agent
+<CodeGroup>
 
-`examples/jev-triage` in the Harnest repository classifies a ticket with Jev and lets a second model write the answer. It also runs without any key, with fixed answers:
-
-```bash
-JEV_TRIAGE_OFFLINE=true harnest serve examples/jev-triage
+```json Request sent by Harnest
+{
+  "jev_version": "1.0",
+  "question_id": "team",
+  "question_type": "choice",
+  "instructions": "Which team should handle the customer message in ticket?",
+  "input": {"ticket": "I was charged twice for order A-100."},
+  "options": ["billing", "support", "other"]
+}
 ```
 
-For real answers, set both models. The second one can be any model that LiteLLM knows:
-
-```bash
-export TYPESAFE_API_KEY=your-key
-export JEV_LLM_MODEL=anthropic/claude-sonnet-5-5
-export ANTHROPIC_API_KEY=your-other-key
-harnest serve examples/jev-triage
+```json Response expected from JEV endpoint
+{
+  "jev_version": "1.0",
+  "question_type": "choice",
+  "verdict": "billing",
+  "confidence": 0.92,
+  "probabilities": {"billing": 0.92, "support": 0.05, "other": 0.03},
+  "rationale": "Customer reports a duplicate charge."
+}
 ```
 
-Ask "I was charged twice for the same order." You get only the answer. The team and the confidence stay inside, and you can see them in the Playground under **State**. To show decisions to the user, see [let users see the decision](/harnest/build/models-and-libraries/typed-decisions#let-users-see-the-decision).
+</CodeGroup>
+
+Harnest validates the `verdict` type strictly before returning the result: `predicate` requires a boolean, `choice` requires a non-empty string matching one of the declared options, and `score` requires a number within `[min_score, max_score]`. Any `probabilities` map is preserved in result metadata.
+
+---
+
+## Rules and limits
+
+- **Decision role only:** `apiStyle: "jev"` is valid exclusively on `DecisionModel`. Using it for an agent's main chat model or `SmallModel` fails IR validation because JEV endpoints answer structured decisions rather than conversations.
+- **Explicit base URL required:** Always provide `baseUrl` or `baseUrlEnv` for a JEV decision model.
+- **Direct HTTP transport:** `apiStyle: "jev"` calls your JEV endpoint directly (honoring outbound URL policies and optional `tls` certificates) instead of routing through a custom `lifecycle.modelProvider`.
+- **Works with online evals too:** Once configured as `DecisionModel`, JEV automatically powers background checks in [reusable judges and `evals_improvement`](/harnest/build/models-and-libraries/typed-decisions/judges) as well as live `Decide` / `decide` calls.
+- **Client visibility:** Decision outcomes stay internal by default. See [let users see the decision](/harnest/build/models-and-libraries/typed-decisions#let-users-see-the-decision) to surface `decision_result` events via `OutputPolicy`.
+
+---
+
+## Reference
+
+<CardGroup cols={3}>
+  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk">
+    `Lifecycle.DecisionModel`, `Decide`, `ChoicePolicy`, and `ThresholdPolicy`.
+  </Card>
+  <Card title="Python SDK reference" icon="code" href="/harnest/reference/api/python-sdk">
+    `lifecycle.decision_model`, `decide`, `ChoicePolicy`, and `ThresholdPolicy`.
+  </Card>
+  <Card title="Node / TS SDK reference" icon="code" href="/harnest/reference/api/node-sdk">
+    `lifecycle.decisionModel`, `decide`, `ChoicePolicy`, and `ThresholdPolicy`.
+  </Card>
+</CardGroup>

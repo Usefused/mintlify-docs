@@ -1,40 +1,22 @@
 ---
-icon: "arrows-rotate"
 title: "Lifecycle hooks"
 sidebarTitle: "Overview"
 description: "Run your own code at fixed points: when the server starts, and around every request, model call, and tool call."
 ---
 
-Some rules should run every time, regardless of what the model chooses. Block a sensitive tool outside business hours. Log every request. Strip email addresses from tool outputs. A prompt asks nicely; a lifecycle hook is code, so it always executes.
+Some rules should run every time, regardless of what the model chooses: block a sensitive tool outside business hours, log every request, or strip email addresses from tool outputs. A prompt asks nicely; a lifecycle hook is code, so it always executes across both your root agent and its SubAgents.
 
-You can write lifecycle hooks, runtime providers, and background features in Go, Python, or TypeScript inside `lifecycle/` using the unified `lifecycle` entry point (`harnest.Lifecycle` in Go, `lifecycle` in Python and TypeScript). Filenames in `lifecycle/` are purely organizational — the registrations inside each file determine what it does. Hooks also cover your SubAgents.
+Write hooks, runtime providers, and background features in Go, Python, or TypeScript inside `lifecycle/` using the unified `lifecycle` entry point (`harnest.Lifecycle` in Go, `lifecycle` in Python and TypeScript). Filenames in `lifecycle/` are purely organizational — the registrations inside each file determine what runs.
 
-## Where you can add code
-
-```text
-request ─► http ─► authenticate ─► agent ─► model ─► tool ─► model ─► reply
-            │                       │        │        │
-            before/after            before/after around each step
-```
-
-| Phase | Use it to | Go SDK (`sdk/go/harnest`) |
-|---|---|---|
-| Server start and stop | Open and close shared pools | [`RegisterResource`](/harnest/runtime/lifecycle/application-resources) |
-| Each request | Verify caller identity | [`OnAuthenticate`](/harnest/runtime/authentication-and-credentials) |
-| Each agent run | Inspect, rewrite, or short-circuit runs | [`BeforeAgent`, `AfterAgent`, `OnEvent`, `OnAgentError`](/harnest/runtime/lifecycle/invocation-hooks) |
-| Each model call | Swap model, filter tools, add directives | [`BeforeModel`, `AfterModel`, `OnModelError`](/harnest/runtime/lifecycle/invocation-hooks) |
-| Each tool call | Block a call or redact its output | [`BeforeTool`, `AfterTool`, `OnToolError`](/harnest/runtime/lifecycle/invocation-hooks) |
-| Each MCP call | Govern remote MCP tools | [`BeforeMCP`, `AfterMCP`, `OnMCPError`](/harnest/runtime/lifecycle/invocation-hooks) |
-| Each HTTP request | Add headers, rewrite paths, return early | [`HTTPScope`, `BeforeHTTP`, `AfterHTTP`, `OnHTTPError`](/harnest/runtime/custom-http-endpoints) |
-| Output to the client | Hide or show tool activity and thinking | [`RegisterOutputPolicy`](/harnest/runtime/lifecycle/output-policy) |
+---
 
 ## Complete example
 
-This example registers a shared resource, blocks refunds outside office hours, and hides tool activity from clients:
+This example blocks refunds outside office hours and hides tool activity from clients:
 
-<CodeGroup>
+<CodeGroup dropdown>
 
-```go lifecycle/policy.go
+```go lifecycle/office_hours.go icon="golang"
 package lifecycle
 
 import (
@@ -44,9 +26,11 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
+// init registers the refund-hours guard and hides tool activity from client responses.
 func init() {
 	harnest.Lifecycle.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
 		hour := time.Now().UTC().Hour()
+		// Stop refund calls outside 09:00-17:00 UTC and return an explanation to the model.
 		if tc.ToolName == "refund_order" && (hour < 9 || hour >= 17) {
 			tc.Finish(map[string]any{
 				"error": "Refunds are available from 09:00 to 17:00 UTC.",
@@ -61,14 +45,40 @@ func init() {
 }
 ```
 
-```typescript lifecycle/office_hours.ts
+```python lifecycle/office_hours.py icon="python"
+from datetime import datetime, timezone
+from harnest.sdk import lifecycle
+
+
+@lifecycle.before_tool
+async def block_after_hours(ctx, request: dict) -> dict:
+    """Block refund_order outside 09:00-17:00 UTC and return a refusal to the model."""
+    payload = request.get("payload") or {}
+    hour = datetime.now(timezone.utc).hour
+    # Short-circuit refund requests outside supported UTC business hours.
+    if payload.get("tool") == "refund_order" and not (9 <= hour < 17):
+        return {
+            "finish_result": {
+                "error": "Refunds are available from 09:00 to 17:00 UTC.",
+            }
+        }
+    return {}
+
+
+lifecycle.output_policy({"tool_activity": False})
+```
+
+```ts lifecycle/office_hours.ts icon="js"
 import { lifecycle } from "@harnest/sdk";
 
 lifecycle.beforeTool({
   description: "Block refunds outside 09:00-17:00 UTC.",
+  /** Block refund_order outside UTC office hours and return a refusal to the model. */
   async run(_ctx, request) {
+    const payload = (request.payload as Record<string, unknown> | undefined) ?? {};
     const hour = new Date().getUTCHours();
-    if (request.tool_name === "refund_order" && (hour < 9 || hour >= 17)) {
+    // Short-circuit refund requests outside supported UTC business hours.
+    if (payload.tool === "refund_order" && (hour < 9 || hour >= 17)) {
       return {
         finish_result: {
           error: "Refunds are available from 09:00 to 17:00 UTC.",
@@ -82,35 +92,158 @@ lifecycle.beforeTool({
 lifecycle.outputPolicy({ toolActivity: false });
 ```
 
-```python lifecycle/office_hours.py
-from datetime import datetime, timezone
+</CodeGroup>
+
+Calling `tc.Finish(...)` in Go (or returning `finish_result` in Python or TypeScript) skips the tool execution and passes your result directly back to the model so it can explain the refusal to the user.
+
+---
+
+## Where you can add code
+
+```text
+request ─► http ─► authenticate ─► agent ─► model ─► tool ─► model ─► reply
+            │                       │        │        │
+            before/after            before/after around each step
+```
+
+Every execution boundary exposes matching registration helpers across Go, Python, and TypeScript:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// Register inside func init() on harnest.Lifecycle (or reg.Lifecycle() for isolated registries):
+
+// Server start and stop — open and close shared client pools:
+harnest.Lifecycle.Resource("catalog", harnest.ResourceHooks{Start: startFn, Get: getFn, Close: closeFn})
+
+// Each request — verify caller identity:
+harnest.Lifecycle.OnAuthenticate(authFn)
+
+// Each agent run — inspect, rewrite, or short-circuit runs:
+harnest.Lifecycle.BeforeAgent(fn)
+harnest.Lifecycle.AfterAgent(fn)
+harnest.Lifecycle.OnEvent(fn)
+harnest.Lifecycle.OnAgentError(fn)
+
+// Each model call — swap model, filter tools, add directives:
+harnest.Lifecycle.BeforeModel(fn)
+harnest.Lifecycle.AfterModel(fn)
+harnest.Lifecycle.AfterModelMutator(fn)
+harnest.Lifecycle.OnModelError(fn)
+
+// Each tool call — block a call or redact its output:
+harnest.Lifecycle.BeforeTool(fn)
+harnest.Lifecycle.AfterTool(fn)
+harnest.Lifecycle.OnToolError(fn)
+
+// Each remote MCP call — govern outbound MCP tools:
+harnest.Lifecycle.BeforeMCP(fn)
+harnest.Lifecycle.AfterMCP(fn)
+harnest.Lifecycle.OnMCPError(fn)
+
+// Each HTTP request — add headers, rewrite paths, return early:
+harnest.Lifecycle.HTTPScope(fn)
+harnest.Lifecycle.BeforeHTTP(fn)
+harnest.Lifecycle.AfterHTTP(fn)
+harnest.Lifecycle.OnHTTPError(fn)
+
+// Output to the client — hide or show tool activity and thinking:
+harnest.Lifecycle.OutputPolicy(harnest.OutputPolicy{ToolActivity: false})
+```
+
+```python Python icon="python" expandable
 from harnest.sdk import lifecycle
 
+# Server start and stop — open and close shared client pools:
+lifecycle.resource("catalog", start=start_fn, get=get_fn, close=close_fn)
 
+# Each request — verify caller identity:
+@lifecycle.authenticate
+
+# Each agent run — inspect, rewrite, or short-circuit runs:
+@lifecycle.before_invoke
+@lifecycle.after_invoke
+@lifecycle.on_event
+@lifecycle.on_error
+
+# Each model call — swap model, filter tools, add directives:
+@lifecycle.before_model
+@lifecycle.after_model
+@lifecycle.on_model_error
+
+# Each tool call — block a call or redact its output:
 @lifecycle.before_tool
-async def block_after_hours(ctx, request: dict) -> dict:
-    hour = datetime.now(timezone.utc).hour
-    if request.get("tool_name") == "refund_order" and not (9 <= hour < 17):
-        return {
-            "finish_result": {
-                "error": "Refunds are available from 09:00 to 17:00 UTC.",
-            }
-        }
-    return {}
+@lifecycle.after_tool
+@lifecycle.on_tool_error
 
+# Each remote MCP call — govern outbound MCP tools:
+@lifecycle.before_mcp
+@lifecycle.after_mcp
+@lifecycle.on_mcp_error
 
+# Each HTTP request — add headers, rewrite paths, return early:
+@lifecycle.http_scope
+@lifecycle.before_http
+@lifecycle.after_http
+@lifecycle.on_http_error
+
+# Output to the client — hide or show tool activity and thinking:
 lifecycle.output_policy({"tool_activity": False})
+```
+
+```ts TypeScript icon="js" expandable
+import { lifecycle } from "@harnest/sdk";
+
+// Server start and stop — open and close shared client pools:
+lifecycle.resource("catalog", { start: startFn, get: getFn, close: closeFn });
+
+// Each request — verify caller identity:
+lifecycle.authenticate(authFn);
+
+// Each agent run — inspect, rewrite, or short-circuit runs:
+lifecycle.beforeInvoke(fn);
+lifecycle.afterInvoke(fn);
+lifecycle.onEvent(fn);
+lifecycle.onError(fn);
+
+// Each model call — swap model, filter tools, add directives:
+lifecycle.beforeModel(fn);
+lifecycle.afterModel(fn);
+lifecycle.onModelError(fn);
+
+// Each tool call — block a call or redact its output:
+lifecycle.beforeTool(fn);
+lifecycle.afterTool(fn);
+lifecycle.onToolError(fn);
+
+// Each remote MCP call — govern outbound MCP tools:
+lifecycle.beforeMcp(fn);
+lifecycle.afterMcp(fn);
+lifecycle.onMcpError(fn);
+
+// Each HTTP request — add headers, rewrite paths, return early:
+lifecycle.httpScope(fn);
+lifecycle.beforeHttp(fn);
+lifecycle.afterHttp(fn);
+lifecycle.onHttpError(fn);
+
+// Output to the client — hide or show tool activity and thinking:
+lifecycle.outputPolicy({ toolActivity: false });
 ```
 
 </CodeGroup>
 
-Calling `tc.Finish(...)` in Go (or returning `finish_result` from a unit hook) skips the tool execution and passes your result directly back to the model so it can explain the refusal to the user.
+Explore each surface in detail: [shared resources](/harnest/runtime/lifecycle/application-resources), [authentication](/harnest/runtime/authentication-and-credentials), [hooks around runs](/harnest/runtime/lifecycle/invocation-hooks), [custom HTTP endpoints](/harnest/runtime/custom-http-endpoints), and [output policy](/harnest/runtime/lifecycle/output-policy).
+
+---
 
 ## Where else lifecycle registration is used
 
-The same `harnest.Registry` also configures [storage](/harnest/runtime/checkpoints-and-storage), [custom HTTP routes](/harnest/runtime/custom-http-endpoints), [telemetry](/harnest/runtime/telemetry), [user feedback](/harnest/runtime/user-feedback), and online evaluation (`OnlineEval`).
+The same unified `lifecycle` entry point (`harnest.Lifecycle` in Go, `lifecycle` in Python and TypeScript) also configures [storage](/harnest/runtime/checkpoints-and-storage), [custom HTTP routes](/harnest/runtime/custom-http-endpoints), [telemetry](/harnest/runtime/telemetry), [user feedback](/harnest/runtime/user-feedback), and online evaluation (`OnlineEval` / `online_eval` / `onlineEval`).
 
 To package reusable hooks alongside tools and MCP servers, bundle them in a [Harnest Extension](/harnest/build/extensions).
+
+---
 
 ## Next steps
 

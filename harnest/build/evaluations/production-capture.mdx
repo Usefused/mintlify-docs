@@ -1,189 +1,262 @@
 ---
-icon: "floppy-disk"
 title: "Save details for later"
 sidebarTitle: "Capture conversations"
 description: "Choose which replies and tool calls to keep, and exactly what is saved about them."
 ---
 
-Sometimes a score is not enough. You see that refunds fail, and you want to know why. Capture saves details about the replies you choose, so that a person or a script can look at them later.
+Numeric scores tell you *that* something failed, not *why*. Capture lets you record bounded, automatically redacted turn details locally or stream sanitized evaluation events to your own archive—while default `RecordScores` keeps `spec.storage.evals` free of prompt and reply text.
 
-Nothing is saved unless you name it. Conversations contain private things, and the safest data is the data you never kept.
+---
 
-## Save a trail to follow
+## Enable local redacted JSONL capture
 
-Often you do not need the conversation, only a way to find it in your [tracing system](/harnest/runtime/telemetry). This saves a reference for each reply in which a tool failed:
+Set `HARNEST_EVAL_CAPTURE=on` in your runtime environment to enable Harnest's built-in daily-rotated JSONL capture store:
 
-```python lifecycle/failures.py
-from harnest import evals
-
-
-@evals.online(store="quality")
-def review_failures(event: evals.Event):
-    if not event.tool_error:
-        return None
-    return evals.capture(
-        reason="tool_error",
-        trace_id=event.trace_id,
-        span_id=event.span_id,
-        tool_calls=event.tool_calls,
-    )
+```bash
+export HARNEST_EVAL_CAPTURE=on
+export HARNEST_EVAL_CAPTURE_SAMPLE_RATE=0.25
+harnest serve .
 ```
 
-You need a [store](/harnest/build/evaluations/online-evaluation#choose-a-store) called `quality`. Each argument after `reason` is something to keep. You can also save details next to a score, with `capture={...}` in `evals.evaluate` or `evals.defer`.
+When enabled, Harnest writes one JSON line per captured turn to `.harnest/eval_captures/captures-YYYY-MM-DD.jsonl` (relative to your agent project directory).
 
-## What you can save
+- **Deterministic sampling with failure retention:** `HARNEST_EVAL_CAPTURE_SAMPLE_RATE` (a number from `0.0` to `1.0`, default `1.0`) hashes `response_id` deterministically so sampling is stable. Terminal `failed` and `error` turns are always captured whenever `HARNEST_EVAL_CAPTURE` is enabled and `HARNEST_EVAL_CAPTURE_SAMPLE_RATE > 0`.
+- **Automatic privacy redaction:** Before writing any capture record or persisting eval metadata, Harnest scrubs Bearer tokens, common API key prefixes (`sk-`, `api_`, `ghp_`, `AKIA`), `password`/`secret`/`api_key`/`access_token` assignments, email addresses, and sensitive keys (`authorization`, `api_key`, `token`, `secret`, `password`, `cookie`, `email`), replacing them with `"[REDACTED]"`.
+- **Enforced size bounds:** Every `CaptureRecord` is capped at **32 fields**, **128 KiB** total serialized bytes, **512 characters** per key name, and **32 KiB** per serialized field value.
 
-| You want to keep | How |
-|---|---|
-| A link to the trace | `trace_id=event.trace_id`, `span_id=event.span_id`. Empty if tracing is off |
-| Which tools were used, and which failed | `tool_calls=event.tool_calls` |
-| More about each call, such as how long it took | `observations=event.observations`, or `event.mcp_calls` for MCP only |
-| Which replies belong together, without naming the user | [`conversation_id`](/harnest/build/evaluations/online-evaluation/saved-conversations#save-whole-conversations) |
-| The real session or user ID | Set `capture_session_id=True` or `capture_user_id=True` on the decorator, and then save `event.session_id` or `event.user_id` |
-| Something from your app, such as the plan | List it in `metadata_keys` on the decorator, and then save the value |
-| What was said | See below |
+An example line in `.harnest/eval_captures/captures-2026-12-28.jsonl`:
 
-Tool arguments and results cannot be saved. A capture can have 32 fields and 128 KiB, with up to 512 characters in a text field.
-
-## Save the text of a conversation
-
-Write a function that decides what may be kept, and save `event.evidence`:
-
-<CodeGroup>
-
-```python lifecycle/archive.py
-from harnest import evals
-from harnest.lib.privacy import project
-
-
-@evals.online(store="quality", project=project)
-def archive(event: evals.Event):
-    if event.evidence is None:
-        return None
-    return evals.capture(reason="review", evidence=event.evidence)
+```json title=".harnest/eval_captures/captures-2026-12-28.jsonl"
+{
+  "version": "v1",
+  "id": "eval_9f2a4c1b7e0182ab",
+  "agent": "support",
+  "response_id": "resp_8a91bc",
+  "session_id": "sess_412",
+  "user_id": "user_7",
+  "outcome": "completed",
+  "fields": {
+    "outcome": "completed",
+    "output_text": "Refund started for order ORD-42."
+  },
+  "created_at": "2026-12-28T15:04:05Z"
+}
 ```
-
-```python lib/privacy.py
-import re
-
-from harnest.evals import Evidence
-
-PRIVATE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\d{6,}")
-
-
-def project(text: Evidence) -> Evidence | None:
-    """Do not keep anything with an email address or a long number."""
-    if PRIVATE.search(text.input_text) or PRIVATE.search(text.output_text):
-        return None
-    return text
-```
-
-</CodeGroup>
 
 <Warning>
-  Harnest does not recognize personal data. `project` is the only thing between what people write and your database. Return `None` when you are not sure.
+  Automatic redaction catches common credential patterns and email addresses, not arbitrary domain-specific personal data (such as account numbers or names). Keep `.harnest/` out of version control and apply retention policies to your capture directory.
 </Warning>
 
-The question and the answer together can be up to 32 KiB.
+---
 
-## Save tool calls, not replies
+## Stream capture and score events with `EvalExporter`
 
-`on_tool_call` runs for each call. This keeps all failed payment calls and one in twenty of the others:
+To forward redacted evaluation and capture events directly to your own log pipeline, bucket, or analytics service, register `EvalExporter` (`Lifecycle.EvalExporter` / `@lifecycle.eval_exporter` / `lifecycle.evalExporter`). Harnest automatically redacts `event.payload` before calling your exporter and delivers events with bounded retries.
 
-```python lifecycle/payments.py
-from harnest import evals
+<CodeGroup dropdown>
+
+```go lifecycle/eval_archive.go icon="golang"
+package lifecycle
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers an EvalExporter that posts redacted capture and score events to an archive endpoint.
+func init() {
+	harnest.Lifecycle.EvalExporter(func(ctx *harnest.Ctx, event map[string]any) error {
+		body, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, os.Getenv("EVAL_ARCHIVE_URL"), bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+os.Getenv("EVAL_ARCHIVE_TOKEN"))
+
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		// Return an error on non-2xx responses so failures surface in runtime logs.
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("archive returned HTTP %d", resp.StatusCode)
+		}
+		return nil
+	})
+}
+```
+
+```python lifecycle/eval_archive.py icon="python"
+import json
+import os
+from urllib.request import Request, urlopen
+
+from harnest.sdk import lifecycle
 
 
-@evals.on_tool_call(store="quality")
-def payment_tools(call: evals.ToolCall):
-    if call.name != "take_payment" or not call.dispatched:
-        return None
-    if not call.failed and not call.sample(0.05):
-        return None
-    return evals.evaluate(
-        metrics=["tool_success"],
-        reason="payment",
-        capture={"trace_id": call.trace_id, "duration_ms": call.duration_ms},
+@lifecycle.eval_exporter
+def export_to_archive(ctx, event: dict) -> None:
+    """Post each redacted evaluation or capture event to an external archive endpoint."""
+    req = Request(
+        os.environ["EVAL_ARCHIVE_URL"],
+        data=json.dumps(event).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {os.environ['EVAL_ARCHIVE_TOKEN']}",
+        },
+        method="POST",
     )
+    with urlopen(req, timeout=10):
+        pass
 ```
 
-`dispatched` is false if the call was stopped before it started, for example by a [hook](/harnest/runtime/lifecycle/invocation-hooks). Harnest sees only tools that it runs itself, not functions that your code calls directly.
+```ts lifecycle/eval_archive.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
 
-## Recognize tools behind an MCP gateway
-
-If many MCP servers sit behind one address, a tool's name does not say which server it came from, and names change. You can look each call up in your own catalog, and then write rules about what a tool *is*:
-
-<CodeGroup>
-
-```python lifecycle/catalog.py
-from harnest import evals, lifecycle
-from harnest.lib.catalog import Catalog
-
-
-class ToolCatalog(Catalog):
-    def resolve(self, call):
-        match = self.lookup_at(
-            client=call.client, name=call.name, timestamp_ms=call.started_at
-        )
-        if match is None:
-            return None
-        return evals.RegistryEntry(
-            server_id=match.server_id,
-            tool_id=match.tool_id,
-            labels=tuple(match.labels),
-            revision=match.revision,
-        )
-
-
-@lifecycle.storage.custom("catalog")
-def catalog():
-    return ToolCatalog()
-```
-
-```python lifecycle/refunds.py
-from harnest import evals
-
-
-@evals.online(store="quality", registry="catalog")
-def refunds(event: evals.Event):
-    calls = [call for call in event.mcp_calls if "payments.refund" in call.labels]
-    if not calls:
-        return None
-    return evals.capture(reason="refund", refunds=calls)
+lifecycle.evalExporter(async (ctx, event) => {
+  const resp = await fetch(process.env.EVAL_ARCHIVE_URL ?? "", {
+    method: "POST",
+    signal: ctx.signal,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.EVAL_ARCHIVE_TOKEN ?? ""}`,
+    },
+    body: JSON.stringify(event),
+  });
+  // Fail explicitly on non-2xx responses so delivery issues are logged.
+  if (!resp.ok) {
+    throw new Error(`archive returned HTTP ${resp.status}`);
+  }
+});
 ```
 
 </CodeGroup>
 
-`Catalog` is your own class with async `start()` and `close()` methods and a `lookup_at` method. Look up the tool as it was at `started_at`, because the catalog may have changed since. Return `None` if you are not sure which tool it is.
+Each `event` carries `event_id`, `kind` (`"evals_improvement"` or `"online_eval_capture"`), `payload` (redacted), and `occurred_at`. Because retries can deliver the same event more than once, deduplicate writes using `event_id`.
 
-## Write to your own storage
+---
 
-Any object with a `save_evaluation` method can be a store. This one writes each record to a bucket:
+## Write custom records with `CustomStore`
 
-```python lifecycle/archive_store.py
-from harnest import evals, lifecycle
-from harnest.lib.archive import BucketArchive
+If you want to capture domain-specific metadata into your own backing store (for example an object bucket or internal database) and query it from hooks or tools, register a named `CustomStore` and call it from `OnResult` or a lifecycle hook via `ctx.Storage("archive")` / `ctx.storage("archive")`:
 
+<CodeGroup dropdown>
 
-class EvaluationArchive(BucketArchive):
-    async def save_evaluation(self, record: evals.EvaluationResult):
-        await self.put_json(f"evaluations/{record.id}.json", record.to_json())
+```go lifecycle/archive_store.go icon="golang"
+package lifecycle
 
+import (
+	"fmt"
+	"sync"
 
-@lifecycle.storage.custom("archive")
-def archive():
-    return EvaluationArchive()
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+var archiveRecords sync.Map
+
+// init registers a named CustomStore for structured evaluation audit entries.
+func init() {
+	harnest.Lifecycle.CustomStore("eval_archive", func(_ *harnest.Ctx, req harnest.CustomStoreRequest) (any, error) {
+		switch req.Method {
+		case "put":
+			id, _ := req.Args["id"].(string)
+			// Deduplicate retries using the idempotent run or event ID.
+			if id == "" {
+				return nil, fmt.Errorf("archive put requires id")
+			}
+			archiveRecords.Store(id, req.Args)
+			return map[string]any{"stored": true, "id": id}, nil
+		case "get":
+			id, _ := req.Args["id"].(string)
+			val, ok := archiveRecords.Load(id)
+			return map[string]any{"found": ok, "record": val}, nil
+		default:
+			return nil, fmt.Errorf("unknown eval_archive method %q", req.Method)
+		}
+	})
+}
 ```
 
-`BucketArchive` is your own class with async `start()`, `close()`, and `put_json()` methods. Harnest may save the same record twice after a network problem, so use `record.id` in the file name. Return `False` if you already had it.
+```python lifecycle/archive_store.py icon="python"
+from harnest.sdk import lifecycle
 
-A store like this can only receive. For the review page and the daily limit of a judge, implement the full evaluation store interface (see the [API overview](/harnest/reference/api/overview)), or use one of the built-in stores and [export](/harnest/build/evaluations/components#send-scores-somewhere) to yours.
+_archive: dict[str, dict] = {}
 
-## Switch it off
 
-| Variable | Effect |
-|---|---|
-| `HARNEST_EVAL_CAPTURE=off` | Saves no details. Scores still work |
-| `HARNEST_EVAL_ONLINE=off` | Stops online evaluation completely |
+def put_record(ctx, args: dict) -> dict:
+    """Persist one evaluation audit record idempotently by id."""
+    record_id = str(args.get("id") or "")
+    if not record_id:
+        raise ValueError("archive put requires id")
+    _archive[record_id] = dict(args)
+    return {"stored": True, "id": record_id}
 
-Both need a restart. `event.capture_sample()` is like `event.sample()`, but takes its rate from `HARNEST_EVAL_CAPTURE_SAMPLE_RATE`. You can then change the rate without changing the code.
+
+def get_record(ctx, args: dict) -> dict:
+    """Read one stored audit record by id."""
+    record_id = str(args.get("id") or "")
+    return {"found": record_id in _archive, "record": _archive.get(record_id)}
+
+
+lifecycle.custom_store("eval_archive", {"put": put_record, "get": get_record})
+```
+
+```ts lifecycle/archive_store.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+const archive = new Map<string, Record<string, unknown>>();
+
+lifecycle.customStore("eval_archive", {
+  /** Persist one evaluation audit record idempotently by id. */
+  put(_ctx, args) {
+    const id = String(args.id ?? "");
+    if (!id) throw new Error("archive put requires id");
+    archive.set(id, { ...args });
+    return { stored: true, id };
+  },
+  /** Read one stored audit record by id. */
+  get(_ctx, args) {
+    const id = String(args.id ?? "");
+    return { found: archive.has(id), record: archive.get(id) ?? null };
+  },
+});
+```
+
+</CodeGroup>
+
+Keep `spec.storage.evals` set to `sqlite` or `postgres` alongside your custom store so the Playground review page (`GET /evaluations/online`) and shared `DailyLimit` counters continue to work.
+
+---
+
+## Environment controls and kill-switches
+
+Set these environment variables and restart the server to toggle online evaluation or local capture without redeploying code:
+
+```bash title="Evaluation environment controls and kill-switches" expandable
+# Master online-evaluation kill-switch:
+# Values: off | false | 0 | no (disables all online eval hooks, policies, workers, and captures immediately)
+#         on  | true  | 1 | yes (default: enabled when configured)
+export HARNEST_EVAL_ONLINE=on
+
+# Local daily-rotated JSONL capture (.harnest/eval_captures/captures-YYYY-MM-DD.jsonl):
+# Values: on | true | 1 | yes (enable capture); off | false | 0 | no (disable capture without stopping online scoring)
+export HARNEST_EVAL_CAPTURE=on
+
+# Deterministic sampling rate for local JSONL capture:
+# Values: float in 0.0–1.0 (default: 1.0). Terminal failed/error turns are always captured when capture is on and rate > 0.
+export HARNEST_EVAL_CAPTURE_SAMPLE_RATE=0.25
+```
+
+Changes to environment variables require restarting the server.

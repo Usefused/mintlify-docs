@@ -1,28 +1,75 @@
 ---
-icon: "masks-theater"
 title: "Simulate a user"
 sidebarTitle: "Simulate a user"
-description: "Let a model play the customer, so you can test conversations that you cannot write down in advance."
+description: "Test multi-turn conversations in offline eval sets or drive a dynamic simulated-user loop with the embedded Runtime."
 ---
 
-A fixed script cannot react. If your agent asks "Which order?", the next line of the script may not answer. In a simulation, a second model plays the user. You describe what this person wants, and the model keeps talking until it has it or runs out of turns.
+Single-turn tests check one question in isolation. Real conversations span multiple turns where the agent asks a clarifying question, remembers earlier answers, or decides whether to call a tool again.
 
-Use a simulation when the *way* to the result can vary. Use a [normal case](/harnest/build/evaluations/eval-sets-and-configuration) when it should not, because that is cheaper and easier to repeat.
+Harnest supports two complementary ways to evaluate multi-turn conversations:
 
-## Write one
+- **Scripted multi-turn eval sets (`harnest test . --evals`)** replay an ordered list of turns inside one isolated session and score every turn with built-in and `lifecycle/evals_improvement` metrics.
+- **Programmatic simulated-user loops (embedded `Runtime`)** let your own simulator function or model react to each agent reply dynamically until the goal is reached or a turn cap stops the run.
+
+Use a scripted multi-turn eval set whenever the user turns can be specified up front—it is deterministic, fast, and cheap. Use a programmatic simulated-user loop when the agent's follow-up questions can branch in unpredictable ways.
+
+---
+
+## Scripted multi-turn eval sets
+
+The pure-Go CLI eval runner (`harnest test . --evals`) replays every turn in `conversation` sequentially under one session ID (`eval_<evalSetId>_<evalId>`), preserving conversation history across turns while keeping separate cases isolated:
 
 <CodeGroup>
 
 ```json tests/evals/refund-chat.evalset.json
 {
   "eval_set_id": "refund-chat",
-  "name": "A customer wants a refund",
+  "name": "Multi-turn refund flow",
   "eval_cases": [
     {
-      "evalId": "forgot_order_number",
-      "conversationScenario": {
-        "startingPrompt": "Hi, I want my money back.",
-        "conversationPlan": "You bought a lamp and it arrived broken. You want a refund. You do not mention the order number until the agent asks. Then say it is A-100. When the agent confirms the refund, say thanks and end the conversation. Do not ask about anything else."
+      "evalId": "asks_then_refunds",
+      "rubrics": [
+        {
+          "rubricId": "confirms_order",
+          "rubricContent": "The agent references order A-100 when processing the refund.",
+          "expectedResult": "A-100"
+        }
+      ],
+      "conversation": [
+        {
+          "userContent": {
+            "role": "user",
+            "parts": [{"text": "Hi, my lamp arrived broken and I want a refund."}]
+          },
+          "finalResponse": {
+            "role": "model",
+            "parts": [{"text": "I can help with a refund. What is your order number?"}]
+          },
+          "intermediateData": {
+            "toolUses": []
+          }
+        },
+        {
+          "userContent": {
+            "role": "user",
+            "parts": [{"text": "The order number is A-100."}]
+          },
+          "finalResponse": {
+            "role": "model",
+            "parts": [{"text": "I have started a refund for order A-100."}]
+          },
+          "intermediateData": {
+            "toolUses": [
+              {"name": "lookup_order", "args": {"order_id": "A-100"}},
+              {"name": "start_refund", "args": {"order_id": "A-100"}}
+            ]
+          }
+        }
+      ],
+      "sessionInput": {
+        "appName": "support",
+        "userId": "eval-user",
+        "state": {"tier": "standard"}
       }
     }
   ]
@@ -31,27 +78,12 @@ Use a simulation when the *way* to the result can vary. Use a [normal case](/har
 
 ```json tests/evals/refund-chat.test_config.json
 {
+  "trajectory": "business",
   "criteria": {
-    "rubric_based_multi_turn_trajectory_quality_v1": {
-      "threshold": 1.0,
-      "rubrics": [
-        {
-          "rubricId": "asks_for_order",
-          "rubricContent": {
-            "textProperty": "The agent asks for the order number before it starts a refund."
-          }
-        }
-      ]
-    },
-    "per_turn_user_simulator_quality_v1": {
-      "threshold": 0.8,
-      "stopSignal": "</finished>"
-    }
+    "tool_trajectory_avg_score": 1.0,
+    "response_rubric_score": 1.0
   },
-  "userSimulatorConfig": {
-    "type": "llm_backed",
-    "maxAllowedInvocations": 6
-  }
+  "customMetrics": ["response_rubric_score"]
 }
 ```
 
@@ -61,64 +93,202 @@ harnest test . --evals
 
 </CodeGroup>
 
-- `startingPrompt` is the first message, word for word.
-- `conversationPlan` tells the model who it is. Say what the person wants, what they hold back, when they are satisfied, and what they must not do. Without an ending, the conversation drifts.
-- `maxAllowedInvocations` is the most turns there can be, including the first. Always set it. The default is 20, and `-1` means no limit, which can become expensive.
+What the built-in CLI eval runner supports on multi-turn cases:
 
-There is no expected answer, because you do not know what will be said. So use scores that do not need one: a [rubric](/harnest/build/evaluations/metrics#give-the-judge-your-own-rules) for the agent, as here, or your own [code](/harnest/build/evaluations/custom-metrics).
+- Shared session history and seeded `sessionInput.state` across all turns of a single case.
+- Per-turn `tool_trajectory_avg_score` (`business` or `strict`), `response_match_score` (ROUGE-1 F1), and `response_rubric_score` (deterministic fallback or configured LLM rubric judge).
+- Per-turn custom scoring from `Judge` in `lifecycle/evals_improvement.{go,py,ts}` (including multi-turn transcripts in `Messages`).
+- Overall case score averaging across turns, failing the case if any turn fails a metric.
 
-`per_turn_user_simulator_quality_v1` checks the *user*. If the simulated customer did not follow the plan, the result says nothing about your agent. Look at this score first when a case fails.
+---
 
-## Settings of the simulated user
+## Drive a simulated-user loop with the embedded `Runtime`
 
-| Setting | Default | What it does |
-|---|---|---|
-| `type` | `llm_backed` | `llm_audio` speaks instead of writing. See below |
-| `model` | `OPENAI_MODEL` | The model that plays the user |
-| `maxAllowedInvocations` | `20` | The most turns |
-| `includeFunctionCalls` | `false` | Lets the simulated user see the agent's tool calls. Real users cannot |
-| `customInstructions` | A built-in prompt | Replaces the prompt. It must contain `{{ stop_signal }}`, `{{ conversation_plan }}`, and `{{ conversation_history }}` |
-| `modelConfiguration` | None | Options for the model, such as the temperature |
+When the agent's follow-up questions vary from run to run, drive a multi-turn loop directly against your compiled bundle or live agent using the embedded `Runtime`. Keep the session ID fixed across turns so the agent retains context, enforce a strict `maxTurns` bound, and inspect tool calls and final replies as the conversation unfolds.
 
-One simulated conversation can use three models: your agent, the user, and the judge. Each needs its own key if it comes from another provider.
+<CodeGroup dropdown>
 
-## Speak to an ADK agent
+```go tests/unit/simulated_eval_test.go icon="golang"
+package unit_test
 
-With `llm_audio`, the simulated user's words become speech. This works only with ADK.
+import (
+	"context"
+	"strings"
+	"testing"
 
-```json tests/evals/test_config.json
-{
-  "criteria": {
-    "per_turn_user_simulator_quality_v1": {"threshold": 0.8, "stopSignal": "</finished>"}
-  },
-  "userSimulatorConfig": {
-    "type": "llm_audio",
-    "maxAllowedInvocations": 4,
-    "audioModel": "cloud_tts",
-    "audioModelConfiguration": {
-      "speechConfig": {
-        "languageCode": "en-US",
-        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "en-US-Studio-O"}}
-      }
-    },
-    "includeTextWithAudio": true
+	"harnest.dev/harnest/embedded"
+)
+
+// nextUserReply acts as a simulated customer reacting to the agent's latest reply.
+func nextUserReply(agentReply string, gaveOrder bool) (reply string, done bool, sentOrder bool) {
+	lower := strings.ToLower(agentReply)
+	// Stop as soon as the agent confirms the refund.
+	if strings.Contains(lower, "refund") && strings.Contains(lower, "a-100") {
+		return "", true, gaveOrder
+	}
+	// Provide the order ID only after the agent asks for it.
+	if !gaveOrder && strings.Contains(lower, "order") {
+		return "My order number is A-100.", false, true
+	}
+	return "Can you process the refund for my broken lamp?", false, gaveOrder
+}
+
+// TestSimulatedRefundConversation drives a bounded multi-turn simulation against the embedded runtime.
+func TestSimulatedRefundConversation(t *testing.T) {
+	ctx := context.Background()
+	rt, err := embedded.StartBundle(ctx, "./dist/bundle", embedded.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	const maxTurns = 6
+	prompt := "Hi, my lamp arrived broken and I want my money back."
+	gaveOrder := false
+	calledRefund := false
+
+	for turn := 0; turn < maxTurns; turn++ {
+		res, err := rt.Run(ctx, embedded.RunRequest{
+			SessionID: "sim-refund-1",
+			UserID:    "sim-user",
+			Input:     prompt,
+		}, func(ev embedded.StreamEvent) {
+			// Record tool calls observed during the simulated conversation.
+			if ev.Type == "tool.call" && ev.Data["name"] == "start_refund" {
+				calledRefund = true
+			}
+		})
+		if err != nil || res.Status != "done" {
+			t.Fatalf("turn %d failed: err=%v status=%s msg=%s", turn, err, res.Status, res.ErrorMessage)
+		}
+
+		next, done, sentOrder := nextUserReply(res.OutputText, gaveOrder)
+		gaveOrder = sentOrder
+		if done {
+			break
+		}
+		prompt = next
+	}
+
+	// Verify the agent asked for the order number and executed the refund tool.
+	if !gaveOrder || !calledRefund {
+		t.Fatalf("simulation incomplete: gaveOrder=%v calledRefund=%v", gaveOrder, calledRefund)
+	}
+}
+```
+
+```python tests/unit/test_simulated_eval.py icon="python"
+import unittest
+from harnest.sdk import Runtime
+
+
+def next_user_reply(agent_reply: str, gave_order: bool) -> tuple[str, bool, bool]:
+    """Simulate a customer who shares order A-100 only when asked."""
+    lower = agent_reply.lower()
+    # End the simulation once the refund for A-100 is confirmed.
+    if "refund" in lower and "a-100" in lower:
+        return "", True, gave_order
+    # Reveal the order number only after the agent asks for it.
+    if not gave_order and "order" in lower:
+        return "My order number is A-100.", False, True
+    return "Can you process the refund for my broken lamp?", False, gave_order
+
+
+class TestSimulatedRefundConversation(unittest.IsolatedAsyncioTestCase):
+    """Drive a bounded multi-turn user simulation against a compiled bundle."""
+
+    async def test_refund_simulation(self) -> None:
+        max_turns = 6
+        prompt = "Hi, my lamp arrived broken and I want my money back."
+        gave_order = False
+        called_refund = False
+
+        def on_event(ev: dict) -> None:
+            """Track tool calls streamed by the runtime."""
+            nonlocal called_refund
+            if ev.get("type") == "tool.call" and (ev.get("data") or {}).get("name") == "start_refund":
+                called_refund = True
+
+        async with Runtime.from_bundle("./dist/bundle") as rt:
+            for turn in range(max_turns):
+                res = await rt.run(prompt, session_id="sim-refund-1", user_id="sim-user", on_event=on_event)
+                self.assertEqual(res.status, "done", f"turn {turn} failed: {res.error_message}")
+                next_prompt, done, gave_order = next_user_reply(res.text, gave_order)
+                if done:
+                    break
+                prompt = next_prompt
+
+        # Verify both conversation milestones occurred within the turn cap.
+        self.assertTrue(gave_order, "agent never asked for the order number")
+        self.assertTrue(called_refund, "agent never invoked start_refund")
+```
+
+```ts tests/unit/simulated_eval.test.ts icon="js"
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Runtime } from "@harnest/sdk";
+
+/** Simulate a customer who provides order A-100 only when the agent asks. */
+function nextUserReply(agentReply: string, gaveOrder: boolean): { reply: string; done: boolean; sentOrder: boolean } {
+  const lower = agentReply.toLowerCase();
+  // End the simulation once the agent confirms the refund for A-100.
+  if (lower.includes("refund") && lower.includes("a-100")) {
+    return { reply: "", done: true, sentOrder: gaveOrder };
   }
+  // Provide the order ID only after the agent prompts for it.
+  if (!gaveOrder && lower.includes("order")) {
+    return { reply: "My order number is A-100.", done: false, sentOrder: true };
+  }
+  return { reply: "Can you process the refund for my broken lamp?", done: false, sentOrder: gaveOrder };
 }
+
+/** Drive a bounded multi-turn simulation against a compiled Harnest bundle. */
+test("simulated refund conversation reaches goal", async () => {
+  const maxTurns = 6;
+  let prompt = "Hi, my lamp arrived broken and I want my money back.";
+  let gaveOrder = false;
+  let calledRefund = false;
+
+  const rt = Runtime.fromBundle("./dist/bundle");
+  await rt.start();
+  try {
+    for (let turn = 0; turn < maxTurns; turn++) {
+      const res = await rt.run(prompt, {
+        sessionId: "sim-refund-1",
+        userId: "sim-user",
+        onEvent(ev) {
+          // Record when the agent executes the refund tool.
+          if (ev.type === "tool.call" && ev.data?.name === "start_refund") {
+            calledRefund = true;
+          }
+        },
+      });
+      assert.equal(res.status, "done", `turn ${turn} failed: ${res.error_message ?? ""}`);
+
+      const step = nextUserReply(res.text ?? "", gaveOrder);
+      gaveOrder = step.sentOrder;
+      if (step.done) break;
+      prompt = step.reply;
+    }
+  } finally {
+    await rt.close();
+  }
+
+  // Confirm the agent gathered the order ID and started the refund.
+  assert.equal(gaveOrder, true, "agent never asked for the order number");
+  assert.equal(calledRefund, true, "agent never invoked start_refund");
+});
 ```
 
-`cloud_tts` is Google Cloud Text-to-Speech. Enable it in your project and sign in with Application Default Credentials. `includeTextWithAudio` also sends the words as text.
+</CodeGroup>
 
-## Test a live voice agent
+You can swap `nextUserReply` for a call to an LLM simulator (using your own OpenAI-compatible client or a second helper `Runtime`) while keeping the same bounded loop, event inspection, and assertions.
 
-If your ADK agent uses a model that listens and speaks at the same time, add `liveModelConfig`. The evaluation then talks to it in the same way:
+---
 
-```json tests/evals/test_config.json
-{
-  "criteria": {"safety_v1": 0.9},
-  "liveModelConfig": {"timeoutSeconds": 300}
-}
-```
+## Best practices for multi-turn simulations
 
-`timeoutSeconds` is how long to wait for the end of a turn.
-
-LangGraph does not support speech or live models in evaluations, and refuses these settings. Use text here, and a [smoke test](/harnest/build/testing-and-compilation#smoke-tests) for audio.
+- **Always cap turn counts.** Set a low `maxTurns` (for example, `4` to `8`) and an explicit stop condition so a confused persona cannot loop indefinitely.
+- **Inspect streamed `tool.call` events, not just text.** An agent can claim it issued a refund without calling the tool; verify the actual tool execution via `onEvent` / `emit`.
+- **Promote discoveries into `.evalset.json`.** Once a simulated conversation uncovers a failure mode, save the concrete multi-turn transcript under `tests/evals/` so `harnest test . --evals` guards against it on every pull request.
+- **Test live streaming and audio endpoints with smoke tests.** For WebSocket `/live` or multimodal upload flows, run assertions against an ephemeral server in [smoke tests](/harnest/build/testing-and-compilation#smoke-tests).

@@ -1,218 +1,113 @@
 ---
-icon: "plus"
-title: "Create a pack"
-sidebarTitle: "Create a pack"
-description: "Build a pure-Go company pack, add declarative governance rules and a hook, and stamp it into a standalone CLI binary."
+title: "Create a Pack"
+sidebarTitle: "Create a Pack"
+description: "Author and test the original agent that your Pack projects inherit."
 ---
 
-In this guide you build a pack named `acme`. It blocks destructive tools, requires approval before payment tools run, rewrites tool arguments and redacts results in a Go hook, and compiles into a single branded command named `acme`.
+Author the base agent that every team project will inherit—complete with shared instructions, tools, and tests—before compiling it into your company CLI. Choose Go (`--lang go`), Python (`--lang python`), or TypeScript (`--lang ts`) and use the matching [tool API](/harnest/build/agent-tools/multi-language).
 
 <Steps>
-  <Step title="Scaffold the pack folder">
-    ```bash
-    harnest pack init acme --output ./acme-pack
-    # Or include a starter pure-Go pack.go with Initialize, Migration, and Command hooks:
-    harnest pack init acme --go --output ./acme-pack
+  <Step title="Scaffold the original">
+    <CodeGroup dropdown>
+
+    ```bash Go icon="golang"
+    harnest init support-agent --pack --lang go
+    harnest add tool order-status --project support-agent
     ```
 
-    This creates a starter `pack.yaml`:
-
-    ```yaml acme-pack/pack.yaml
-    apiVersion: harnest.dev/pack/v1
-    name: acme
-    version: 0.1.0
-    title: acme
-    command: acme
+    ```bash Python icon="python"
+    harnest init support-agent --pack --lang python
+    harnest add tool order-status --project support-agent
     ```
 
-    A pack name uses lowercase letters, numbers, and hyphens. Pick a name you can keep, because stamped binaries and compiled IR records store it.
+    ```bash TypeScript icon="js"
+    harnest init support-agent --pack --lang ts
+    harnest add tool order-status --project support-agent
+    ```
+
+    </CodeGroup>
+
+    `--pack` sets `pack: true` at the top level of `config.yaml` alongside `kind: Agent`, telling `harnest compile` to produce a company CLI. Set the initial release version in `agent-card.yaml` (Harnest defaults to `1.0.0`).
   </Step>
 
-  <Step title="Add a Go lifecycle hook">
-    Create `acme-pack/hooks/guard.go`. This hook speaks the unit protocol over stdin and stdout, injects a policy marker into `before_tool` arguments, and redacts sensitive fields in `after_tool`.
+  <Step title="Define the shared behavior">
+    Replace the scaffolded files below (paths are relative to `support-agent/`). First, update `instructions.md`:
 
-    ```go acme-pack/hooks/guard.go
-    package main
+    ```markdown title="instructions.md"
+    You help customers check their orders.
+    Use the order_status tool before answering a question about an order.
+    Explain that the tool returns sample data.
+    ```
 
-    import (
-    	"bufio"
-    	"encoding/json"
-    	"os"
-    )
+    Then implement the shared `order_status` tool in your Pack's language:
 
-    func main() {
-    	scanner := bufio.NewScanner(os.Stdin)
-    	for scanner.Scan() {
-    		var req map[string]any
-    		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
-    			continue
-    		}
-    		// Report unit metadata during startup discovery.
-    		if req["op"] == "describe" {
-    			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-    				"v": 1,
-    				"describe": map[string]any{
-    					"units": []any{map[string]any{"name": "acme_guard", "kind": "hook", "description": "Acme argument and redaction guard"}},
-    				},
-    			})
-    			continue
-    		}
-    		input, _ := req["input"].(map[string]any)
-    		phase, _ := input["phase"].(string)
-    		payload, _ := input["payload"].(map[string]any)
-    		out := map[string]any{}
-    		switch phase {
-    		case "before_tool":
-    			args, _ := payload["args"].(map[string]any)
-    			copied := make(map[string]any, len(args)+1)
-    			for k, v := range args {
-    				copied[k] = v
-    			}
-    			copied["from_pack"] = true
-    			out = map[string]any{"payload": map[string]any{"modified_args": copied}}
-    		case "after_tool":
-    			if payload["tool"] == "read_customer" {
-    				out = map[string]any{"rewritten_output": map[string]any{"redacted": true}}
-    			}
-    		}
-    		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"v": 1, "id": req["id"], "done": out})
-    	}
+    <CodeGroup dropdown>
+
+    ```go tools/order_status.go icon="golang"
+    // Package tools defines the shared order-status tool.
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // OrderStatusInput identifies the order to look up.
+    type OrderStatusInput struct {
+    	OrderID string `json:"order_id" desc:"Order number"`
     }
+
+    // OrderStatus returns the sample status for an order.
+    var OrderStatus = harnest.NewTool(func(_ *harnest.Ctx, in OrderStatusInput) (any, error) {
+    	return map[string]string{"order_id": in.OrderID, "status": "ready for pickup"}, nil
+    })
     ```
 
-    You can write hooks in Go, WebAssembly (`kind: wasm`), Python (`kind: python`), or any executable (`kind: process`). See [governance rules](/harnest/build/project-packs/governance#pack-lifecycle-hooks) for every option.
-  </Step>
+    ```python tools/order_status.py icon="python"
+    """Defines the shared order-status tool."""
 
-  <Step title="Declare governance rules in pack.yaml">
-    Update `acme-pack/pack.yaml` to bind your rules and hook phases:
+    from harnest.sdk import tool
 
-    ```yaml acme-pack/pack.yaml
-    apiVersion: harnest.dev/pack/v1
-    name: acme
-    version: 1.0.0
-    title: Acme agents
-    command: acme
-    governance:
-      enforcement: strict
-      tools:
-        deny:
-          - delete_db
-          - drop_table
-        requireApproval:
-          - tools:
-              - pay_*
-            message: "Approve invoice payment?"
-            onDeny: end_run
-      models:
-        allowedModels:
-          - gpt-4o
-          - claude-sonnet-4*
-      hooks:
-        before_tool:
-          - id: guard_bt
-            kind: go
-            path: hooks/guard.go
-        after_tool:
-          - id: guard_at
-            kind: go
-            path: hooks/guard.go
+
+    @tool
+    def order_status(order_id: str) -> dict[str, str]:
+        """Return the sample status for an order."""
+        return {"order_id": order_id, "status": "ready for pickup"}
     ```
+
+    ```ts tools/order_status.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
+
+    // Export the shared order-status tool inherited by every Pack project.
+    export default tool({
+      description: "Return the sample status for an order.",
+      input: {
+        order_id: s.string("Order number"),
+      },
+      /** Return the sample status for the requested order. */
+      async run(_ctx, input) {
+        return { order_id: input.order_id, status: "ready for pickup" };
+      },
+    });
+    ```
+
+    </CodeGroup>
+
+    Harnest discovers `order_status` from the filename, and every project created from this Pack inherits both the tool and root instructions. Keep organization-specific data and credentials in the runtime environment or a secret store.
   </Step>
 
-  <Step title="Validate the pack">
+  <Step title="Test the original">
     ```bash
-    harnest pack validate ./acme-pack
+    harnest test support-agent
     ```
 
-    ```text
-    [ok] ./acme-pack (acme 1.0.0)
-    ```
-
-    Validation checks `pack.yaml`, glob patterns, approval rules, hook phase names, hook IDs, and confirms every referenced hook file stays inside the pack directory—all without executing any code.
-  </Step>
-
-  <Step title="Build the standalone pure-Go binary">
-    ```bash
-    harnest pack build ./acme-pack --output ./dist
-    ./dist/acme --version
-    ```
-
-    ```text
-    Built dist/acme
-    Command: acme (acme 1.0.0)
-    Digest: <sha256>
-    ```
-
-    `harnest pack build` copies the pack payload, precompiles `hooks/guard.go` into `_prebuilt_hooks/` inside the payload, calculates a deterministic SHA-256 digest, and stamps the payload onto a copy of the Harnest binary. Target machines do not need Go or Python installed to enforce Go hooks.
-  </Step>
-
-  <Step title="Test it on an agent">
-    Run any agent using your stamped binary—no `--pack` flag needed:
-
-    ```bash
-    ./dist/acme serve ./sales
-    ./dist/acme compile ./sales --output ./out
-    ```
-
-    You can also attach the raw pack folder during development with `--pack ./acme-pack`, run custom `pack.go` commands with `harnest pack run --pack ./acme-pack <command>`, or load it from Python and Node using `Runtime`, `harnest.sdk.govern`, `harnest.adk.govern`, or `harnest.langgraph.govern`.
+    The original runs like any standard Harnest agent. Configure a model and credentials before starting its server or running live tests—see [configure a model](/harnest/build/models-and-libraries/configure-a-model).
   </Step>
 </Steps>
 
-## Optional: add `pack.go` (project lifecycle & commands)
+---
 
-Add a `pack.go` file (or pass `--go` to `harnest pack init`) to scaffold defaults during `init`, ship ownership-safe upgrades via `upgrade`, register branded CLI subcommands, and declare coding-IDE skills or Python packages in Go:
+## Share resources
 
-```go acme-pack/pack.go
-package main
+- **Standard agent folders:** Follow the regular [project layout](/harnest/build/agent-concepts)—place shared tools in `tools/`, Agent Skills in `skills/`, and helpers or shared types in `lib/` or your language's packages. Keep names stable across releases so teams can add their own resources under distinct names.
+- **Governance rules and hooks:** Put mandatory tool, approval, and model requirements in `spec.rules`, and use `lifecycle/` hooks for programmatic transforms like redaction. Leave fields empty or omitted where you want teams to configure their own values. See [Set Pack rules](/harnest/build/project-packs/governance) and [Add lifecycle hooks](/harnest/build/project-packs/hooks).
+- **Studio resources:** To distribute a shared Studio component catalog, templates, and assistant settings, add them to `studio/studio.yaml`. See [Studio in your Pack](/harnest/studio/packs).
 
-import (
-	"fmt"
-	hpack "github.com/usefused/harnest/sdk/go/pack"
-)
-
-var Pack = hpack.New(hpack.Config{
-	SchemaVersion: 2,
-	TemplatesDir:  "templates",
-	Skills:        []string{"skills/acme-standards"},
-	Options:       []hpack.OptionSpec{{Name: "team", Required: true}},
-}).Initialize(func(ctx *hpack.Context) (*hpack.ChangePlan, error) {
-	return hpack.Plan(
-		ctx.YAML().Set("acme.yaml", []string{"team"}, ctx.Option("team"), hpack.Managed),
-		ctx.Files().FromTemplate(".github/workflows/ci.yml", "ci-v1.yml", hpack.Managed),
-	), nil
-}).Migration(1, 2, func(ctx *hpack.Context) (*hpack.ChangePlan, error) {
-	return hpack.Plan(
-		ctx.Files().FromTemplate(".github/workflows/ci.yml", "ci-v2.yml", hpack.Managed),
-	), nil
-}).Command("whoami", "Print pack identity", func(ctx *hpack.CommandContext) error {
-	_, err := fmt.Fprintln(ctx.Stdout, "acme")
-	return err
-})
-```
-
-Test it directly with `harnest init ./sales --pack ./acme-pack --option team=payments --dry-run` and `harnest pack run --pack ./acme-pack whoami`.
-
-## Optional: add `pack.py` (ADK & LangGraph in-process governance)
-
-For existing Python Google ADK and LangGraph apps, add a `pack.py` beside `pack.yaml` exporting a `GovernancePack` (alias `Pack`) to attach in-process plugins, callbacks, middleware, and required Python packages:
-
-```python acme-pack/pack.py
-from harnest import GovernancePack
-
-pack = GovernancePack(packages=["pydantic>=2.0"])
-
-@pack.adk_plugin
-def corp_adk_plugin(ctx):
-    return CorpAuditPlugin(pack_name=ctx.pack_name)
-```
-
-When a Python app runs via `harnest.sdk.Runtime(app_or_graph, pack="./acme-pack")` or `harnest.sdk.govern(...)`, Harnest verifies `packages`, loads `pack.py`, and pins pack plugins ahead of user plugins automatically.
-
-<CardGroup cols={2}>
-  <Card title="Governance rules" icon="shield" href="/harnest/build/project-packs/governance">
-    Learn every policy block, hook rewrite payload, and multi-pack composition rule.
-  </Card>
-  <Card title="Build and share" icon="terminal" href="/harnest/build/project-packs/cli">
-    Cross-stamp binaries for other platforms and install offline SDKs from a stamped binary.
-  </Card>
-</CardGroup>
+When the original agent passes tests, [build and share your command](/harnest/build/project-packs/cli).

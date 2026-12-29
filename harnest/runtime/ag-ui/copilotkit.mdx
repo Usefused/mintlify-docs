@@ -1,5 +1,4 @@
 ---
-icon: "react"
 title: "Build a React app with CopilotKit"
 sidebarTitle: "React with CopilotKit"
 description: "Build a chat that shows live answers, asks for approval, and lets the agent open things on the page."
@@ -11,11 +10,42 @@ In this guide you build a support page. The agent can open an order on the scree
 
 <Steps>
   <Step title="Give the agent two tools">
-    `open_order` has no body, because the browser runs it. `refund_order` runs on the server, after someone approves.
+    `open_order` has no server implementation because the browser runs it. `refund_order` runs on the server after someone approves.
 
-    <CodeGroup>
+    First, declare the browser-executed `open_order` client tool:
 
-    ```typescript tools/open_order.ts
+    <CodeGroup dropdown>
+
+    ```go tools/open_order.go icon="golang"
+    // Package tools declares the browser-executed open_order client tool.
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // OpenOrderInput identifies the order to open on the user's screen.
+    type OpenOrderInput struct {
+    	OrderID string `json:"order_id" desc:"Order identifier to display."`
+    }
+
+    // OpenOrder delegates displaying an order to the connected browser session.
+    var OpenOrder = harnest.NewClientTool[OpenOrderInput]().
+    	WithDescription("Open an order on the user's screen.")
+    ```
+
+    ```python tools/open_order.py icon="python"
+    from harnest.sdk import UnitContext, tool
+
+
+    @tool(
+        description="Open an order on the user's screen.",
+        client_tool=True,
+    )
+    async def open_order(_ctx: UnitContext, order_id: str) -> None:
+        """Schema-only client tool handled in the browser by CopilotKit."""
+        return None
+    ```
+
+    ```ts tools/open_order.ts icon="js"
     import { s, tool } from "@harnest/sdk";
 
     export default tool({
@@ -24,13 +54,52 @@ In this guide you build a support page. The agent can open an order on the scree
       input: {
         order_id: s.string().describe("Order identifier to display."),
       },
+      /** Schema-only client tool handled in the browser by CopilotKit. */
       async run() {
         return null;
       },
     });
     ```
 
-    ```typescript tools/refund_order.ts
+    </CodeGroup>
+
+    Then add the server-side `refund_order` tool with pre-call human approval:
+
+    <CodeGroup dropdown>
+
+    ```go tools/refund_order.go icon="golang"
+    // Package tools defines the approval-gated refund_order server tool.
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // RefundOrderInput identifies the order to refund after approval.
+    type RefundOrderInput struct {
+    	OrderID string `json:"order_id" desc:"Order identifier to refund."`
+    }
+
+    // RefundOrder issues a refund once the user approves the request.
+    var RefundOrder = harnest.NewTool(func(_ *harnest.Ctx, in RefundOrderInput) (any, error) {
+    	return "Refunded " + in.OrderID, nil
+    }).
+    	WithDescription("Refund an order.").
+    	Approval("Refund order {order_id}?")
+    ```
+
+    ```python tools/refund_order.py icon="python"
+    from harnest.sdk import UnitContext, tool
+
+
+    @tool(
+        description="Refund an order.",
+        approval="Refund order {order_id}?",
+    )
+    async def refund_order(_ctx: UnitContext, order_id: str) -> str:
+        """Issue a refund once the user approves the request."""
+        return f"Refunded {order_id}"
+    ```
+
+    ```ts tools/refund_order.ts icon="js"
     import { s, tool } from "@harnest/sdk";
 
     export default tool({
@@ -39,6 +108,7 @@ In this guide you build a support page. The agent can open an order on the scree
       input: {
         order_id: s.string().describe("Order identifier to refund."),
       },
+      /** Issue a refund once the user approves the request. */
       async run(_ctx, { order_id }) {
         return `Refunded ${order_id}`;
       },
@@ -149,6 +219,8 @@ In this guide you build a support page. The agent can open an order on the scree
   </Step>
 </Steps>
 
+---
+
 ## How the parts connect
 
 - **`HttpAgent`** sends each message to `/agui`. `threadId` is the conversation. Make a new one for a new conversation.
@@ -156,7 +228,9 @@ In this guide you build a support page. The agent can open an order on the scree
 - **`useFrontendTool`** runs when the agent calls the tool with the same `name`. What it returns goes back to the agent. The name and the parameters must match `open_order` in your agent project.
 - **`useInterrupt`** appears when the agent waits for a person. `resolve` sends the answer, and the agent continues.
 
-If the user declines, the tool does not run, and the agent answers in its own words. Only with [`on_deny="end_run"`](/harnest/build/agent-tools/human-approvals#choose-what-happens-after-a-no) does the run end with the error `approval was denied`. Then show a normal sentence such as "Okay, no refund", and not a red error.
+If the user declines, the tool does not run, and the agent answers in its own words. Only when you configure [end-run denial](/harnest/build/agent-tools/human-approvals#what-happens-after-the-decision) (`.EndRunOnDeny()` or `.OnDeny("end_run")` in Go, `on_deny="end_run"` in Python, or `onDeny: "end_run"` in TypeScript) does the run end with the error `approval was denied`. Then show a normal sentence such as "Okay, no refund", and not a red error.
+
+---
 
 ## Next steps
 

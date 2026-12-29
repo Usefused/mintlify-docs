@@ -1,97 +1,155 @@
 ---
-icon: "wrench"
 title: "Agent Tools"
 sidebarTitle: "Overview"
-description: "Let an agent read data and take action using Go, TypeScript, Python, WASM, or MCP tools."
+description: "Give an agent tools to read data and take action, and build your first tool with Harnest."
 ---
 
-A model can only generate text. A tool is a function it can ask your agent to run—to look up an order, call an internal API, or trigger an action in the user's browser. The model chooses the tool and supplies arguments; your code executes the work and returns the result.
+Tools let an agent look up records, call services, and take action beyond generating text. The model selects a tool and supplies arguments, Harnest validates and runs it, and the result flows back into the turn.
 
-A good tool is small and focused. The model picks tools using their names, descriptions, and input schemas, so write those for a reader who has never seen your code.
+---
 
 ## Write your first tool
 
-Place a file in `tools/`. Harnest discovers it automatically when the exported unit name matches the file name:
+Build an `add_numbers` tool that sums two integers. Install [Harnest](/harnest/get-started/install) along with the toolchain for your language (Go 1.22+, Python 3.13+, or Node.js 18+).
 
-<CodeGroup>
+<Steps>
+  <Step title="Create a project and scaffold the tool">
+    <CodeGroup dropdown>
 
-```go tools/lookup_order.go
-package tools
+    ```bash Go icon="golang"
+    harnest init calculator --lang go
+    cd calculator
+    harnest add tool add-numbers
+    ```
 
-import "github.com/usefused/harnest/sdk/go/harnest"
+    ```bash Python icon="python"
+    harnest init calculator --lang python
+    cd calculator
+    harnest add tool add-numbers
+    ```
 
-type LookupOrderInput struct {
-	OrderID string `json:"order_id" desc:"Exact order ID, such as A-100."`
-}
+    ```bash TypeScript icon="js"
+    harnest init calculator --lang ts
+    cd calculator
+    harnest add tool add-numbers
+    ```
 
-// Look up an order by its ID when the customer asks about its status.
-var LookupOrder = harnest.NewTool(func(ctx *harnest.Ctx, in LookupOrderInput) (any, error) {
-	if in.OrderID == "A-100" {
-		return map[string]any{"id": "A-100", "status": "delivered", "total": 42.0}, nil
-	}
-	return map[string]any{"error": "No order has that ID."}, nil
-})
-```
+    </CodeGroup>
 
-```typescript tools/lookup_order.ts
-import { s, tool } from "@harnest/sdk";
+    Harnest writes `tools/add_numbers.go`, `tools/add_numbers.py`, or `tools/add_numbers.ts` matching the project language. See [Multi-language units](/harnest/build/agent-tools/multi-language) to mix languages inside one agent.
+  </Step>
+  <Step title="Implement it">
+    Replace the scaffolded file with the implementation for your language:
 
-export default tool({
-  description: "Look up an order by its ID when the customer asks about its status.",
-  input: {
-    order_id: s.string().describe("Exact order ID, such as A-100."),
-  },
-  run(_ctx, input) {
-    if (input.order_id === "A-100") {
-      return { id: "A-100", status: "delivered", total: 42.0 };
+    <CodeGroup dropdown>
+
+    ```go tools/add_numbers.go icon="golang"
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // AddNumbersInput defines the integer operands accepted by AddNumbers.
+    type AddNumbersInput struct {
+    	A int `json:"a" desc:"First integer operand"`
+    	B int `json:"b" desc:"Second integer operand"`
     }
-    return { error: "No order has that ID." };
-  },
-});
-```
 
-```python tools/lookup_order.py
-from harnest.sdk import tool
+    // AddNumbers sums two integers and returns the result as a JSON number.
+    var AddNumbers = harnest.NewTool(func(_ *harnest.Ctx, in AddNumbersInput) (any, error) {
+    	return in.A + in.B, nil
+    })
+    ```
+
+    ```python tools/add_numbers.py icon="python"
+    from harnest.sdk import tool
 
 
-@tool(description="Look up an order by its ID when the customer asks about its status.")
-def lookup_order(order_id: str) -> dict:
-    if order_id == "A-100":
-        return {"id": "A-100", "status": "delivered", "total": 42.0}
-    return {"error": "No order has that ID."}
-```
+    @tool
+    def add_numbers(a: int, b: int) -> int:
+        """Sum two integers and return the result."""
+        return a + b
+    ```
 
-</CodeGroup>
+    ```ts tools/add_numbers.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
 
-Run `harnest add tool lookup-order` to scaffold a starter file in the language chosen at `harnest init --lang`, then run `harnest units sync` to refresh editor types and SDK bindings.
+    export default tool({
+      description: "Sum two integers and return the result.",
+      input: {
+        a: s.integer("First integer operand"),
+        b: s.integer("Second integer operand"),
+      },
+      // Return the sum directly so the model receives a JSON number.
+      async run(_ctx, { a, b }) {
+        return a + b;
+      },
+    });
+    ```
+
+    </CodeGroup>
+
+    Harnest discovers every public file under `tools/` and registers it using the filename stem (`add_numbers`):
+
+    - **Go**: Export `var AddNumbers = harnest.NewTool(...)` in `package tools`. The doc comment supplies the description, and the struct's `json` and `desc` tags build the JSON Schema.
+    - **Python**: Decorate `add_numbers` with `@tool` from `harnest.sdk`. The docstring supplies the description, and the parameter type hints build the JSON Schema.
+    - **TypeScript**: Default-export `tool({ ... })` from `@harnest/sdk`. Use `s.*` field builders for typed input validation, and accept `ctx` as the first parameter of `run`.
+  </Step>
+  <Step title="Validate and try it">
+    Run the project check before configuring a live model.
+
+    ```bash
+    harnest test .
+    ```
+
+    Try the tool after [configuring a model and setting its credentials](/harnest/build/models-and-libraries/configure-a-model).
+
+    ```bash
+    harnest run . "Use the add_numbers tool to add 2 and 3."
+    ```
+
+    The tool returns the JSON number `5` for arguments `a: 2` and `b: 3`. The model uses that result to answer the prompt.
+  </Step>
+</Steps>
+
+---
 
 ## Where a tool can run
 
-| Tool type | Runs in | Use it for |
-|---|---|---|
-| [Server tools](/harnest/build/agent-tools/server-tools) | Your agent binary (Go/WASM) or unit subprocess (TS/Python) | Databases, internal APIs, business logic |
-| [Durable tools](/harnest/runtime/durable-execution) | Same, with `.Durable()` / `durable: true` | Long waits or work that must survive restarts |
-| [Client tools](/harnest/build/agent-tools/client-tools) | The user's browser, desktop, or mobile app | Opening tabs, reading local state, device APIs |
-| [Private input](/harnest/build/agent-tools/private-input) | Client form delivered directly to your tool handler | Passwords, OTPs, and API tokens hidden from the model |
-| [MCP tools](/harnest/build/mcp-client) | A remote MCP server | Third-party or shared internal tool servers |
+Most tools run on the server inside the agent runtime, while interactive workflows can delegate execution to the user's client app, collect private form secrets, or connect to remote MCP servers.
+
+<Accordion title="Compare tool types and execution modes">
+
+| Tool type | Where it runs | Use it for |
+| --- | --- | --- |
+| [Server tools](/harnest/build/agent-tools/server-tools) | In the agent runtime or a managed worker | Query a database, call an API, or apply business logic. |
+| [Durable tools](/harnest/runtime/durable-execution) | In the agent runtime with durable execution | Reuse recorded results when a durable turn resumes. |
+| [Client tools](/harnest/build/agent-tools/client-tools) | In the user's application | Read application state or perform an action in the interface. |
+| [Private input](/harnest/build/agent-tools/private-input) | In a client form and its tool handler | Collect a value such as a token and deliver it directly to the handler. |
+| [MCP tools](/harnest/build/mcp-client) | On a connected MCP server | Use tools a shared service provides. |
+
+</Accordion>
+
+---
 
 ## Keep people in control
 
-Read-only tools are safe to run automatically. Tools that delete data, issue refunds, or modify production state should ask first. Add [human approval](/harnest/build/human-in-the-loop) to pause the turn until someone approves or denies the exact arguments.
+Give tools a narrow purpose and check which records the caller can access. When an action needs a person's decision, add [human approval](/harnest/build/human-in-the-loop). Harnest pauses to collect a decision for the specific tool call and its arguments. Use a [sandbox](/harnest/build/sandboxing) for tools that execute generated code.
+
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Write server tools" icon="server" href="/harnest/build/agent-tools/server-tools">
-    Validate inputs and outputs, read caller identity, and gate tools by permission.
+    Validate arguments and results, use caller identity, and enforce permissions.
   </Card>
-  <Card title="Require human approval" icon="user-check" href="/harnest/build/human-in-the-loop">
-    Pause before irreversible actions and control what happens on denial.
+  <Card title="Run tools in the client" icon="browser" href="/harnest/build/agent-tools/client-tools">
+    Delegate browser, desktop, or mobile actions to the user's app and resume the turn.
   </Card>
-  <Card title="Multi-language tools" icon="code" href="/harnest/build/agent-tools/multi-language">
-    Mix Go, TypeScript, JavaScript, stdlib Python, and WASM units in one project.
+  <Card title="Collect private input" icon="lock" href="/harnest/build/agent-tools/private-input">
+    Gather sensitive fields in a client form without storing them in conversation history.
   </Card>
-  <Card title="Run untrusted code" icon="box" href="/harnest/build/sandboxing">
-    Isolate generated code and shell commands inside a sandbox.
+  <Card title="Mix languages in one agent" icon="code" href="/harnest/build/agent-tools/multi-language">
+    Choose where units run and call a tool from another language.
   </Card>
 </CardGroup>

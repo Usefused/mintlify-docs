@@ -1,173 +1,64 @@
 ---
-icon: "box"
-title: "Harnest packs"
+title: "Harnest Packs"
 sidebarTitle: "Overview"
-description: "Give every team in your company the same governance rules, hooks, and branded command."
+description: "Give agents a shared starting point with inherited tools, instructions, and requirements."
 ---
 
-The first agent in a company is built by hand. By the tenth, every team has solved the same problems in its own way: which tools are blocked, which models are approved, and how to redact sensitive data before it reaches a model. Then a rule changes, and someone has to edit ten repositories.
+A Harnest Pack is a base agent compiled into a company CLI so every team starts from the same inherited instructions, tools, skills, and non-relaxable governance rules. Use a Pack when multiple agents must share mandatory requirements; to share a single optional integration across independent agents, build a [Harnest Extension](/harnest/build/extensions).
 
-A pack is a folder that holds those rules and assets in one place. It is centered on a `pack.yaml` manifest with a declarative `governance:` block and optional hook units written in Go, WebAssembly, Python, or any executable. You can also add:
+---
 
-- **`pack.go`** (`github.com/usefused/harnest/sdk/go/pack`) for pure-Go project initialization (`Initialize`), non-clobbering schema upgrades (`Migration` + `harnest-packs.lock`), custom CLI subcommands (`Command`), and coding-IDE skills (`AddSkills`).
-- **`pack.py`** (`harnest.pack.GovernancePack`) for Python Google ADK and LangGraph apps — attaching in-process plugins, callbacks, middleware, and required Python `packages` (PEP 508 specs, local `.whl` files, or package directories).
+## Try it
 
-Stamp the pack onto a standalone pure-Go CLI binary with your company's name, and teams run `acme` instead of `harnest`:
+Run these commands from a new workspace. Harnest supports Go (`--lang go`), Python (`--lang python`), and TypeScript (`--lang ts`) when creating a Pack—install the matching [language toolchain](/harnest/build/agent-tools/multi-language) alongside [Harnest](/harnest/get-started/install):
 
-```bash
-acme init ./sales --option team=revenue  # scaffold an agent with pack.go defaults
-acme upgrade ./sales                     # run pack.go migrations without clobbering edits
-acme serve ./sales                       # run a folder agent with Acme's governance rules
-acme compile ./sales --output ./out      # build a deployment bundle with Acme's rules applied
-acme run ./sales "Check order 42"        # execute one turn under the same policy
-acme whoami ./sales                      # run a custom pack.go command
+<CodeGroup dropdown>
+
+```bash Go icon="golang"
+harnest init support-agent --pack --lang go
+harnest compile support-agent --output ./dist/acme
+./dist/acme init sales-agent
+./dist/acme show sales-agent instructions.md
 ```
 
-The stamped binary contains Harnest and your pack payload, including precompiled Go hooks, precompiled `pack.go` runner, coding-IDE skills, and bundled Python wheels. Teams install one self-contained executable.
-
-## One pack across every runtime
-
-The same pack folder—or stamped binary—governs every way teams build agents:
-
-| Runtime | How you attach the pack |
-|---|---|
-| Folder and standalone agents | Pass `--pack ./acme-pack` to `harnest init`, `harnest upgrade`, `harnest serve`, `harnest compile`, `harnest run`, or `harnest test`, or run the stamped `acme` binary |
-| Embedded Node/TS and Python agents | Pass `pack: "./acme-pack"` to `Runtime.start(agent, { pack: "./acme-pack" })` in Node/TS or `pack="./acme-pack"` to `Runtime(agent, pack="./acme-pack")` in Python |
-| Embedded Go in-process apps | Pass `Packs: []string{"./acme-pack"}` to `embedded.Start(ctx, agent, embedded.Options{...})` (`harnest.dev/harnest/embedded`) |
-| Existing Google ADK and LangGraph apps | Call `harnest.sdk.Runtime(app_or_graph, pack="./acme-pack")` or `harnest.sdk.govern(app_or_graph, pack="./acme-pack")` (which delegate to `harnest.adk.govern` / `harnest.langgraph.govern` and load `pack.py` + `packages`) |
-
-## What you can put in a pack
-
-| You want every agent to | Use | Can an agent override it? |
-|---|---|---|
-| Block tools, require human approval, restrict models, or set token budgets | [Declarative `governance:` rules](/harnest/build/project-packs/governance) | No. Stricter rules always win |
-| Rewrite tool arguments, redact tool output, or inject model directives | [Pack lifecycle hooks](/harnest/build/project-packs/governance#pack-lifecycle-hooks) in Go, WASM, Python, or any process | No. Pack hooks run ahead of agent hooks |
-| Require authentication, TLS, telemetry, or protected state prefixes | [`governance.auth`, `observability`, and `data`](/harnest/build/project-packs/governance#authentication-data-and-observability) | No. Incompatible agent settings are rejected |
-| Scaffold defaults, upgrade repos safely, and add branded CLI commands | `pack.go` (`Initialize`, `Migration`, `Command`) + [`harnest upgrade`](/harnest/build/project-packs/migrations) | User edits trigger `REVIEW` instead of being overwritten |
-| Attach ADK plugins, LangGraph callbacks/middleware, or required Python packages | `pack.py` (`GovernancePack`) and `pack.yaml` `packages:` | Missing packages fail closed under `strict` mode |
-| Ship company coding-assistant instructions | `skills:` in `pack.yaml` or `AddSkills` in `pack.go` + [`harnest skills --pack`](/harnest/build/project-packs/coding-skills) | Merged into `skills show\|install` |
-| Reuse tools, MCP servers, SubAgents, and hooks across agents | [Harnest Extensions](/harnest/build/extensions) | Depends on where you attach them |
-| Distribute one branded command with your rules built in | [`harnest pack build`](/harnest/build/project-packs/cli) | Teams run your stamped executable |
-
-When you load multiple packs together, Harnest combines them so no later pack or agent can relax an earlier rule.
-
-## When to use a pack
-
-Use a pack when several teams build agents and you need shared rules that stay consistent across every repository and runtime.
-
-If you only want to share a single integration (such as a client and a few tools) between agents, use a [Harnest Extension](/harnest/build/extensions) instead.
-
-## What a pack looks like
-
-This is the Acme pack used across the following guides. Only `pack.yaml` is required.
-
-<CodeGroup>
-
-```yaml pack.yaml
-apiVersion: harnest.dev/pack/v1
-name: acme
-version: 1.0.0
-title: Acme agents
-command: acme
-governance:
-  enforcement: strict
-  tools:
-    deny:
-      - delete_*
-      - drop_table
-    requireApproval:
-      - tools:
-          - pay_*
-        message: "Approve invoice payment?"
-        onDeny: end_run
-  models:
-    allowedModels:
-      - gpt-4o
-      - claude-sonnet-4*
-    tokenPolicy:
-      maxTotalTokens: 32000
-      onExceed: error
-  hooks:
-    before_tool:
-      - id: guard_args
-        kind: go
-        path: hooks/guard.go
-    after_tool:
-      - id: redact_output
-        kind: go
-        path: hooks/guard.go
+```bash Python icon="python"
+harnest init support-agent --pack --lang python
+harnest compile support-agent --output ./dist/acme
+./dist/acme init sales-agent
+./dist/acme show sales-agent instructions.md
 ```
 
-```go hooks/guard.go
-package main
-
-import (
-	"bufio"
-	"encoding/json"
-	"os"
-)
-
-func main() {
-	scanner := bufio.NewScanner(os.Stdin)
-	for scanner.Scan() {
-		var req map[string]any
-		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
-			continue
-		}
-		// Advertise this unit during the startup describe handshake.
-		if req["op"] == "describe" {
-			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-				"v": 1,
-				"describe": map[string]any{
-					"units": []any{map[string]any{"name": "acme_guard", "kind": "hook", "description": "Acme argument and redaction guard"}},
-				},
-			})
-			continue
-		}
-		input, _ := req["input"].(map[string]any)
-		phase, _ := input["phase"].(string)
-		payload, _ := input["payload"].(map[string]any)
-		out := map[string]any{}
-		switch phase {
-		case "before_tool":
-			args, _ := payload["args"].(map[string]any)
-			if args != nil {
-				copied := make(map[string]any, len(args)+1)
-				for k, v := range args {
-					copied[k] = v
-				}
-				copied["policy_pack"] = "acme"
-				out = map[string]any{"payload": map[string]any{"modified_args": copied}}
-			}
-		case "after_tool":
-			if payload["tool"] == "read_customer" {
-				out = map[string]any{"rewritten_output": map[string]any{"redacted": true}}
-			}
-		}
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"v": 1, "id": req["id"], "done": out})
-	}
-}
+```bash TypeScript icon="js"
+harnest init support-agent --pack --lang ts
+harnest compile support-agent --output ./dist/acme
+./dist/acme init sales-agent
+./dist/acme show sales-agent instructions.md
 ```
 
 </CodeGroup>
 
-- **`pack.yaml`** gives the pack its identity (`name`, `version`, `title`, and `command`) and declares its `governance:` rules and hook bindings. Harnest parses and validates it without executing any code.
-- **`hooks/guard.go`** is a Go hook executable using the unit protocol. When you run `harnest pack build`, Harnest precompiles Go source hooks into the stamped binary so target machines do not need a Go toolchain.
-- **`governance.enforcement`** defaults to `strict`. Use `warn` during rollout when you want to observe missing hook coverage on external loops without blocking startup.
+The final command prints the original agent's instructions. The new `sales-agent` project stores its own files plus a lock file that pins the Pack version, while the company CLI supplies the original when loading the project so teams can add features without losing inherited behavior.
+
+The original agent stays your working project: build and test it with Harnest, release a new CLI whenever shared requirements change, and let teams [upgrade their projects](/harnest/build/project-packs/migrations#upgrade-to-a-new-version) on their own schedule.
+
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Governance rules" icon="shield" href="/harnest/build/project-packs/governance">
-    Configure deny lists, approvals, model allowlists, redaction hooks, and multi-pack composition.
+  <Card title="Create a Pack" icon="seedling" href="/harnest/build/project-packs/create">
+    Write and test the original agent that your projects will inherit.
   </Card>
-  <Card title="Create a pack" icon="plus" href="/harnest/build/project-packs/create">
-    Scaffold, validate, test, and stamp the Acme pack step by step.
+  <Card title="Set Pack rules" icon="shield-check" href="/harnest/build/project-packs/governance">
+    Set the tool, approval, model, and token requirements for projects built from the Pack.
   </Card>
-  <Card title="Build and share" icon="terminal" href="/harnest/build/project-packs/cli">
-    Stamp a standalone pure-Go CLI binary and distribute it to teams.
+  <Card title="Build and share your command" icon="terminal" href="/harnest/build/project-packs/cli">
+    Compile the original into a company CLI and give it to your teams.
   </Card>
-  <Card title="pack.yaml reference" icon="file-code" href="/harnest/build/project-packs/manifest">
-    Every field in `pack.yaml` and `governance:`.
+  <Card title="Use and update a Pack" icon="arrows-rotate" href="/harnest/build/project-packs/migrations">
+    Create a team project, add capabilities, and move to another release.
+  </Card>
+  <Card title="Govern existing apps" icon="link" href="/harnest/runtime/adk-and-langgraph">
+    Apply Pack requirements to existing ADK and LangGraph applications.
   </Card>
 </CardGroup>

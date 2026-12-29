@@ -1,105 +1,53 @@
 ---
-icon: "plug-circle-check"
 title: "Recover runs and reconnect clients"
 sidebarTitle: "Recover and reconnect"
-description: "What happens when a server or a connection stops, and how your app still gets the answer."
+description: "Find a saved response, submit a pending action, and reconnect a stream."
 ---
 
-A run can live longer than the connection that started it. A client drops its signal, you deploy a new binary, or the agent waits until tomorrow for an approval. This page covers both sides: how the server resumes work, and how your client catches up.
+Save the response `id` and `sessionId` as soon as you receive them (streaming responses include both in `response.created`). Use those IDs to poll saved state, submit a pending approval or client tool result, or reconnect a dropped SSE stream.
 
-Both need a [durable agent or unit](/harnest/runtime/durable-execution#choose-what-to-recover) and persistent [storage](/harnest/runtime/task-storage#choose-a-provider).
-
-## On the server
-
-While a server executes a run, it holds a lease in the durability store (`AcquireLease` / `RenewLease`). If that process stops, another replica—or the same server after restart—acquires the lease once `LeaseTTL` expires and resumes from the last saved checkpoint and journal entries.
-
-A run paused for an approval, client tool, or signal remains stored as a `WaitRecord` with zero active compute until the reply arrives. If a run cannot be resumed or exhausts its retries, its status becomes `failed`. Before starting a replacement run, check any external side effects such as payments.
-
-## Run multiple replicas
-
-Point every replica at the same compiled agent binary version and the same shared database for [sessions and durable work](/harnest/runtime/task-storage#choose-a-provider). Any replica can accept the follow-up request or signal.
-
-If you govern an external ADK or LangGraph app using `harnest.adk.govern` or `harnest.langgraph.govern`, that framework still owns its own checkpoint backend; see [ADK and LangGraph](/harnest/runtime/adk-and-langgraph).
+---
 
 ## In your app
 
-Save the response `id` and `sessionId` as soon as you receive them. On streaming requests, both appear in the first event.
-
 ### Poll a response
+
+Check the current status and saved output of any response at any time:
 
 ```http
 GET /responses/{id}?sessionId={sessionId}
 ```
 
-| `status` | What to do |
-|---|---|
-| `in_progress` | The agent is running or waiting. Poll again in a few seconds. |
-| `requires_action` | [Show the approval or client-tool prompt](/harnest/runtime/serving/approvals-and-client-tools). |
-| `completed` | Render the answer. |
-| `failed` | Show the error and let the user retry. |
+| Status | What to do |
+| --- | --- |
+| `in_progress` | Poll while the run is active. If the server failed during execution, check whether your app should retry. |
+| `requires_action` | Show the pending approval or client tool request. |
+| `completed` | Render the saved answer. |
+| `failed`, `cancelled`, or `denied` | Show how the run ended. |
 
-A `404` means no matching response exists for the signed-in caller. Requests for another user's response return the same `404`.
+A `404` means there is no matching response for the authenticated caller and supplied session. [HTTP API](/harnest/reference/http-api#core-routes)
 
 ### Reconnect to a stream
 
-Each stream event carries a numeric `sequence`. Remember the last one you processed and resume from there:
+Track the last event's `sequence` and pass it as `after` to replay buffered frames from the serving process:
 
 ```http
 GET /responses/{id}/events?sessionId={sessionId}&after=17
 Accept: text/event-stream
 ```
 
-You receive every event after sequence `17`, followed by live events as they arrive. Omit `after` to replay from the start.
+Harnest sends the retained frames after that cursor and follows live frames if available. Because the stream buffer belongs to the serving process, poll the response instead after a restart or replica switch. For a saved terminal response, a request without `after` can return a single `response.completed` frame containing the saved response. A disconnected request can be canceled by the server, so check the returned status before reconnecting or retrying.
 
-<CodeGroup>
+---
 
-```js reconnect.js
-export async function follow(id, sessionId, onEvent) {
-  let last = -1;
-  while (true) {
-    try {
-      const query = new URLSearchParams({ sessionId, after: last });
-      const response = await fetch(`/responses/${id}/events?${query}`, {
-        headers: { Accept: "text/event-stream" },
-      });
-      if (response.status === 404) return; // unknown or expired
-      for await (const event of readEvents(response)) {
-        last = event.sequence;
-        onEvent(event);
-        if (event.type === "response.completed" || event.type === "error") return;
-      }
-    } catch {
-      // The connection dropped. Retry below.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-  }
-}
-```
+## Resume a pending action
 
-```js readEvents.js
-export async function* readEvents(response) {
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) return;
-    buffer += value;
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop();
-    for (const part of parts) {
-      const data = part.split("\n").find((line) => line.startsWith("data: "));
-      if (data) yield JSON.parse(data.slice(6));
-    }
-  }
-}
-```
+If the response has status `requires_action`, read `requiredAction` and submit the reply to [the approval or client tool endpoint](/harnest/runtime/serving/approvals-and-client-tools) using the same user identity. Harnest loads the saved checkpoint as long as the wait has not expired and the session still exists. The [approval walkthrough](/harnest/runtime/durable-execution#recover-an-approval-after-a-restart) shows the full restart and resume flow.
 
-</CodeGroup>
+For the wait to survive a restart, configure both [persistent stores](/harnest/runtime/durable-execution#enable-restart-recovery). A pending wait record is separate from an active turn: starting the server opens the stores, and execution continues when a valid continuation arrives. A process that dies mid-turn can leave an `in_progress` record with no live worker, so verify external side effects before retrying the turn.
 
-A browser's `EventSource` cannot attach custom `Authorization` headers, which is why this helper uses `fetch`.
+---
 
-## Limits
+## Run multiple replicas
 
-- [Private input](/harnest/build/agent-tools/private-input) stays in memory on the server that requested it and is never persisted.
-- Saved answers are capped at 4 MiB.
-- Saved events and answers expire according to your retention configuration.
+Use the same compatible agent build and authentication settings on every replica. Share both the session and durability stores for resumable approvals and client tool calls—sharing only the session store gives replicas the checkpoint, while the continuation lookup still needs the durability store. See [storage providers](/harnest/runtime/task-storage#choose-a-provider).

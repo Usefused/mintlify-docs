@@ -1,71 +1,56 @@
 ---
-icon: "wind"
 title: "Use Tailwind CSS"
 sidebarTitle: "Use Tailwind CSS"
-description: "Build a welcome page for Studio with Tailwind, and pack it into one HTML file."
+description: "Build a self-contained Tailwind CSS welcome page or custom frame for Studio."
 ---
 
-A [page in Studio](/harnest/studio/mods#your-own-pages) must be a single HTML file that loads nothing from the internet. Tailwind normally gives you a separate stylesheet. The answer is a short build script that puts the finished CSS into the page.
+A [Studio frame](/harnest/studio/mods#isolated-frames) loads one self-contained HTML file with no external network requests or external `<link>` stylesheets. To style a frame with Tailwind CSS, compile Tailwind into a CSS file, inline it into your HTML, and declare the finished HTML asset in your Pack agent's `studio/studio.yaml`.
 
-The Harnest repository has a complete example in `examples/packs/tailwind-welcome`. This page explains how it works, so that you can use it for your own page.
+---
 
-## Try the example
+## Build the page
 
-You need Node.js 20 or newer to build it. People who use your pack do not.
-
-```bash
-cd examples/packs/tailwind-welcome
-npm ci
-npm run build
-mkdir -p /tmp/agents
-harnest studio --workspace /tmp/agents --pack .
-```
-
-The workspace is empty, so Studio opens with the welcome page. It shows **Connected to Studio** after a moment.
-
-## How it is built
+Inside the `studio/` folder of your Pack's original agent (`support-agent/studio/`), add the source files and build script below. Use Node.js 20 or newer.
 
 <CodeGroup>
 
-```html src/welcome.html
+```html studio/src/welcome.html
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Tailwind welcome</title>
+  <title>Acme welcome</title>
   <style>/* STUDIO_TAILWIND_CSS */</style>
 </head>
-<body class="min-h-screen bg-slate-950 p-5 font-sans text-slate-100">
-  <h1 class="text-3xl font-semibold">Build something your team can use.</h1>
+<body class="min-h-screen bg-slate-950 p-10 font-sans text-slate-100">
+  <h1 class="text-3xl font-semibold">Build an agent your team can ship.</h1>
+  <p class="mt-3 text-slate-300">Open Studio Packs for approved components and starter templates.</p>
 </body>
 </html>
 ```
 
-```css src/input.css
+```css studio/src/input.css
 @import "tailwindcss" source(none);
 @source "./welcome.html";
 ```
 
-```js build.mjs
-import { execFileSync } from 'node:child_process';
+```js studio/build.mjs
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 
-execFileSync('npx', [
-  'tailwindcss', '-i', 'src/input.css', '-o', 'build/tailwind.css', '--minify',
-], { stdio: 'inherit' });
-
+// Inline the compiled stylesheet so the sandboxed frame loads all styles locally.
 const css = await readFile('build/tailwind.css', 'utf8');
 const html = await readFile('src/welcome.html', 'utf8');
-
 await mkdir('assets', { recursive: true });
 await writeFile('assets/welcome.html', html.replace('/* STUDIO_TAILWIND_CSS */', () => css));
 ```
 
-```json package.json
+```json studio/package.json
 {
   "private": true,
   "type": "module",
-  "scripts": { "build": "node build.mjs" },
+  "scripts": {
+    "build": "tailwindcss -i src/input.css -o build/tailwind.css --minify && node build.mjs"
+  },
   "devDependencies": {
     "@tailwindcss/cli": "4.3.3",
     "tailwindcss": "4.3.3"
@@ -73,38 +58,48 @@ await writeFile('assets/welcome.html', html.replace('/* STUDIO_TAILWIND_CSS */',
 }
 ```
 
-```yaml pack.yaml
-apiVersion: harnest.dev/pack/v1
-name: tailwind-welcome
-version: 1.0.0
-title: Tailwind welcome
-studio:
-  ui:
-    apiVersion: harnest.dev/studio-ui/v1
-    assets: [assets/welcome.html]
-    contributions:
-      - id: welcome
-        title: Tailwind welcome
-        slot: welcome
-        mode: frame
-        entry: assets/welcome.html
-        replaces: fused-studio/welcome
-```
-
 </CodeGroup>
 
-1. `input.css` tells Tailwind to look for class names only in `welcome.html`, so the result stays small.
-2. `build.mjs` runs Tailwind, and puts the CSS where the comment is.
-3. `pack.yaml` points at the finished file in `assets/`.
+From `support-agent/studio`, install dependencies and build the HTML asset:
 
-Write class names in full. Tailwind cannot find a name that a script puts together, such as `'bg-' + color`.
+```bash
+npm install
+npm run build
+```
 
-Commit `assets/welcome.html` with the pack, because `harnest pack build` does not run npm. After a change, run `npm run build` and restart Studio. Reloading the browser is not enough.
+Write Tailwind utility class names in full inside `src/welcome.html` so Tailwind discovers them during scanning. Add `node_modules/` and `build/` to `.gitignore`—`harnest compile` packages only files declared in `ui.assets`, so build tooling never enters the company CLI.
 
-## Do not use this for modules
+---
 
-A page in a frame is kept apart from Studio, so Tailwind's reset cannot touch anything else. A [module](/harnest/studio/modules) shares the page with Studio. There, the reset would change Studio's own buttons and headings. For modules, write a few rules with your own class names.
+## Add it to Studio
 
-## Other tools
+Declare the generated HTML file under `ui` in `support-agent/studio/studio.yaml` (merge into any existing `ui` block rather than duplicating the `ui:` key):
 
-The same idea works with Panda CSS, Sass, Vite, or plain CSS. Studio needs one HTML file and does not know how you made it.
+```yaml studio/studio.yaml
+ui:
+  assets:
+    - assets/welcome.html
+  contributions:
+    - id: welcome
+      title: Acme welcome
+      slot: welcome
+      mode: frame
+      entry: assets/welcome.html
+      replaces: fused-studio/welcome
+```
+
+If your welcome frame also displays connection status, add `permissions: [state.connection]` and the `studio:init` listener shown in [Change how Studio looks](/harnest/studio/mods#add-a-theme-a-layout-and-a-welcome-page).
+
+Build `assets/welcome.html` before you [compile the company CLI](/harnest/build/project-packs/cli). Because Studio shows the welcome page only when no agent is open, test it by running the compiled company CLI against an empty workspace:
+
+```bash
+harnest compile support-agent --output ./dist/acme
+mkdir -p ./empty-workspace
+./dist/acme studio --workspace ./empty-workspace
+```
+
+After editing `src/welcome.html` or `src/input.css`, re-run `npm run build` and recompile (or restart Studio if you are previewing a `workspace.tabs` or `inspector.sections` frame in author preview).
+
+<Tip>
+  Keep Tailwind's reset inside an isolated `frame`. For a [trusted module](/harnest/studio/modules) that shares Studio's page, scope styles to your module's own classes so resets do not alter Studio's buttons or layout. Sass, Panda CSS, Vite, or any other static build tool works the same way as long as it outputs a single self-contained HTML file.
+</Tip>

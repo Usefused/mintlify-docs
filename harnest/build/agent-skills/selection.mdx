@@ -1,95 +1,263 @@
 ---
-icon: "filter"
 title: "Choose skills automatically"
 sidebarTitle: "Automatic selection"
-description: "Give the agent the right skills before it starts, so that it does not have to look for them."
+description: "Filter and rank candidate skills before the model starts so the agent focuses on the right guides."
 ---
 
-Normally, the agent looks for skills itself. It reads the list, loads one, and then answers. That takes extra model calls, and with fifty skills, it sometimes does not look at all.
+Automatic skill selection pre-filters and ranks candidate skills before each turn using a decision model (`mode: "decision"`) or local token overlap (`mode: "keyword"`), keeping only the top matches in the prompt. Enable it when you have dozens of skills and [traces](/harnest/runtime/telemetry) show prompt noise causing the model to skip the right guide; with a handful of skills, the default (`mode: "all"`) is enough.
 
-With automatic selection, a small model reads the question and the descriptions first. It picks the skills that fit, and the agent starts with their text already there.
+---
 
-Try it when you have many skills and see in the [traces](/harnest/runtime/telemetry) that the agent misses the right one. With five skills, you do not need it.
+## Decision-based selection
 
-## Example
+Decision mode asks your configured decision model to score each candidate skill's relevance to the incoming request.
 
-<CodeGroup>
+First, connect a decision model in `lifecycle/models.*` (and set `DECISION_MODEL`, `DECISION_MODEL_BASE_URL`, and `DECISION_MODEL_API_KEY` in your environment):
 
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-from harnest.skills import DecisionSkillSelector
+<CodeGroup dropdown>
 
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    skill_selection=DecisionSkillSelector(
-        instructions="Select the skills that are needed to answer this question.",
-        max_skills=3,
-    ),
+```go lifecycle/models.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init connects the decision model used to rank candidate skills before each turn.
+func init() {
+	harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{
+		ID:         "decision",
+		Provider:   "openai_compatible",
+		ModelEnv:   "DECISION_MODEL",
+		BaseURLEnv: "DECISION_MODEL_BASE_URL",
+		APIKeyEnv:  "DECISION_MODEL_API_KEY",
+		APIStyle:   harnest.APIStyleChatCompletions,
+	}))
+}
+```
+
+```python lifecycle/models.py icon="python"
+from harnest.sdk import Model, lifecycle
+
+lifecycle.decision_model(
+    Model(
+        "decision",
+        provider="openai_compatible",
+        model_env="DECISION_MODEL",
+        base_url_env="DECISION_MODEL_BASE_URL",
+        api_key_env="DECISION_MODEL_API_KEY",
+        api_style="chat_completions",
+    )
 )
 ```
 
-```python lifecycle/decisions.py
-from harnest import context, lifecycle
-from harnest.decisions import Decisions
-from harnest.judges import Judge
+```ts lifecycle/models.ts icon="js"
+import { lifecycle, model } from "@harnest/sdk";
 
-
-@lifecycle.resource
-@context.provider("decisions")
-async def decisions():
-    yield Decisions(providers={"model": Judge()}, bindings=())
+lifecycle.decisionModel(
+  model({
+    name: "decision",
+    provider: "openai_compatible",
+    modelEnv: "DECISION_MODEL",
+    baseUrlEnv: "DECISION_MODEL_BASE_URL",
+    apiKeyEnv: "DECISION_MODEL_API_KEY",
+    apiStyle: "chat_completions",
+  }),
+);
 ```
 
 </CodeGroup>
 
-`lifecycle/decisions.py` says which model chooses. `Judge` is the model that your agent uses. A smaller one is usually good enough, and faster: see [providers](/harnest/build/models-and-libraries/typed-decisions/providers). If you already use [typed decisions](/harnest/build/models-and-libraries/typed-decisions), you have this file, and nothing to add.
+If your project already connects a decision model for [typed decisions](/harnest/build/models-and-libraries/typed-decisions), you do not need to register it again.
 
-The model is asked one question for each skill: select or skip? It sees the name and the description, and not the text. So improve the description if it picks the wrong ones.
+Next, enable `SkillSelection` on your agent:
 
-## Settings
+<CodeGroup dropdown>
 
-| Setting | Default | |
-|---|---|---|
-| `instructions` | | What to look for |
-| `max_skills` | 3 | At most this many are loaded |
-| `max_candidates` | 30 | How many skills are considered |
-| `timeout_seconds` | 10 | For finding, choosing, and loading together |
-| `fallback` | `DISCOVERY` | What happens if it fails |
-| `provider` | | The name of the provider, if you have several |
+```go agent.go icon="golang"
+package agent
 
-If the choice fails or takes too long, the agent looks for skills itself, as if you had not turned this on. With `fallback=DecisionSkillSelector.ERROR`, the request fails instead. Use that only if an answer without the skill would be worse than no answer.
+import "github.com/usefused/harnest/sdk/go/harnest"
 
-## Give it more to go on
+// RootAgent uses decision-based skill selection before each turn.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:        "support",
+	Instruction: "Answer customer questions using the available skills.",
+	Model:       harnest.FromOpenAIEnvironment(),
+	SkillSelection: &harnest.SkillSelector{
+		Mode:           "decision",
+		MaxSkills:      3,
+		Threshold:      harnest.Float64(0.5),
+		Instructions:   "Select the skills needed to answer this request.",
+		TimeoutSeconds: 10,
+		Fallback:       "keyword",
+		MaxCandidates:  30,
+	},
+})
+```
 
-By default, only the user's message is sent. If your app knows more, for example which product the user has open, add it:
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model, SkillSelection
 
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-from harnest.skills import DecisionSkillSelector, SkillContext
-
-
-def question(context: SkillContext) -> dict:
-    return {"task": context.task, "product": context.state.get("product")}
-
+selection: SkillSelection = {
+    "mode": "decision",
+    "max_skills": 3,
+    "threshold": 0.5,
+    "instructions": "Select the skills needed to answer this request.",
+    "timeout_seconds": 10,
+    "fallback": "keyword",
+    "max_candidates": 30,
+}
 
 root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    skill_selection=DecisionSkillSelector(
-        instructions="Select the skills for this question and this product.",
-        input=question,
-    ),
+    "support",
+    instructions="Answer customer questions using the available skills.",
+    model=Model(),
+    skill_selection=selection,
 )
 ```
 
-`context.task` is the user's message, and `context.state` is the data of the conversation. What you return is all that the model gets, so leave out what it should not see. The function may be `async`.
+```ts agent.ts icon="js"
+import { agent, model, type SkillSelection } from "@harnest/sdk";
+
+const skillSelection: SkillSelection = {
+  mode: "decision",
+  maxSkills: 3,
+  threshold: 0.5,
+  instructions: "Select the skills needed to answer this request.",
+  timeoutSeconds: 10,
+  fallback: "keyword",
+  maxCandidates: 30,
+};
+
+export default agent({
+  name: "support",
+  instructions: "Answer customer questions using the available skills.",
+  model: model(),
+  skillSelection,
+});
+```
+
+</CodeGroup>
+
+The decision model scores each candidate skill from its name and description—not its full body—so clear descriptions directly improve selection quality.
+
+---
+
+## Keyword-based selection
+
+When you want zero extra model calls, switch `mode` to `"keyword"`. Harnest ranks candidates by token overlap between the user's request and each skill's name and description:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// RootAgent filters skills locally using keyword overlap without calling a decision model.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:        "support",
+	Instruction: "Answer customer questions using the available skills.",
+	Model:       harnest.FromOpenAIEnvironment(),
+	SkillSelection: &harnest.SkillSelector{
+		Mode:      "keyword",
+		MaxSkills: 3,
+		Threshold: harnest.Float64(0.2),
+	},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model
+
+root_agent = Agent(
+    "support",
+    instructions="Answer customer questions using the available skills.",
+    model=Model(),
+    skill_selection={
+        "mode": "keyword",
+        "max_skills": 3,
+        "threshold": 0.2,
+    },
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, model } from "@harnest/sdk";
+
+export default agent({
+  name: "support",
+  instructions: "Answer customer questions using the available skills.",
+  model: model(),
+  skillSelection: {
+    mode: "keyword",
+    maxSkills: 3,
+    threshold: 0.2,
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Settings
+
+Configure skill selection fields on your agent to control the ranking strategy, score floor, timeout, and fallback behavior.
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// Pass &harnest.SkillSelector{...} to AgentConfig.SkillSelection
+// (or use shorthands: harnest.DecisionSkillSelector(3).WithThreshold(0.5) / harnest.KeywordSkillSelector(3)):
+selector := &harnest.SkillSelector{
+	Mode:           "decision",            // default: "all" — "all", "decision", or "keyword"
+	MaxSkills:      3,                     // default: all (or 3 via Go helpers) — max selected skills per turn
+	Threshold:      harnest.Float64(0.5),  // default: 0 — minimum relevance score in [0, 1] required to keep a skill
+	Instructions:   "Select matching...",  // default: "" — extra ranking guidance passed to the decision model
+	TimeoutSeconds: 10,                    // default: 0 — per-turn deadline in seconds for decision scoring
+	Fallback:       "keyword",             // default: "" — "keyword" to fall back to lexical overlap, or "error" to fail
+	MaxCandidates:  30,                    // default: 30 — max candidate skills evaluated by the decision ranker
+}
+```
+
+```python Python icon="python" expandable
+from harnest.sdk import SkillSelection
+
+# Pass as skill_selection=... to Agent(...):
+selection: SkillSelection = {
+    "mode": "decision",              # default: "all" — "all", "decision", or "keyword"
+    "max_skills": 3,                 # default: all — max selected skills per turn
+    "threshold": 0.5,                # default: 0 — minimum relevance score in [0, 1] required to keep a skill
+    "instructions": "Select...",     # default: None — extra ranking guidance passed to the decision model
+    "timeout_seconds": 10,           # default: None — per-turn deadline in seconds for decision scoring
+    "fallback": "keyword",           # default: None — "keyword" to fall back to lexical overlap, or "error" to fail
+    "max_candidates": 30,            # default: 30 — max candidate skills evaluated by the decision ranker
+}
+```
+
+```ts TypeScript icon="js" expandable
+import type { SkillSelection } from "@harnest/sdk";
+
+// Pass as skillSelection to agent({ ... }):
+const skillSelection: SkillSelection = {
+  mode: "decision",                // default: "all" — "all", "decision", or "keyword"
+  maxSkills: 3,                    // default: all — max selected skills per turn
+  threshold: 0.5,                  // default: 0 — minimum relevance score in [0, 1] required to keep a skill
+  instructions: "Select...",       // default: undefined — extra ranking guidance passed to the decision model
+  timeoutSeconds: 10,              // default: undefined — per-turn deadline in seconds for decision scoring
+  fallback: "keyword",             // default: undefined — "keyword" to fall back to lexical overlap, or "error" to fail
+  maxCandidates: 30,               // default: 30 — max candidate skills evaluated by the decision ranker
+};
+```
+
+</CodeGroup>
+
+Use `fallback: "error"` only when answering without the right skill would be worse than returning an error.
+
+---
 
 ## Good to know
 
-- If the user writes `$late-delivery`, that skill is loaded first.
-- The agent can still look for more skills itself.
-- The choice is made again for each request. Nothing is added to the saved conversation.
-- It chooses only from skills that this agent and this user may see. It gives no new tools or permissions.
+- If the user writes `$late-delivery` in their message, decision mode assigns `late-delivery` a score of `1.0` so explicitly mentioned skills are kept.
+- Selection runs fresh on each turn and does not add internal ranking prompts to saved conversation history.
+- Selection chooses only from skills attached to the agent (including [dynamic skill sources](/harnest/build/agent-skills/sources)) and grants no new tools or permissions.

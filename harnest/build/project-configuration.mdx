@@ -1,23 +1,16 @@
 ---
-icon: "sliders"
 title: "Configuration files"
 sidebarTitle: "Configuration files"
-description: "Settings, metadata, and lock files: what each one is for, and when you edit it."
+description: "Settings and metadata: what each root file is for, and when you edit it."
 ---
 
-A Harnest project keeps its root configuration in a few small files. You edit `config.yaml`, `instructions.md`, and `agent-card.yaml`. Harnest manages `harnest.lock` for you.
+Every Harnest project keeps its root settings in three concise files you own: `config.yaml` (identity, model defaults, storage, and server), `instructions.md` (system prompt), and `agent-card.yaml` (public A2A metadata). Add an optional `agent.go`, `agent.py`, or `agent.ts` only when you want a code-first root entrypoint.
 
-| File | Purpose | Who edits it |
-|---|---|---|
-| `config.yaml` | Agent identity, model settings, environment defaults, and server configuration | You |
-| `instructions.md` | System instructions for the agent in plain Markdown | You |
-| `agent-card.yaml` | Name, description, and capabilities advertised to other systems | You |
-| `harnest.lock` | Pinned versions and resolved digests for reproducible builds | Harnest (commit it) |
-| `agent.go`, `go.mod` | Optional Go root agent (`harnest init --lang go`) | You |
+---
 
 ## Example
 
-A zero-code project created by `harnest init support` includes these files:
+A zero-code project created by `harnest init support` starts with these three files:
 
 <CodeGroup>
 
@@ -28,11 +21,11 @@ metadata:
   name: support
   displayName: Support
 spec:
-  instructions: instructions.md
-  model:
-    provider: openai
-    name: gpt-5-mini
+  interfaces:
+    cli: true
   environment:
+    OPENAI_BASE_URL: https://models.example.com/v1
+    OPENAI_MODEL: gpt-5-mini
     ORDERS_URL: https://orders.example.com
 server:
   http:
@@ -65,35 +58,72 @@ skills:
 
 </CodeGroup>
 
-If you scaffold with `harnest init support --lang go`, Harnest also creates `agent.go` and `go.mod` so you can define custom tools, graphs, stores, and providers in Go using `github.com/usefused/harnest/sdk/go`.
+To scaffold a code-first root entrypoint instead, pass `--lang`:
+
+- `harnest init support --lang go` creates `agent.go` and `go.mod` using `github.com/usefused/harnest/sdk/go/harnest` (`spec.entrypoint: agent:RootAgent`).
+- `harnest init support --lang python` creates `agent.py` using `harnest.sdk` (`spec.entrypoint: agent:root_agent`).
+- `harnest init support --lang ts` creates `agent.ts` and `package.json` using `@harnest/sdk` (`spec.entrypoint: agent:default`).
+
+<Accordion title="All root configuration files">
+
+| File | Purpose | Who edits it |
+|---|---|---|
+| `config.yaml` | Agent identity, model settings, environment defaults, and server configuration | You |
+| `instructions.md` | System instructions for the agent in plain Markdown | You |
+| `agent-card.yaml` | Name, description, and capabilities advertised to other systems | You |
+| `agent.go`, `go.mod` | Optional Go code-first root (`harnest init --lang go`) | You |
+| `agent.py` | Optional Python code-first root (`harnest init --lang python`) | You |
+| `agent.ts`, `package.json` | Optional TypeScript code-first root (`harnest init --lang ts`) | You |
+
+</Accordion>
+
+---
 
 ## `config.yaml`
 
-| Setting | Purpose |
-|---|---|
-| `apiVersion` | Manifest version (`harnest.dev/v1alpha1`) |
-| `kind` | Resource kind (`Agent`) |
-| `metadata.name` | Technical name of the agent; also separates [stored data](/harnest/runtime/checkpoints-and-storage) between agents, so keep it stable |
-| `metadata.displayName` | Human-readable name shown in Studio and API responses |
-| `spec.instructions` | Path to the agent's Markdown instructions file |
-| `spec.model` | Default model provider and model name (see [configure a model](/harnest/build/models-and-libraries/configure-a-model)) |
-| `spec.environment` | Environment variables with default values; a real environment variable always overrides them |
-| `spec.interfaces.cli` | Set to `true` when a [compiled executable](/harnest/build/compile) should support one-shot CLI invocations |
-| `server` | [Port, limits, and enabled HTTP features](/harnest/runtime/serving/server-configuration) |
+Harnest validates every field strictly—misspelled or unknown keys fail compilation rather than being ignored silently.
 
-A misspelled setting is an error. Harnest does not ignore unknown fields silently.
+```yaml title="config.yaml — all top-level settings" expandable
+apiVersion: harnest.dev/v1alpha1           # required — manifest schema version
+kind: Agent                                # required — resource kind ("Agent")
+
+metadata:
+  name: support                            # required — technical agent identifier
+  displayName: Support                     # optional — human-readable label for Studio and API responses
+
+spec:
+  entrypoint: agent:RootAgent              # optional — code-first root (agent:RootAgent, agent:root_agent, agent:default)
+  interfaces:
+    cli: true                              # optional — enable one-shot CLI runs in compiled executables
+  environment:                             # optional — default env vars (real process env vars always override)
+    OPENAI_BASE_URL: https://api.openai.com/v1
+    OPENAI_MODEL: gpt-5-mini
+    ORDERS_URL: https://orders.example.com
+  storage:                                 # optional — backends and paths for sessions, memory, durability, and assets
+    sessions:
+      driver: sqlite
+      path: .harnest/sessions.db
+
+server:                                    # optional — HTTP port, request limits, auth, and enabled endpoints
+  http:
+    port: 8080
+```
+
+See [configure a model](/harnest/build/models-and-libraries/configure-a-model) for model environment variables, [storage roles](/harnest/runtime/checkpoints-and-storage#what-each-store-keeps) for `spec.storage`, [compiled executable](/harnest/build/compile) for `spec.interfaces.cli`, and [server configuration](/harnest/runtime/serving/server-configuration) for `server`.
 
 <Warning>
   Do not write passwords or API keys into `config.yaml`. Pass secrets as environment variables or through a credential provider. Harnest does not automatically load `.env` files. On your local machine, export them in your shell first (`set -a; source .env; set +a`), and never commit `.env`.
 </Warning>
 
+---
+
 ## `agent-card.yaml`
 
 Other systems read `agent-card.yaml` to learn what your agent can do. The server exposes it at `/.well-known/agent-card.json`. When other agents call yours over [A2A](/harnest/runtime/a2a/serve), they inspect this card. End users and the model do not see it directly.
 
-## `harnest.lock`
+---
 
-Harnest writes `harnest.lock` to pin resolved unit, skill, plugin, and runtime versions so your teammates, CI, and production builds produce identical binaries. Commit `harnest.lock` to version control.
+## Sync local unit SDKs
 
 When you add or modify polyglot folder units (`tools/`, `tasks/`, `cron/`, `lifecycle/`), run:
 
@@ -101,15 +131,21 @@ When you add or modify polyglot folder units (`tools/`, `tasks/`, `cron/`, `life
 harnest units sync
 ```
 
-This keeps generated unit SDK shims and locks aligned. Python folder units run on your host Python 3.13+ using the stdlib-only `harnest.sdk` package.
+This keeps local `.harnest/sdk/` declarations and editor types aligned for Go, Python, and TypeScript units. Python folder units run on your host Python 3.13+ using the stdlib-only `harnest.sdk` package.
+
+---
 
 ## Using ADK or LangGraph?
 
 Harnest compiles and runs its native Go turn-loop runtime. If you already run an existing Python ADK or LangGraph application and want Harnest governance inside it, see [ADK and LangGraph governance](/harnest/runtime/adk-and-langgraph) (`harnest.adk.govern` and `harnest.langgraph.govern`).
 
+---
+
 ## Common layout errors
 
-Harnest validates project files when compiling and reports the exact file to fix:
+Harnest validates project files when compiling and reports the exact file to fix.
+
+<Accordion title="Common layout errors and fixes">
 
 | Message or problem | What to do |
 |---|---|
@@ -118,3 +154,5 @@ Harnest validates project files when compiling and reports the exact file to fix
 | A skill folder has no `SKILL.md` | Name the file in uppercase: `SKILL.md` |
 | A draft file is picked up as a unit | Prefix the file name with `_` (for example, `_scratch.ts`) |
 | Unknown field in `config.yaml` | Check spelling against the schema in the [CLI reference](/harnest/reference/api/cli) |
+
+</Accordion>

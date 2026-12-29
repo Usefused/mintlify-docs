@@ -1,16 +1,26 @@
 ---
-icon: "chart-pie"
 title: "Token use and budgets"
 sidebarTitle: "Token use and budgets"
-description: "Track token usage, cap per-turn budgets, compact long histories, and trim tool payloads."
+description: "Track token usage, cap per-turn budgets, compact long histories, trim tool payloads, and customize token lifecycle hooks."
 ---
 
-Every turn resends conversation history and tool results to the model. An agent that makes six tool calls reads earlier results repeatedly. Use `TokenPolicy` and `CompactionConfig` in Go to observe usage, enforce per-request caps, and keep prompts compact.
+Every turn resends conversation history and tool results to the model. An agent that makes six tool calls reads earlier results repeatedly. Use `TokenPolicy`, `Compaction`, and portable token lifecycle hooks across Go, Python, and TypeScript to observe usage, enforce per-request caps, and keep prompts compact.
 
-## Observe, enforce, and trim with `TokenPolicy`
+---
 
-```go agent.go
-root := harnest.NewAgent(harnest.AgentConfig{
+## Observe, enforce, and trim with `TokenPolicy` and `Compaction`
+
+Attach `TokenPolicy` and `Compaction` directly to your root agent (or any [SubAgent](/harnest/build/subagents)):
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// RootAgent enforces per-turn token limits and enables automatic history compaction.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
 	Name:     "support",
 	Model:    harnest.FromOpenAIEnvironment(),
 	MaxSteps: 8,
@@ -18,36 +28,12 @@ root := harnest.NewAgent(harnest.AgentConfig{
 		MaxInputTokens:     24_000,
 		MaxOutputTokens:    2_000,
 		MaxTotalTokens:     26_000,
+		MaxModelCalls:      8,
 		KeepRecentTurns:    6,
 		MaxToolResultChars: 4_000,
-		OnExceed:           "fail",
-		DryRun:             true, // Log violations first before enforcing.
+		OnExceed:           "error",
+		DryRun:             true, // Observe violations first before blocking requests.
 	},
-})
-```
-
-| Field | What it controls |
-|---|---|
-| `MaxInputTokens` | Upper bound on prompt tokens per request |
-| `MaxOutputTokens` | Upper bound on generated tokens per request |
-| `MaxTotalTokens` | Combined token cap for input + output |
-| `KeepRecentTurns` | Retain only the latest N exchanges in the prompt (stored session history stays intact) |
-| `MaxToolResultChars` | Truncate oversized tool responses before sending them back to the model |
-| `OnExceed` | Behavior when a budget is crossed |
-| `DryRun` | Observe and record breaches without blocking requests |
-| `ToolSelector` | Filter the tool list sent on a turn to reduce schema tokens |
-| `RequestTransform` | Customize outgoing messages before the model call |
-
-Start with `DryRun: true` while watching telemetry and [evaluations](/harnest/build/evaluations), then turn enforcement on once your thresholds match real traffic.
-
-## Automatic history compaction
-
-For long-running conversations, enable `CompactionConfig` on `AgentConfig` so Harnest compacts older context before reaching the model's context window:
-
-```go agent.go
-root := harnest.NewAgent(harnest.AgentConfig{
-	Name:  "support",
-	Model: harnest.FromOpenAIEnvironment(),
 	Compaction: &harnest.CompactionConfig{
 		Enabled:      true,
 		TriggerRatio: 0.75,
@@ -55,10 +41,376 @@ root := harnest.NewAgent(harnest.AgentConfig{
 })
 ```
 
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model
+
+# Attach per-turn token limits and automatic history compaction to the root agent.
+root_agent = Agent(
+    "support",
+    model=Model(),
+    max_steps=8,
+    token_policy={
+        "max_input_tokens": 24_000,
+        "max_output_tokens": 2_000,
+        "max_total_tokens": 26_000,
+        "max_model_calls": 8,
+        "keep_recent_turns": 6,
+        "max_tool_result_chars": 4_000,
+        "on_exceed": "error",
+        "dry_run": True,  # Observe violations first before blocking requests.
+    },
+    compaction={
+        "enabled": True,
+        "trigger_ratio": 0.75,
+    },
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, model } from "@harnest/sdk";
+
+// Attach per-turn token limits and automatic history compaction to the root agent.
+export default agent({
+  name: "support",
+  model: model(),
+  maxSteps: 8,
+  tokenPolicy: {
+    maxInputTokens: 24_000,
+    maxOutputTokens: 2_000,
+    maxTotalTokens: 26_000,
+    maxModelCalls: 8,
+    keepRecentTurns: 6,
+    maxToolResultChars: 4_000,
+    onExceed: "error",
+    dryRun: true, // Observe violations first before blocking requests.
+  },
+  compaction: {
+    enabled: true,
+    triggerRatio: 0.75,
+  },
+});
+```
+
+</CodeGroup>
+
+### `TokenPolicy` fields
+
+Configure hard limits, history trimming, overflow actions, and dry-run observation on any agent or subagent:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+policy := &harnest.TokenPolicy{
+	Enabled:              harnest.Bool(true), // optional — enable token policy evaluation
+	Observe:              harnest.Bool(true), // optional — emit content-free token budget observations
+	Enforce:              harnest.Bool(true), // optional — enforce configured caps
+	MaxInputTokens:       24_000,             // optional — upper bound on prompt tokens per model request
+	MaxOutputTokens:      2_000,              // optional — upper bound on generated tokens per model request
+	MaxTotalTokens:       26_000,             // optional — combined token cap for input + output
+	MaxModelCalls:        8,                  // optional — maximum model invocations allowed in one turn
+	ContextWindow:        128_000,            // optional — declared model context window used for budget math
+	ReserveOutputTokens:  4_096,              // optional — output headroom reserved from the context window
+	OutputTokenParameter: "max_tokens",       // optional — "max_tokens", "max_completion_tokens", or "max_output_tokens"
+	KeepRecentTurns:      6,                  // optional — retain only the latest N exchanges in prompt (history stays intact)
+	MaxToolResultChars:   4_000,              // optional — truncate oversized tool outputs before sending to the model
+	OnExceed:             "compact",          // optional — "error", "compact", "truncate", or "warn"
+	DryRun:               false,              // optional — record and report breaches without blocking or mutating requests
+	// Go-only inline callbacks (for cross-language hooks, register on harnest.Lifecycle.* below):
+	ToolSelector:         nil,                // optional — per-turn tool filter callback
+	RequestTransform:     nil,                // optional — outbound message/tool transform callback
+	CountTokens:          nil,                // optional — custom token counter callback
+	Observer:             nil,                // optional — content-free TokenReport observer callback
+}
+```
+
+```python Python icon="python" expandable
+token_policy = {
+    "enabled": True,                        # optional — enable token policy evaluation
+    "observe": True,                        # optional — emit content-free token budget observations
+    "enforce": True,                        # optional — enforce configured caps
+    "max_input_tokens": 24_000,             # optional — upper bound on prompt tokens per model request
+    "max_output_tokens": 2_000,             # optional — upper bound on generated tokens per model request
+    "max_total_tokens": 26_000,             # optional — combined token cap for input + output
+    "max_model_calls": 8,                   # optional — maximum model invocations allowed in one turn
+    "context_window": 128_000,              # optional — declared model context window used for budget math
+    "reserve_output_tokens": 4_096,         # optional — output headroom reserved from the context window
+    "output_token_parameter": "max_tokens", # optional — "max_tokens", "max_completion_tokens", or "max_output_tokens"
+    "keep_recent_turns": 6,                 # optional — retain only the latest N exchanges in prompt (history stays intact)
+    "max_tool_result_chars": 4_000,         # optional — truncate oversized tool outputs before sending to the model
+    "on_exceed": "compact",                 # optional — "error", "compact", "truncate", or "warn"
+    "dry_run": False,                       # optional — record and report breaches without blocking or mutating requests
+}
+```
+
+```ts TypeScript icon="js" expandable
+const tokenPolicy = {
+  enabled: true,                       // optional — enable token policy evaluation
+  observe: true,                       // optional — emit content-free token budget observations
+  enforce: true,                       // optional — enforce configured caps
+  maxInputTokens: 24_000,              // optional — upper bound on prompt tokens per model request
+  maxOutputTokens: 2_000,              // optional — upper bound on generated tokens per model request
+  maxTotalTokens: 26_000,              // optional — combined token cap for input + output
+  maxModelCalls: 8,                    // optional — maximum model invocations allowed in one turn
+  contextWindow: 128_000,              // optional — declared model context window used for budget math
+  reserveOutputTokens: 4_096,          // optional — output headroom reserved from the context window
+  outputTokenParameter: "max_tokens",  // optional — "max_tokens", "max_completion_tokens", or "max_output_tokens"
+  keepRecentTurns: 6,                  // optional — retain only the latest N exchanges in prompt (history stays intact)
+  maxToolResultChars: 4_000,           // optional — truncate oversized tool outputs before sending to the model
+  onExceed: "compact",                 // optional — "error", "compact", "truncate", or "warn"
+  dryRun: false,                       // optional — record and report breaches without blocking or mutating requests
+};
+```
+
+</CodeGroup>
+
+Start with `DryRun` enabled while watching telemetry and [evaluations](/harnest/build/evaluations), then disable `DryRun` once your thresholds match real traffic.
+
+---
+
+## Configure background history compaction
+
+For long-running sessions, pair agent compaction with `lifecycle.compaction` (`Lifecycle.Compaction` in Go) so Harnest summarizes older messages using your configured `smallModel` while keeping the full transcript stored in the session:
+
+<CodeGroup dropdown>
+
+```go lifecycle/compaction.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init configures background conversation compaction using the built-in trigger and summarizer.
+func init() {
+	harnest.Lifecycle.Compaction(harnest.CompactionFeature{
+		KeepMessages: 6,
+		When:         harnest.NearContextLimit(0.8),
+		Summarize:    harnest.SummarizeHistory,
+	})
+}
+```
+
+```python lifecycle/compaction.py icon="python"
+from harnest.sdk import lifecycle, near_context_limit, summarize_history
+
+# Compact older turns once context usage reaches 80% while keeping the latest 6 messages verbatim.
+lifecycle.compaction(
+    keep_messages=6,
+    when=near_context_limit(0.8),
+    summarize=summarize_history,
+)
+```
+
+```ts lifecycle/compaction.ts icon="js"
+import { lifecycle, nearContextLimit, summarizeHistory } from "@harnest/sdk";
+
+// Compact older turns once context usage reaches 80% while keeping the latest 6 messages verbatim.
+lifecycle.compaction({
+  keepMessages: 6,
+  when: nearContextLimit(0.8),
+  summarize: summarizeHistory,
+});
+```
+
+</CodeGroup>
+
 You can also move bulky procedural text out of `instructions.md` into [Agent Skills](/harnest/build/agent-skills) so the agent loads only the instructions relevant to the current turn.
+
+---
+
+## Portable token lifecycle hooks
+
+When static limits are not enough, register portable token providers for a named agent (`"support"` below) on `lifecycle`. These five hooks work identically across Go, Python, and TypeScript:
+
+- **`TokenCounter` / `token_counter` / `tokenCounter`:** Supply a model-specific token count before a request is sent.
+- **`TokenObserver` / `token_observer` / `tokenObserver`:** Receive content-free `TokenReport` telemetry for alerts, billing, or dashboards.
+- **`ToolSelector` / `tool_selector` / `toolSelector`:** Filter the tool schemas sent on a turn to cut prompt overhead.
+- **`RequestTransform` / `request_transform` / `requestTransform`:** Trim or rewrite outgoing messages and tool schemas right before the model call.
+- **`TokenScope` / `token_scope` / `tokenScope`:** Override `TokenPolicy` per run based on the verified `user_id`, `session_id`, or `run_id` (for example, higher budgets for enterprise plans).
+
+<CodeGroup dropdown>
+
+```go lifecycle/tokens.go icon="golang"
+package lifecycle
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers portable token counting, observation, tool filtering, request transforms, and per-run scopes.
+func init() {
+	// Estimate prompt tokens from serialized message and tool sizes.
+	harnest.Lifecycle.TokenCounter("support", func(_ *harnest.Ctx, msgs []harnest.ModelMessage, tools []harnest.ModelToolSchema) (harnest.TokenCount, error) {
+		chars := len(tools) * 120
+		for _, m := range msgs {
+			chars += len(m.Text)
+		}
+		return harnest.TokenCount{Tokens: chars/4 + 1, Estimated: true}, nil
+	})
+
+	// Observe content-free budget reports for metrics and alerting.
+	harnest.Lifecycle.TokenObserver("support", func(ctx *harnest.Ctx, rep harnest.TokenReport) error {
+		// Emit a warning log whenever a turn crosses its configured budget.
+		if rep.Exceeded {
+			ctx.Log("warning", fmt.Sprintf("token budget exceeded on %s (%d tokens)", rep.AgentName, rep.TotalTokens))
+		}
+		return nil
+	})
+
+	// Keep only relevant tools on the turn to reduce schema tokens.
+	harnest.Lifecycle.ToolSelector("support", func(_ *harnest.Ctx, msgs []harnest.ModelMessage, tools []harnest.ModelToolSchema) ([]harnest.ModelToolSchema, error) {
+		if len(msgs) == 0 {
+			return tools, nil
+		}
+		last := strings.ToLower(msgs[len(msgs)-1].Text)
+		// Hide billing-only tools when the latest user message does not mention billing or refunds.
+		if !strings.Contains(last, "refund") && !strings.Contains(last, "invoice") {
+			filtered := make([]harnest.ModelToolSchema, 0, len(tools))
+			for _, t := range tools {
+				if !strings.HasPrefix(t.Name, "billing_") {
+					filtered = append(filtered, t)
+				}
+			}
+			return filtered, nil
+		}
+		return tools, nil
+	})
+
+	// Adjust outgoing messages or tools right before model dispatch.
+	harnest.Lifecycle.RequestTransform("support", func(_ *harnest.Ctx, msgs []harnest.ModelMessage, tools []harnest.ModelToolSchema) ([]harnest.ModelMessage, []harnest.ModelToolSchema, error) {
+		return msgs, tools, nil
+	})
+
+	// Apply per-run budget overrides based on verified caller identity.
+	harnest.Lifecycle.TokenScope("support", func(_ *harnest.Ctx, req harnest.TokenScopeRequest) (harnest.TokenPolicy, error) {
+		// Grant higher call budgets for enterprise users identified by user ID prefix.
+		if strings.HasPrefix(req.UserID, "ent_") {
+			return harnest.TokenPolicy{MaxInputTokens: 64_000, MaxModelCalls: 16}, nil
+		}
+		return harnest.TokenPolicy{MaxInputTokens: 24_000, MaxModelCalls: 8}, nil
+	})
+}
+```
+
+```python lifecycle/tokens.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
+
+
+@lifecycle.token_counter("support")
+def count_tokens(_ctx: UnitContext, req: dict) -> dict:
+    """Estimate prompt tokens from message text and tool schema count."""
+    messages = req.get("messages", [])
+    tools = req.get("tools", [])
+    chars = len(tools) * 120 + sum(len(str(m.get("text") or m.get("content") or "")) for m in messages)
+    return {"tokens": chars // 4 + 1, "estimated": True}
+
+
+@lifecycle.token_observer("support")
+def observe_tokens(ctx: UnitContext, report: dict) -> None:
+    """Log content-free budget breach events for monitoring."""
+    # Emit a warning whenever the turn exceeds its configured token budget.
+    if report.get("exceeded"):
+        ctx.log("warning", f"token budget exceeded on {report.get('agent_name')} ({report.get('total_tokens')} tokens)")
+
+
+@lifecycle.tool_selector("support")
+def select_tools(_ctx: UnitContext, req: dict) -> list[dict]:
+    """Filter tool schemas to keep prompt token overhead low."""
+    messages = req.get("messages", [])
+    tools = req.get("tools", [])
+    if not messages:
+        return tools
+    last_text = str(messages[-1].get("text") or messages[-1].get("content") or "").lower()
+    # Hide billing-prefixed tools unless the latest turn mentions refunds or invoices.
+    if "refund" not in last_text and "invoice" not in last_text:
+        return [t for t in tools if not str(t.get("name", "")).startswith("billing_")]
+    return tools
+
+
+@lifecycle.request_transform("support")
+def transform_request(_ctx: UnitContext, req: dict) -> dict:
+    """Inspect or reshape outgoing messages and tools before the model call."""
+    return req
+
+
+@lifecycle.token_scope("support")
+def resolve_token_scope(_ctx: UnitContext, req: dict) -> dict:
+    """Apply per-user token limits based on verified run identity."""
+    # Grant enterprise callers a higher token and step ceiling.
+    if str(req.get("user_id", "")).startswith("ent_"):
+        return {"max_input_tokens": 64_000, "max_model_calls": 16}
+    return {"max_input_tokens": 24_000, "max_model_calls": 8}
+```
+
+```ts lifecycle/tokens.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+// Estimate prompt tokens from message text and attached tool count.
+lifecycle.tokenCounter("support", (_ctx, { messages, tools }) => {
+  const chars =
+    tools.length * 120 +
+    messages.reduce((sum, m) => sum + String(m.content ?? "").length, 0);
+  return { tokens: Math.floor(chars / 4) + 1, estimated: true };
+});
+
+// Observe content-free budget reports for monitoring and alerts.
+lifecycle.tokenObserver("support", (ctx, report) => {
+  // Emit a warning whenever the turn exceeds its configured token budget.
+  if (report.exceeded) {
+    ctx.log("warning", `token budget exceeded on ${report.agent_name} (${report.total_tokens ?? 0} tokens)`);
+  }
+});
+
+// Filter tool schemas per turn to avoid paying for unused tool descriptions.
+lifecycle.toolSelector("support", (_ctx, { messages, tools }) => {
+  if (messages.length === 0) return tools;
+  const lastText = String(messages[messages.length - 1]?.content ?? "").toLowerCase();
+  // Hide billing-prefixed tools unless the latest message mentions refunds or invoices.
+  if (!lastText.includes("refund") && !lastText.includes("invoice")) {
+    return tools.filter((t) => !t.name.startsWith("billing_"));
+  }
+  return tools;
+});
+
+// Inspect or reshape outgoing messages and tools right before the model call.
+lifecycle.requestTransform("support", (_ctx, { messages, tools }) => ({
+  messages,
+  tools,
+}));
+
+// Override TokenPolicy fields per run using verified caller identity.
+lifecycle.tokenScope("support", (_ctx, req) => {
+  // Grant enterprise callers a higher token and model-call ceiling.
+  if (req.user_id.startsWith("ent_")) {
+    return { max_input_tokens: 64_000, max_model_calls: 16 };
+  }
+  return { max_input_tokens: 24_000, max_model_calls: 8 };
+});
+```
+
+</CodeGroup>
+
+---
 
 ## Good to know
 
 - Each agent and [SubAgent](/harnest/build/subagents) applies its own `TokenPolicy`.
-- Use `MaxSteps` and `DoomLoopThreshold` on `AgentConfig` to stop repetitive tool loops early.
-- See the [Go SDK reference](/harnest/reference/api/go-sdk) for exact callback signatures on `ToolSelectorFunc` and `RequestTransformFunc`.
+- Use `MaxSteps` / `max_steps` / `maxSteps` and `DoomLoopThreshold` / `doom_loop_threshold` / `doomLoopThreshold` to stop repetitive tool loops early.
+- In Go-authored code, you can also attach `CountTokens`, `Observer`, `ToolSelector`, and `RequestTransform` directly on `harnest.TokenPolicy` in addition to `harnest.Lifecycle.*`.
+
+---
+
+## Reference
+
+<CardGroup cols={3}>
+  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk">
+    `TokenPolicy`, `CompactionConfig`, and `Lifecycle` token hooks.
+  </Card>
+  <Card title="Python SDK reference" icon="code" href="/harnest/reference/api/python-sdk">
+    `TokenPolicy`, `Compaction`, and `@lifecycle.token_*` decorators.
+  </Card>
+  <Card title="Node / TS SDK reference" icon="code" href="/harnest/reference/api/node-sdk">
+    `TokenPolicy`, `Compaction`, and `lifecycle.token*` helpers.
+  </Card>
+</CardGroup>

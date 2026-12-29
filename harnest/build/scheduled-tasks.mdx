@@ -1,106 +1,107 @@
 ---
-icon: "clock"
 title: "Run work on a schedule"
 sidebarTitle: "Fixed schedules"
-description: "Do something every night, or every weekday at nine."
+description: "Deploy a recurring job using a five-field UTC cron expression."
 ---
 
-Use a fixed schedule for work that happens at the same time for everyone: a clean-up each night, or a report every weekday morning. You write it in the code, and it starts when you deploy.
+Use a fixed schedule when you set the time in code, such as a daily cleanup or a weekday report. Harnest reads schedules from `cron/` when the agent starts serving. Use a [dynamic schedule](/harnest/build/dynamic-schedules) when a user sets the time, or [delay a task](/harnest/build/queued-tasks#do-it-later) for a single later run.
 
-If each user picks their own time, use [user-created schedules](/harnest/build/dynamic-schedules). To run something once, later, [delay a task](/harnest/build/queued-tasks#do-it-later).
+---
 
-## Example
+## Declare a fixed schedule
+
+From your project root, generate a starter that runs at 09:00 UTC on weekdays:
 
 ```bash
-harnest add cron daily-report --schedule "0 9 * * 1-5"
+harnest add cron daily-report --schedule '0 9 * * 1-5'
 ```
 
-```python cron/daily_report.py
-from harnest.cron import cron
+Implement the scheduled job in the generated file under `cron/`:
 
+<CodeGroup dropdown>
 
-@cron("0 9 * * 1-5", max_retries=3)
-async def daily_report() -> dict:
-    """Build the report that the sales team reads in the morning."""
-    return {"status": "ready"}
-```
+```go cron/daily_report.go icon="golang"
+// Package cron declares fixed and dynamic schedules for this agent.
+package cron
 
-The function has the same name as the file, and needs a docstring. Each time, it runs as a [background task](/harnest/build/queued-tasks), with its retries. So it should do no harm if it runs twice.
+import (
+	"time"
 
-## Write the time
-
-The five parts are minute, hour, day of the month, month, and day of the week:
-
-| Expression | When |
-|---|---|
-| `0 9 * * 1-5` | Every weekday at 9:00 |
-| `30 2 * * *` | Every day at 2:30 |
-| `*/15 * * * *` | Every 15 minutes |
-| `0 8 1 * *` | On the first day of each month at 8:00 |
-
-<Warning>
-  All times are in UTC. 9:00 UTC is 9:00 in London in winter and 10:00 in summer. Harnest does not adjust for this. If the local time matters, change the schedule when the clocks change, or run the job every hour and let the function check the time.
-</Warning>
-
-## Make it dependable
-
-With `@cron`, the schedule lives in one server's memory. If the server is down at nine, that day's report is not built. And with three servers, you get three reports.
-
-`@durable.cron` with a [shared database](/harnest/runtime/task-storage) solves both. All servers see the same schedule, and one of them does the work:
-
-```python cron/daily_report.py
-from harnest import durable
-
-
-@durable.cron("0 9 * * 1-5", max_retries=3)
-async def daily_report() -> dict:
-    """Build the report that the sales team reads in the morning."""
-    return {"status": "ready"}
-```
-
-Schedules run only while `harnest serve` is running.
-
-## Schedule a task you already have
-
-If a tool uses the same work, write the [task](/harnest/build/queued-tasks#example) once and schedule it:
-
-<CodeGroup>
-
-```python cron/monthly_report.py
-from harnest import cron
-from harnest.lib.report_tasks import build_report
-
-monthly_report = cron.Cron(
-    "0 8 1 * *",
-    task=build_report,
-    arguments={"account_id": "acct_123"},
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
+
+// DailyReport prepares the weekday summary on the reports queue at 09:00 UTC.
+var DailyReport = harnest.NewCron("0 9 * * 1-5", func(ctx *harnest.Ctx) (any, error) {
+	ctx.Log("info", "Starting weekday report")
+	return map[string]string{
+		"generated_at": time.Now().UTC().Format(time.RFC3339),
+		"status":       "completed",
+	}, nil
+}).Queue("reports").MaxRetries(2)
 ```
 
-```python lib/report_tasks.py
-from harnest.task import task
+```python cron/daily_report.py icon="python"
+"""Prepare the weekday summary at 09:00 UTC."""
+
+from datetime import datetime, timezone
+
+from harnest.sdk import UnitContext, cron
 
 
-@task(queue="reports", max_retries=3)
-async def build_report(account_id: str) -> dict:
-    """Build the monthly report of an account."""
-    return {"account_id": account_id, "file": f"reports/{account_id}.pdf"}
+@cron(schedule="0 9 * * 1-5", queue="reports", max_retries=2)
+async def daily_report(ctx: UnitContext) -> dict[str, str]:
+    """Run the weekday summary on the reports queue."""
+    ctx.log("info", "Starting weekday report")
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "status": "completed",
+    }
 ```
 
-```python tasks/build_report.py
-from harnest.lib.report_tasks import build_report
+```ts cron/daily_report.ts icon="js"
+import { cron } from "@harnest/sdk";
+
+export default cron({
+  description: "Run the weekday summary on the reports queue.",
+  schedule: "0 9 * * 1-5",
+  queue: "reports",
+  maxRetries: 2,
+  // Emit a timestamped summary result so Work records each scheduled tick.
+  async run(ctx) {
+    ctx.log("info", "Starting weekday report");
+    return {
+      generated_at: new Date().toISOString(),
+      status: "completed",
+    };
+  },
+});
 ```
 
 </CodeGroup>
 
-To run it for several accounts, use one file for each, or write a function that starts a task for every account with `defer`.
+Start the serving process with `harnest serve .` so the scheduler evaluates your cron expressions.
 
-## Who does the work?
+To reuse application logic, place it in a shared helper called by both the cron handler and your [background task](/harnest/build/tasks#queue-your-first-task). Go also provides `harnest.NewCronTask(schedule, taskID)` for a registered task that accepts the scheduler's `cron` and `triggered_at` fields. Use a wrapper handler if your task expects application-specific inputs.
 
-There is no user behind a fixed schedule. It runs as Harnest's own automation user. If it asks the agent something, and the agent has tools with [restricted access](/harnest/runtime/agent-runtime-principals), give it a service identity with exactly the permissions it needs.
+---
 
-## Change or stop it
+## Write the time
 
-A fixed schedule belongs to the code. Change the file and deploy. It cannot be paused while the agent runs.
+The five fields are minute, hour, day of the month, month, and day of the week. Time is always UTC. If you schedule 09:00 UTC, the local wall-clock time shifts when daylight saving starts or ends.
 
-If you replace an old `Cron(..., task=...)` with a decorated function, it counts as a new schedule. Let the old workers finish before you deploy. `harnest upgrade .` lists the places where this would make the code simpler, under **Optional migrations**.
+| Expression | When it runs |
+| --- | --- |
+| `0 9 * * 1-5` | Weekdays at 09:00 UTC |
+| `30 2 * * *` | Every day at 02:30 UTC |
+| `*/15 * * * *` | Every 15 minutes |
+| `0 8 1 * *` | The first day of each month at 08:00 UTC |
+
+---
+
+## Change or stop the schedule
+
+Edit or remove the declaration in `cron/`, then redeploy:
+
+- **Single-scheduler automation:** Each serving replica evaluates its own fixed schedules, so run fixed automation from one serving instance when you need a single scheduler.
+- **Downtime behavior:** Harnest skips occurrences that fall while the server is down instead of backfilling them on startup.
+- **Retry safety:** Make external actions safe to repeat in case a scheduled job fails and retries.

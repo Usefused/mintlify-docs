@@ -1,128 +1,252 @@
 ---
-icon: "database"
 title: "Memory and storage"
 sidebarTitle: "Overview"
-description: "Decide what your agent remembers, and where it is kept."
+description: "Choose where to keep conversations, reusable facts, and paused runs."
 ---
 
-A model forgets everything after each call. Whatever your agent seems to remember comes from storage. Harnest separates storage into distinct kinds because each piece of data lives for a different length of time and belongs to a different owner.
+Harnest keeps conversation history and per-conversation state in a session store, cross-conversation user facts in long-term memory, and paused approvals or response records in a durability store. Each store defaults to in-process memory and can be persisted independently on disk or backed by your own database.
 
-| Kind | Example | Lives for | Guide |
-|---|---|---|---|
-| **Conversation** | What the user said two messages ago | The session | [Sessions](/harnest/runtime/session-storage) |
-| **Session data** | The order the user is looking at | The session | [Sessions](/harnest/runtime/session-storage#store-session-scoped-data) |
-| **Long-term memory** | "This customer wants replies in French" | Until you delete it | [Long-term memory](/harnest/runtime/long-term-memory) |
-| **Media** | A photo the user sent | Until it expires | [Media](/harnest/build/models-and-libraries/store-and-retrieve-media) |
-| **Work in progress** | A tool waiting for approval | Until the run ends | [Durable execution](/harnest/runtime/durable-execution) |
-| **Your own data** | Orders, customers, tickets | You decide | [Custom stores](/harnest/runtime/session-storage#register-a-domain-repository) |
-
-A new project uses Harnest's built-in in-memory store with zero external dependencies. That is fine while you build, but everything disappears when the server stops. Choose SQLite for a single server, or wire an opt-in Go store module such as PostgreSQL or Redis before real users arrive.
+---
 
 ## Configure persistent storage
 
-Most single-node deployments use built-in SQLite. For multi-replica production services, import the opt-in `sdk/go/stores/postgres` module and register it in your Go app entrypoint. Harnest keeps database drivers out of the default CLI binary so local installs stay compact.
+On a single server, enable `kind: sqlite` for sessions, memory, and durability and `kind: filesystem` for uploaded assets in `config.yaml` (keeping paths on a persistent volume):
 
-<CodeGroup>
-
-```go main.go
-package main
-
-import (
-	"context"
-	"log"
-	"os"
-
-	"github.com/usefused/harnest/sdk/go/harnest"
-	"github.com/usefused/harnest/sdk/go/stores/postgres"
-)
-
-func main() {
-	ctx := context.Background()
-	store, err := postgres.New(ctx, postgres.Config{
-		DSN:          os.Getenv("DATABASE_URL"),
-		TablePrefix:  "support_",
-		CreateSchema: true,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer store.Close(ctx)
-
-	harnest.RegisterSessionStore(store, "risk_tier", "plan")
-	// Register a MemoryStore and DurabilityStore implementation here when needed.
-}
+```yaml config.yaml
+spec:
+  storage:
+    sessions:
+      kind: sqlite
+      path: .harnest/sessions.db
+    memory:
+      kind: sqlite
+      path: .harnest/memory.db
+    durability:
+      kind: sqlite
+      path: .harnest/durability.db
+    assets:
+      kind: filesystem
+      path: .harnest/assets
 ```
 
-```typescript tools/choose_language.ts
-import { s, tool } from "@harnest/sdk";
+To reopen an uploaded file in its session after a restart, persist both `sessions` and `assets`.
 
-export default tool({
-  description: "Save the language the customer wants us to use from now on.",
-  input: {
-    language: s.string().describe("Preferred reply language, such as French."),
-  },
-  async run(ctx, { language }) {
-    await ctx.memory.store("preferences", "language", language);
-    await ctx.state.set("language", language);
-    return { saved: language };
-  },
-});
-```
+For shared storage across multiple replicas, register custom `SessionStore` and `DurabilityStore` providers in any language through the unified lifecycle API (`harnest.Lifecycle.SessionStore` / `DurabilityStore` in Go, `lifecycle.session_store` / `durability_store` in Python, or `lifecycle.sessionStore` / `durabilityStore` in TypeScript). In Go, you can also plug in the prebuilt PostgreSQL or Redis session adapters (`sdk/go/stores/postgres` and `sdk/go/stores/redis`) with `harnest.RegisterSessionStore`. [Lifecycle reference](/harnest/reference/lifecycle#typed-runtime-providers-and-lifecycle-features) · [Go store adapters](/harnest/reference/api/go-sdk#store-adapters-sdkgostores) · [Storage for durable work](/harnest/runtime/task-storage#choose-a-provider)
 
-```python tools/choose_language.py
-from harnest.sdk import UnitContext, tool
+---
+
+## Keep a preference across conversations
+
+This walkthrough writes the active theme to session state and stores the same value in cross-conversation long-term memory so you can compare what survives a restart and a fresh session.
+
+<Steps>
+  <Step title="Create the project">
+    <CodeGroup dropdown>
+
+    ```bash Go icon="golang"
+    harnest init memory-demo --minimal --lang go
+    cd memory-demo
+    harnest add tool theme-preference
+    ```
+
+    ```bash Python icon="python"
+    harnest init memory-demo --minimal --lang python
+    cd memory-demo
+    harnest add tool theme-preference
+    ```
+
+    ```bash TypeScript icon="js"
+    harnest init memory-demo --minimal --lang ts
+    cd memory-demo
+    harnest add tool theme-preference
+    ```
+
+    </CodeGroup>
+
+    Replace the generated tool with the file for your language below:
+
+    <CodeGroup dropdown>
+
+    ```go tools/theme_preference.go icon="golang"
+    // Tool theme_preference shows conversation state and a cross-conversation preference.
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // ThemePreferenceInput selects whether to save the demo preference or only read it.
+    type ThemePreferenceInput struct {
+    	Save bool `json:"save" desc:"Save the dark theme before reading it"`
+    }
+
+    // ThemePreference saves or reads the theme in both storage scopes.
+    var ThemePreference = harnest.NewTool(func(ctx *harnest.Ctx, in ThemePreferenceInput) (any, error) {
+    	scope := "user:" + ctx.Principal()
+    	// Only write state and memory when the caller asks to save the preference.
+    	if in.Save {
+    		// Keep the active conversation's selection in session state.
+    		if err := ctx.Session().Set("theme", "dark"); err != nil {
+    			return nil, err
+    		}
+    		// Remember the preference independently of the current conversation.
+    		if err := ctx.Memory().Store(scope, "pref", "dark"); err != nil {
+    			return nil, err
+    		}
+    	}
+
+    	var theme string
+    	found, err := ctx.Session().Get("theme", &theme)
+    	// Report read failures separately from an unset session key.
+    	if err != nil {
+    		return nil, err
+    	}
+    	memory, err := ctx.Memory().Search(scope, "p", 5)
+    	return map[string]any{
+    		"session_has_theme": found,
+    		"session_theme":     theme,
+    		"memory":            memory,
+    	}, err
+    }).WithDescription("Save or read the active theme in session state and long-term memory.")
+    ```
+
+    ```python tools/theme_preference.py icon="python"
+    from harnest.sdk import UnitContext, tool
 
 
-@tool(description="Save the language the customer wants us to use from now on.")
-async def choose_language(ctx: UnitContext, language: str) -> dict:
-    await ctx.memory.store("preferences", "language", language)
-    await ctx.state.set("language", language)
-    return {"saved": language}
-```
+    @tool(description="Save or read the active theme in session state and long-term memory.")
+    async def theme_preference(ctx: UnitContext, save: bool) -> dict:
+        """Save or read the theme in both session state and cross-conversation memory."""
+        scope = f"user:{ctx.principal or ''}"
+        # Only write state and memory when the caller asks to save the preference.
+        if save:
+            await ctx.state.set("theme", "dark")
+            await ctx.memory.store(scope, "pref", "dark")
 
-</CodeGroup>
+        theme = await ctx.state.get("theme")
+        memory = await ctx.memory.search(scope, "p", 5)
+        return {
+            "session_has_theme": theme is not None,
+            "session_theme": theme or "",
+            "memory": memory,
+        }
+    ```
 
-In Go, `postgres.New` connects using `pgx/v5`, validates `TablePrefix` as a safe SQL identifier (defaulting to `harnest_`), and creates the `sessions` and `journal` tables automatically when `CreateSchema` is `true`.
+    ```ts tools/theme_preference.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
 
-## Choose a database
+    export default tool({
+      description: "Save or read the active theme in session state and long-term memory.",
+      input: {
+        save: s.boolean().describe("Save the dark theme before reading it."),
+      },
+      /** Save or read the theme in both session state and cross-conversation memory. */
+      async run(ctx, { save }) {
+        const scope = `user:${ctx.principal ?? ""}`;
+        // Only write state and memory when the caller asks to save the preference.
+        if (save) {
+          await ctx.state.set("theme", "dark");
+          await ctx.memory.store(scope, "pref", "dark");
+        }
 
-| Store | Choose it when | Keep in mind |
-|---|---|---|
-| Built-in in-memory | You are building or running tests | Zero dependencies; a restart deletes everything |
-| Built-in SQLite | You run one server and want local persistence | Zero external dependencies; single-server only |
-| [PostgreSQL (`sdk/go/stores/postgres`)](/harnest/reference/api/go-sdk) | You want durable multi-replica storage | Opt-in Go module implementing `harnest.SessionStore` with `pgx/v5` |
-| [Redis (`sdk/go/stores/redis`)](/harnest/reference/api/go-sdk) | You already run Redis with persistence | Opt-in Go module implementing `harnest.SessionStore` with `go-redis/v9` |
-| Custom Go interface | Your company requires another database | Implement `harnest.SessionStore`, `MemoryStore`, `AssetStore`, or `DurabilityStore` |
+        const theme = await ctx.state.get<string | undefined>("theme");
+        const memory = await ctx.memory.search(scope, "p", 5);
+        return {
+          session_has_theme: theme != null,
+          session_theme: theme ?? "",
+          memory,
+        };
+      },
+    });
+    ```
 
-## Registering multiple store roles
+    </CodeGroup>
 
-Each storage concern has its own registration call on `harnest.Registry` (or `harnest.DefaultRegistry()`):
+    Then merge the SQLite storage settings into the existing `spec` in `config.yaml`:
 
-- `harnest.RegisterSessionStore(store, protectedStateKeys...)` for conversations, session state, and durable tool journals.
-- `harnest.RegisterMemoryStore(store)` for scoped long-term key-value memories.
-- `harnest.RegisterAssetStore(store)` for binary and media uploads.
-- `harnest.RegisterDurabilityStore(store)` for run statuses, continuation waits, leases, and A2A tasks.
-- `harnest.RegisterCustomStore(name, store)` for your own application databases and repositories.
+    ```yaml config.yaml
+    spec:
+      storage:
+        sessions:
+          kind: sqlite
+          path: .harnest/sessions.db
+        memory:
+          kind: sqlite
+          path: .harnest/memory.db
+    ```
 
-If you manage a shared database pool across roles, register the pool with `harnest.RegisterResource(name, res)` so Harnest calls `Start(ctx)` before serving traffic and `Close(ctx)` during graceful shutdown.
+    The tool uses the caller identity for its memory scope. Try it on localhost with the demo's shared local identity. Use [per-user authentication](/harnest/runtime/authentication-and-credentials) before serving multiple users.
+  </Step>
+  <Step title="Save the theme">
+    Run `harnest test .`, [configure a model](/harnest/build/models-and-libraries/configure-a-model), and start `harnest serve .`.
 
-## Who can see the data
+    ```bash
+    curl -fsS http://127.0.0.1:1907/responses \
+      -H 'Content-Type: application/json' \
+      -d '{"sessionId":"first","input":"Call theme_preference with save set to true."}'
+    ```
 
-Every read and write includes the signed-in caller identity. One user cannot open another user's conversation or memories, even with the right ID. This depends on [authentication](/harnest/runtime/authentication-and-credentials). Without it, all callers share one anonymous user.
+    The `tool_result` item in `output` shows the session theme and the remembered preference.
+
+    ```json
+    {"memory":{"pref":"dark"},"session_has_theme":true,"session_theme":"dark"}
+    ```
+  </Step>
+  <Step title="Restart and compare sessions">
+    Stop the server and run `harnest serve .` again from the same directory. Read the values in the original conversation and then in a new conversation.
+
+    ```bash
+    curl -fsS http://127.0.0.1:1907/responses \
+      -H 'Content-Type: application/json' \
+      -d '{"sessionId":"first","input":"Call theme_preference with save set to false."}'
+
+    curl -fsS http://127.0.0.1:1907/responses \
+      -H 'Content-Type: application/json' \
+      -d '{"sessionId":"second","input":"Call theme_preference with save set to false."}'
+    ```
+
+    The original conversation still returns both values. The new conversation returns the same preference with an empty session theme.
+
+    ```json
+    {"memory":{"pref":"dark"},"session_has_theme":false,"session_theme":""}
+    ```
+  </Step>
+</Steps>
+
+The example uses two SQLite files. Deleting the first conversation removes its session state and leaves the preference in the memory store. If the user asks to forget the preference, [delete the memory entry](/harnest/runtime/long-term-memory#delete-stored-memories).
+
+---
+
+## What each store keeps
+
+Harnest splits runtime data across six stores so you can choose retention and replication per workload.
+
+<Accordion title="Compare all 6 Harnest stores">
+
+| Store | What it keeps | When to use it |
+| --- | --- | --- |
+| `spec.storage.sessions` | Transcripts, public and server-private state, session checkpoints, and journal entries | Continue a [conversation](/harnest/runtime/session-storage), store data for its tools, or retain its half-finished [turn](/harnest/runtime/checkpoints). |
+| `spec.storage.memory` | JSON values by scope and key | Look up a [saved fact](/harnest/runtime/long-term-memory) across conversations. |
+| `spec.storage.durability` | Response status and output, pending approval and client-tool records, and A2A task records | Look up a response or [resume a pending action](/harnest/runtime/durable-execution/recover-and-reconnect#resume-a-pending-action). |
+| `spec.storage.assets` | File bytes and metadata | Retrieve an [uploaded file](/harnest/build/models-and-libraries/typed-multimodal-contracts) by its session and asset ID. |
+| Scheduler work store | Job results, delayed timers, and eligible dynamic schedules and task bindings | Keep [task and schedule state](/harnest/runtime/task-storage#persist-tasks-and-schedules). |
+| Named custom stores | Records your application owns | Give tools access to a [domain repository](/harnest/runtime/session-storage#register-a-domain-repository) such as your orders database. |
+
+</Accordion>
+
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Sessions" icon="comments" href="/harnest/runtime/session-storage">
-    Keep conversations and the data that belongs to them.
+    Open a conversation and read or change its state.
   </Card>
   <Card title="Long-term memory" icon="brain" href="/harnest/runtime/long-term-memory">
-    Remember facts about a user across conversations.
+    Save and retrieve facts scoped to a user.
   </Card>
-  <Card title="Media" icon="image" href="/harnest/build/models-and-libraries/store-and-retrieve-media">
-    Store images, audio, and files.
+  <Card title="Checkpoints" icon="bookmark" href="/harnest/runtime/checkpoints">
+    Understand what Harnest saves when a turn pauses.
   </Card>
-  <Card title="Checkpoints" icon="clock-rotate-left" href="/harnest/runtime/checkpoints">
-    How runs in progress are saved.
+  <Card title="Accept & upload files" icon="image" href="/harnest/build/models-and-libraries/typed-multimodal-contracts">
+    Upload and pass images, audio, video, PDFs, and files in a session.
   </Card>
 </CardGroup>

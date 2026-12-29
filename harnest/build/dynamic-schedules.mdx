@@ -1,149 +1,266 @@
 ---
-icon: "calendar-plus"
 title: "Let users create schedules"
 sidebarTitle: "User-created schedules"
-description: "When a user says 'send me this every Monday', create a schedule that belongs to them."
+description: "Schedule a task or a future agent turn from a live conversation."
 ---
 
-"Send me this report every Monday" is something only the user can decide, so you cannot write the schedule in advance. Instead, you prepare the *work*, and a tool adds the *time* during the conversation. The schedule belongs to the user who asked. Later, they can ask the agent to change or stop it.
+Use a dynamic schedule when the timing or inputs come from a conversation. A tool can schedule a registered task such as [`background_note`](/harnest/build/tasks#queue-your-first-task), or schedule a future agent turn that replies in the same conversation.
 
-## Example
+---
 
-<CodeGroup>
+## Declare a dynamic target
 
-```python cron/build_report.py
-from harnest import durable
+Tools can schedule any registered task directly by task ID. When you want a dedicated target alias for a task, or want to schedule a future agent turn in the conversation, scaffold a dynamic target with `harnest add cron`:
 
-
-@durable.cron(max_retries=3)
-async def build_report(account_id: str) -> dict:
-    """Build the report of an account."""
-    return {"account_id": account_id, "status": "ready"}
+```bash
+harnest add cron note-reminder --dynamic --task background_note
+harnest add cron reminder --dynamic --agent-turn --agent-managed
 ```
 
-```python tools/schedule_report.py
-from harnest import cron
-from harnest.agent import tool
+Go declares dynamic targets as folder units in `cron/*.go`. Python and TypeScript declare dynamic task and agent-turn targets through `configure_app(crons=...)` or `configureApp({ crons })` in `lifecycle/`:
 
+<CodeGroup dropdown>
 
-@tool
-async def schedule_report(account_id: str, expression: str) -> str:
-    """Send a report regularly.
+```go cron/reminder.go icon="golang"
+// Package cron declares schedule targets for this agent.
+package cron
 
-    Args:
-        account_id: The account.
-        expression: A cron expression with five fields, in UTC.
-    """
-    job = await cron.create(
-        key=f"report:{account_id}",
-        expression=expression,
-        task="build_report",
-        arguments={"account_id": account_id},
-    )
-    return f"Scheduled: {job.expression} UTC."
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Reminder lets tools and the root agent schedule future turns in this conversation.
+// Use harnest.NewDynamicCronTask("background_note") in a separate cron/*.go file for a task target.
+var Reminder = harnest.NewAgentTurnCron().AgentManaged(true)
 ```
 
-```python tools/stop_report.py
-from harnest import cron
-from harnest.agent import tool
+```python lifecycle/reminder.py icon="python"
+"""Declare dynamic schedule targets without fixed cron expressions."""
 
+from harnest.sdk import configure_app
 
-@tool
-async def stop_report(account_id: str) -> str:
-    """Stop sending a report regularly."""
-    stopped = 0
-    for job in await cron.list():
-        if job.key == f"report:{account_id}" and job.status == "active":
-            await job.cancel()
-            stopped += 1
-    return "Stopped." if stopped else "There was no such schedule."
-```
-
-</CodeGroup>
-
-The function in `cron/` has no time. It waits to be scheduled. `harnest add cron build-report --dynamic` creates it. `task="build_report"` refers to it by name. The same work can have any number of schedules, each with its own arguments.
-
-`@durable.cron` keeps the schedules in your [database](/harnest/runtime/task-storage). With a plain `@cron`, they are forgotten when the server restarts, and users do not expect that.
-
-## Choose a good key
-
-The `key` is the name of this schedule for this user. If the user asks for the same report twice, `cron.create` with the same key and the same settings returns the schedule that is already there, and they do not get two reports.
-
-With the same key and *different* settings, `create` raises an error. Use `await job.update(expression=...)` when the user wants to change the time.
-
-## Let users look after their schedules
-
-| Method | What it does |
-|---|---|
-| `cron.list()` | All schedules of this user |
-| `cron.get(id)` | One of them |
-| `job.update(...)` | Changes the time or the arguments |
-| `job.pause()`, `job.resume()` | Stops for a while, and starts again. Missed runs are not made up |
-| `job.cancel()` | Stops for good, and keeps the record |
-| `job.delete()` | Removes it |
-
-These methods see only the schedules of the user who is asking.
-
-Work that has already started is not stopped. It finishes, or you [cancel the task](/harnest/build/queued-tasks#check-on-a-task-or-cancel-it).
-
-## Stop by itself
-
-A schedule that fails every week for a year helps nobody. Set limits when you create it:
-
-```python
-job = await cron.create(
-    key="report:acct-123",
-    expression="0 9 * * 1",
-    task="build_report",
-    arguments={"account_id": "acct-123"},
-    max_runs=8,
-    max_consecutive_failures=2,
+configure_app(
+    crons={
+        "reminder": {"dynamic": True, "agent_turn": True, "agent_managed": True},
+        "note_reminder": {"dynamic": True, "task": "background_note", "agent_managed": False},
+    }
 )
 ```
 
-This one ends after eight weeks, or after two failures in a row. A run counts as failed only when all its retries have failed.
+```ts lifecycle/reminder.ts icon="js"
+// Declare dynamic schedule targets without fixed cron expressions.
+import { configureApp } from "@harnest/sdk";
 
-## Write into the conversation
-
-The result of a scheduled task is not shown to anyone by itself. To tell the user, continue their conversation. Save its ID when you create the schedule:
-
-<CodeGroup>
-
-```python cron/weekly_tip.py
-from harnest import context, durable
-
-
-@durable.cron()
-async def weekly_tip(session_id: str, topic: str) -> None:
-    """Write a tip into the user's conversation."""
-    session = await context.agent.open_session(session_id)
-    await session.invoke(f"Give the user one short tip about {topic}.")
-```
-
-```python tools/subscribe_tips.py
-from harnest import context, cron
-from harnest.agent import tool
-
-
-@tool
-async def subscribe_tips(topic: str) -> str:
-    """Send the user a tip every Monday."""
-    await cron.create(
-        key=f"tips:{topic}",
-        expression="0 8 * * 1",
-        task="weekly_tip",
-        arguments={"session_id": context.session_id, "topic": topic},
-    )
-    return "You will get a tip every Monday."
+configureApp({
+  crons: {
+    reminder: { dynamic: true, agentTurn: true, agentManaged: true },
+    note_reminder: { dynamic: true, task: "background_note", agentManaged: false },
+  },
+});
 ```
 
 </CodeGroup>
 
-The message waits in the conversation. Your app has to notice it, or send a notification.
+In Go, put each dynamic target in its own file under `cron/` so the file stem matches the exported variable name (for example, `cron/note_reminder.go` with `var NoteReminder = harnest.NewDynamicCronTask("background_note")`).
 
-## Good to know
+---
 
-- **Times are in UTC.** The model often forgets this. Say so in the tool's description, as above, and let the tool repeat the time in its answer.
-- **The schedule runs as the user who created it**, but with a fresh start: it does not have the permissions of the moment when it was made. For agents with [restricted tools](/harnest/runtime/agent-runtime-principals), set up a service identity.
-- **Do not put passwords or tokens in `arguments`.** They are saved. Get them when the work runs.
-- `cron.create` works only inside a request to a running agent. In a script, it raises an error. See the [API overview](/harnest/reference/api/overview).
+## Schedule from your own tool
+
+From an active conversation, call `ctx.CronCreate` in Go or `await ctx.cron.create` in Python and TypeScript. Supply a name, a five-field UTC schedule, and either a task target with `arguments` or an agent-turn target with `prompt`:
+
+<CodeGroup dropdown>
+
+```go tools/schedule_note.go icon="golang"
+// Package tools declares model-callable tools for this agent.
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// ScheduleNoteInput carries the schedule name, UTC cron expression, and note payload.
+type ScheduleNoteInput struct {
+	Name     string `json:"name" desc:"Unique schedule name in this conversation"`
+	Schedule string `json:"schedule" desc:"Five-field UTC cron expression"`
+	Note     string `json:"note" desc:"Note text to record on each run"`
+}
+
+// ScheduleNote creates a conversation-scoped schedule targeting background_note.
+var ScheduleNote = harnest.NewTool(func(ctx *harnest.Ctx, in ScheduleNoteInput) (any, error) {
+	id, err := ctx.CronCreate(ctx, harnest.CronRequest{
+		Name:                   in.Name,
+		Target:                 "background_note",
+		Schedule:               in.Schedule,
+		Arguments:              map[string]any{"note": in.Note},
+		MaxRuns:                5,
+		MaxConsecutiveFailures: 2,
+	})
+	// Surface validation or duplicate-schedule conflicts back to the runtime.
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"schedule_id": id, "status": "scheduled"}, nil
+})
+```
+
+```python tools/schedule_note.py icon="python"
+"""Create a conversation-scoped schedule for background_note."""
+
+from harnest.sdk import UnitContext, tool
+
+
+@tool
+async def schedule_note(ctx: UnitContext, name: str, schedule: str, note: str) -> dict[str, str]:
+    """Schedule background_note on a five-field UTC cron expression."""
+    job = await ctx.cron.create(
+        name=name,
+        target="background_note",
+        schedule=schedule,
+        arguments={"note": note},
+        max_runs=5,
+        max_consecutive_failures=2,
+    )
+    return {"schedule_id": job["id"], "status": job["status"]}
+```
+
+```ts tools/schedule_note.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Schedule background_note on a five-field UTC cron expression.",
+  input: {
+    name: s.string("Unique schedule name in this conversation"),
+    schedule: s.string("Five-field UTC cron expression"),
+    note: s.string("Note text to record on each run"),
+  },
+  // Create a session-scoped schedule that stops after five runs or two consecutive failures.
+  async run(ctx, { name, schedule, note }) {
+    const job = await ctx.cron.create({
+      name,
+      target: "background_note",
+      schedule,
+      arguments: { note },
+      max_runs: 5,
+      max_consecutive_failures: 2,
+    });
+    return { schedule_id: job.id, status: job.status };
+  },
+});
+```
+
+</CodeGroup>
+
+- **Future agent turns:** Target `"reminder"` and pass `Prompt` (Go) or `prompt` (Python and TypeScript) instead of `arguments`. Harnest appends the agent's future reply to the original conversation.
+- **Idempotent names:** A schedule name is unique within its conversation and management scope. Repeating the exact same creation request returns the existing schedule, while a conflicting request with the same name fails.
+- **Run and failure caps:** Set `MaxRuns` / `max_runs` to cap total executions, or `MaxConsecutiveFailures` / `max_consecutive_failures` to pause automatically after repeated failures.
+
+---
+
+## Let the agent manage schedules
+
+Add `--agent-managed` when scaffolding a dynamic target (or set `AgentManaged(true)` / `"agent_managed": True` / `agentManaged: true`) to expose that target to the root agent through `manage_cron`. If you enforce [agent principal permissions](/harnest/runtime/agent-runtime-principals), grant `cron.manage` to the appropriate principal.
+
+The agent can create, list, inspect, pause, resume, update timing and limits, or cancel the schedules it manages in that conversation. The name, target, and payload are locked at creation. Calls from your own tools use a separate management scope. [Work API schedules](/harnest/reference/http-api#local-playground-and-dev-routes) are managed separately from conversation schedules.
+
+---
+
+## Bind inputs for reuse
+
+Use `ctx.TaskCreate` in Go or `await ctx.tasks.create` in Python and TypeScript to bind inputs to a task before scheduling it. Pass the returned handle as the schedule target. Calling `handle.Run(ctx)` in Go or `await handle.run()` in Python and TypeScript executes the bound task once immediately and returns its result without using a scheduled occurrence.
+
+<CodeGroup dropdown>
+
+```go tools/bind_and_schedule.go icon="golang"
+// Package tools declares model-callable tools for this agent.
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// BindNoteInput holds the note text to bind for immediate verification and weekly runs.
+type BindNoteInput struct {
+	Note string `json:"note" desc:"Note text to bind and schedule"`
+}
+
+// BindAndSchedule binds note inputs once, verifies the first run, and attaches a weekly schedule.
+var BindAndSchedule = harnest.NewTool(func(ctx *harnest.Ctx, in BindNoteInput) (any, error) {
+	handle, err := ctx.TaskCreate(ctx, harnest.TaskRequest{
+		Name:      "weekly-note",
+		Target:    "background_note",
+		Arguments: map[string]any{"note": in.Note},
+		Durable:   true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Run once immediately to return a verified preview without consuming a cron tick.
+	preview, err := handle.Run(ctx)
+	if err != nil {
+		return nil, err
+	}
+	scheduleID, err := ctx.CronCreate(ctx, harnest.CronRequest{
+		Name:     "weekly-note-job",
+		Target:   handle,
+		Schedule: "0 9 * * 1",
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"preview": preview, "schedule_id": scheduleID}, nil
+})
+```
+
+```python tools/bind_and_schedule.py icon="python"
+"""Bind note inputs once, test-run the task, and attach a weekly schedule."""
+
+from harnest.sdk import UnitContext, tool
+
+
+@tool
+async def bind_and_schedule(ctx: UnitContext, note: str) -> dict[str, object]:
+    """Create a durable bound task, run it once, and schedule it every Monday at 09:00 UTC."""
+    handle = await ctx.tasks.create(
+        name="weekly-note",
+        target="background_note",
+        arguments={"note": note},
+        durable=True,
+    )
+    # Run once immediately to preview the result without using a scheduled occurrence.
+    preview = await handle.run()
+    job = await ctx.cron.create(
+        name="weekly-note-job",
+        target=handle,
+        schedule="0 9 * * 1",
+    )
+    return {"preview": preview, "schedule_id": job["id"]}
+```
+
+```ts tools/bind_and_schedule.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Create a durable bound task, run it once, and schedule it every Monday at 09:00 UTC.",
+  input: {
+    note: s.string("Note text to bind and schedule"),
+  },
+  // Bind inputs once so both the immediate run and future ticks share the same payload.
+  async run(ctx, { note }) {
+    const handle = await ctx.tasks.create({
+      name: "weekly-note",
+      target: "background_note",
+      arguments: { note },
+      durable: true,
+    });
+    // Execute once now without consuming a scheduled occurrence.
+    const preview = await handle.run();
+    const job = await ctx.cron.create({
+      name: "weekly-note-job",
+      target: handle,
+      schedule: "0 9 * * 1",
+    });
+    return { preview, schedule_id: job.id };
+  },
+});
+```
+
+</CodeGroup>
+
+- **Durability requirements:** A durable binding needs a registered task and [persistent work and session storage](/harnest/runtime/task-storage#persist-tasks-and-schedules).
+- **Inline callback scope:** Inline callback targets live only in the current serving worker and disappear when it exits.
+- **Secret hygiene:** Keep credentials out of schedule arguments and prompts because Harnest can persist them.

@@ -1,129 +1,211 @@
 ---
-icon: "list-check"
 title: "Tasks and schedules"
 sidebarTitle: "Overview"
-description: "Run work in the background, or at a set time."
+description: "Declare background work and decide when Harnest runs it."
 ---
 
-Some work should not happen while a user waits. Building a report can take minutes. Sending a weekly summary has no user at all. Harnest gives you two tools for this:
+A **task** is a named handler for work that can finish after the agent answers. A tool can queue a task, return to the conversation, and let the Harnest server run the handler and retry it if it fails.
 
-- A **task** is a function you put in a queue. It runs in the background and is retried if it fails.
-- A **schedule** runs a function at set times, such as every weekday at nine.
+A **schedule** starts work at a time you or the user chooses. Use a fixed schedule for deployment-wide work and a dynamic schedule for work created at runtime, such as a reminder in a conversation.
 
-Both run inside the agent server. You do not need a separate worker service to start.
+---
 
-## See them together
+## Queue your first task
 
-This agent builds a report when someone asks, and also every Monday morning.
+This walkthrough declares a background task named `background_note` and a tool named `defer_task` that queues it. The task returns a small JSON payload so you can watch the queue complete without connecting a database or an external service.
 
-<CodeGroup>
+<Steps>
+  <Step title="Create a project">
+    Initialize an agent in your preferred language and scaffold both units.
 
-```python tasks/build_report.py
-from harnest.lib.reports import build_report
-```
+    <CodeGroup dropdown>
 
-```python lib/reports.py
-from harnest.task import task
+    ```bash Go icon="golang"
+    harnest init note-demo --minimal --lang go
+    cd note-demo
+    harnest add task background-note
+    harnest add tool defer-task
+    ```
 
-@task(max_retries=3)
-async def build_report(account_id: str) -> dict:
-    """Build the activity report for one account."""
-    return {"account_id": account_id, "status": "ready"}
-```
+    ```bash Python icon="python"
+    harnest init note-demo --minimal --lang python
+    cd note-demo
+    harnest add task background-note
+    harnest add tool defer-task
+    ```
 
-```python tools/request_report.py
-from harnest.agent import tool
-from harnest.lib.reports import build_report
+    ```bash TypeScript icon="js"
+    harnest init note-demo --minimal --lang ts
+    cd note-demo
+    harnest add task background-note
+    harnest add tool defer-task
+    ```
 
-@tool
-async def request_report(account_id: str) -> dict:
-    """Start a report when the user asks for one. It is ready in a few minutes."""
-    job = await build_report.defer(account_id=account_id)
-    return {"job_id": job.id, "status": "queued"}
-```
+    </CodeGroup>
+  </Step>
+  <Step title="Declare the task">
+    Replace the generated task file with a handler on the `default` queue that retries once on failure.
 
-```python cron/weekly_reports.py
-from harnest.cron import cron
-from harnest.lib.reports import build_report
+    <CodeGroup dropdown>
 
-@cron("0 9 * * 1")
-async def weekly_reports() -> None:
-    """Queue a report for every account on Monday at 09:00 UTC."""
-    for account_id in ("acct_1", "acct_2"):
-        await build_report.defer(account_id=account_id)
-```
+    ```go tasks/background_note.go icon="golang"
+    // Package tasks declares queued background work for this agent.
+    package tasks
 
-</CodeGroup>
+    import "github.com/usefused/harnest/sdk/go/harnest"
 
-`build_report.defer(...)` puts the work in the queue and returns at once. `build_report(...)` without `defer` runs it right away, which is useful in tests.
+    // BackgroundNoteInput carries the deferred note payload.
+    type BackgroundNoteInput struct {
+    	Note string `json:"note" desc:"Note text to record"`
+    }
 
-The task is defined in `lib/` because the tool and the schedule both import it. The file in `tasks/` tells Harnest to register it. If nothing else uses a task, define it in `tasks/` directly.
+    // BackgroundNote completes immediately with the submitted note payload.
+    var BackgroundNote = harnest.NewTask(func(_ *harnest.Ctx, in BackgroundNoteInput) (any, error) {
+    	return map[string]string{"note": in.Note, "status": "completed"}, nil
+    }).Queue("default").MaxRetries(1)
+    ```
+
+    ```python tasks/background_note.py icon="python"
+    """Declare the background_note queued task."""
+
+    from harnest.sdk import task
+
+
+    @task(queue="default", max_retries=1)
+    async def background_note(note: str) -> dict[str, str]:
+        """Record a deferred note in the background."""
+        return {"note": note, "status": "completed"}
+    ```
+
+    ```ts tasks/background_note.ts icon="js"
+    import { s, task } from "@harnest/sdk";
+
+    export default task({
+      description: "Record a deferred note in the background.",
+      queue: "default",
+      maxRetries: 1,
+      input: {
+        note: s.string("Note text to record"),
+      },
+      // Return a structured payload so Work shows the completed job output.
+      async run(_ctx, { note }) {
+        return { note, status: "completed" };
+      },
+    });
+    ```
+
+    </CodeGroup>
+
+    Harnest registers the task as `background_note` from its file name. The input schema declares a required string named `note`, and the handler retries once after an initial failure.
+  </Step>
+  <Step title="Queue the task from a tool">
+    Replace the generated tool file so the model can defer `background_note` when the tool succeeds.
+
+    <CodeGroup dropdown>
+
+    ```go tools/defer_task.go icon="golang"
+    // Package tools declares model-callable tools for this agent.
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // DeferTaskInput carries the note text forwarded to the background task.
+    type DeferTaskInput struct {
+    	Note string `json:"note" desc:"Note text to defer"`
+    }
+
+    // DeferTask asks Harnest to queue background_note after this tool succeeds.
+    var DeferTask = harnest.NewTool(func(ctx *harnest.Ctx, in DeferTaskInput) (any, error) {
+    	ctx.DeferTask("background_note", map[string]string{"note": in.Note})
+    	return map[string]string{"status": "queued"}, nil
+    })
+    ```
+
+    ```python tools/defer_task.py icon="python"
+    """Queue background_note after the tool succeeds."""
+
+    from harnest.sdk import UnitContext, tool
+
+
+    @tool
+    async def defer_task(ctx: UnitContext, note: str) -> dict[str, str]:
+        """Queue background_note with the provided note text."""
+        ctx.defer_task("background_note", {"note": note})
+        return {"status": "queued"}
+    ```
+
+    ```ts tools/defer_task.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
+
+    export default tool({
+      description: "Queue background_note with the provided note text.",
+      input: {
+        note: s.string("Note text to defer"),
+      },
+      // Record a post-success task effect and return immediately to the model.
+      async run(ctx, { note }) {
+        ctx.deferTask("background_note", { note });
+        return { status: "queued" };
+      },
+    });
+    ```
+
+    </CodeGroup>
+
+    The tool forwards `note` as an after-success effect and returns `{"status":"queued"}` to the model. If the tool fails or suspends for approval, Harnest drops the deferred effect instead of enqueueing the task.
+  </Step>
+  <Step title="Run and check the task">
+    Validate the project. Then [configure a model](/harnest/build/models-and-libraries/configure-a-model) so the agent can call the tool, and start the server.
+
+    ```bash
+    harnest test .
+    harnest serve .
+    ```
+
+    Open the [local Playground](http://127.0.0.1:1907/) and send “Use the defer_task tool to queue the note hello-bg.” In **Work**, find `background_note` and check that its status reaches `completed`. You can also inspect tasks from another terminal.
+
+    ```bash
+    curl -fsS http://127.0.0.1:1907/_harnest/work/tasks
+    ```
+
+    For that input, the handler returns `{"note":"hello-bg","status":"completed"}`. **Work** and the Work API show job status and metadata. Your application decides where to send or store any business result people need.
+  </Step>
+</Steps>
+
+---
 
 ## Choose how work starts
 
-| The work starts | Use |
-|---|---|
-| When a tool or another task asks for it | [A task](/harnest/build/queued-tasks) |
-| At times you decide | [A fixed schedule](/harnest/build/scheduled-tasks) |
-| At times a user chooses, such as "remind me every Friday" | [A dynamic schedule](/harnest/build/dynamic-schedules) |
+Pick the execution mechanism that matches when the work needs to run:
 
-## Decide what happens after a restart
+| When to run | Use |
+| --- | --- |
+| During the current turn, when the model needs the result | A [server tool](/harnest/build/agent-tools/server-tools) |
+| In the background, once now or after a delay | A [background task](/harnest/build/queued-tasks) |
+| On a timetable you deploy with the agent | A [fixed schedule](/harnest/build/scheduled-tasks) |
+| At times a user chooses in a conversation | A [dynamic schedule](/harnest/build/dynamic-schedules) |
 
-`@task` and `@cron` keep their work in memory. If the server stops, queued jobs are lost. That is fine for work you can easily start again.
+---
 
-For work that must finish, use `@durable.task` and `@durable.cron` with a database. They also remember which steps are done, so a retry does not start over.
+## What to plan for
 
-<CodeGroup>
+Keep a serving process running to process background work and trigger schedules. If your task sends a message or writes to another system, make that operation safe to repeat when the task retries. Configure [task and schedule storage](/harnest/runtime/task-storage#persist-tasks-and-schedules) if you need to retain scheduler state after a restart.
 
-```python In memory
-from harnest.task import task
-
-@task(max_retries=3)
-async def build_report(account_id: str) -> dict:
-    """Build the activity report for one account."""
-    return {"account_id": account_id}
-```
-
-```python Survives a restart
-from harnest import durable
-
-@durable.task(max_retries=3)
-async def build_report(account_id: str) -> dict:
-    """Build the activity report for one account."""
-    return {"account_id": account_id}
-```
-
-```python lifecycle/storage.py
-import os
-
-from harnest import lifecycle
-from harnest.store import PostgresStore
-
-@lifecycle.storage.sessions
-@lifecycle.storage.durability
-def storage():
-    return PostgresStore(os.environ["DATABASE_URL"])
-```
-
-</CodeGroup>
-
-<Warning>
-  A task can run more than once, for example when a worker stops after doing the work but before saving the result. Make outside effects safe to repeat. Pass a stable key to a payment service, or check whether the email was already sent.
-</Warning>
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Create a task" icon="list-check" href="/harnest/build/queued-tasks">
-    Queue work, check on it, and wait for the result.
+  <Card title="Run work in the background" icon="list-check" href="/harnest/build/queued-tasks">
+    Choose how to enqueue, delay, and inspect a job.
   </Card>
-  <Card title="Run on a schedule" icon="clock" href="/harnest/build/scheduled-tasks">
-    Use cron expressions in UTC.
+  <Card title="Run work on a schedule" icon="clock" href="/harnest/build/scheduled-tasks">
+    Deploy a fixed timetable in UTC.
   </Card>
   <Card title="Let users create schedules" icon="calendar-plus" href="/harnest/build/dynamic-schedules">
-    Create, pause, and delete schedules from tools.
+    Schedule a task or a future turn from a conversation.
   </Card>
-  <Card title="Limit and prioritize" icon="gauge" href="/harnest/runtime/task-storage#control-task-execution">
-    Control how many jobs run at once.
+  <Card title="Storage and limits" icon="database" href="/harnest/runtime/task-storage#persist-tasks-and-schedules">
+    See what Harnest can recover and how workers use queues.
   </Card>
 </CardGroup>

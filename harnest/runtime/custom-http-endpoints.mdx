@@ -1,38 +1,119 @@
 ---
-icon: "route"
 title: "Add your own HTTP routes"
 sidebarTitle: "Add your own routes"
 description: "Mount custom endpoints on the same server that hosts your agent."
 ---
 
-The built-in API covers conversations, sessions, approvals, and streaming. Your application may also need custom endpoints—for example, a webhook receiver or a button that summarizes a support ticket. Register custom routes directly on the Harnest Go HTTP server so they share your lifecycle hooks, authentication, and server limits.
+The built-in API covers conversations, sessions, approvals, and streaming, while custom endpoints let you serve webhooks or domain actions from the same server. Register routes in Go, Python, or TypeScript so they inherit your lifecycle hooks, authentication, and server limits automatically.
+
+---
 
 ## Example
 
-Mount any `http.Handler` with `harnest.RegisterHTTPRoute(pattern, handler)`:
+Register a custom HTTP route in `lifecycle/` with `harnest.Lifecycle.HTTPRoute` (Go), `@lifecycle.http_route` (Python), or `lifecycle.httpRoute` (TypeScript):
 
-```go lifecycle/routes.go
+<CodeGroup dropdown>
+
+```go lifecycle/routes.go icon="golang"
+// Package lifecycle registers custom HTTP endpoints on the runtime server.
 package lifecycle
 
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-func RegisterTicketRoutes(reg *harnest.Registry) {
-	reg.RegisterHTTPRoute("POST /tickets/{ticket_id}/summary", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ticketID := r.PathValue("ticket_id")
-		// Load your domain record and invoke your agent or helper logic here.
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+// init registers the ticket summary endpoint on the default registry.
+func init() {
+	harnest.Lifecycle.HTTPRoute("POST /tickets/{ticket_id}/summary", func(_ *harnest.Ctx, req harnest.HTTPRouteRequest) (harnest.HTTPRouteResponse, error) {
+		ticketID := extractTicketID(req.URL)
+		body, err := json.Marshal(map[string]any{
 			"ticket_id": ticketID,
 			"summary":   "Parcel delayed in transit for ten days.",
 		})
-	}))
+		// Propagate JSON encoding errors so the server returns 502 instead of a truncated body.
+		if err != nil {
+			return harnest.HTTPRouteResponse{}, err
+		}
+		return harnest.HTTPRouteResponse{
+			Status:  http.StatusOK,
+			Headers: http.Header{"Content-Type": {"application/json"}},
+			Body:    body,
+		}, nil
+	})
+}
+
+// extractTicketID parses the ticket_id path segment from a request URI like /tickets/T-1/summary.
+func extractTicketID(rawURL string) string {
+	path := strings.SplitN(rawURL, "?", 2)[0]
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	// Return the second segment when the path matches /tickets/<id>/summary.
+	if len(parts) >= 2 {
+		return parts[1]
+	}
+	return ""
 }
 ```
+
+```python lifecycle/routes.py icon="python"
+import json
+from urllib.parse import urlsplit
+from harnest.sdk import UnitContext, lifecycle
+
+
+def _extract_ticket_id(raw_url: str) -> str:
+    """Parse the ticket_id segment from a request URI like /tickets/T-1/summary."""
+    parts = urlsplit(raw_url).path.strip("/").split("/")
+    # Return the second segment when the path matches /tickets/<id>/summary.
+    return parts[1] if len(parts) >= 2 else ""
+
+
+@lifecycle.http_route("POST /tickets/{ticket_id}/summary")
+async def ticket_summary(_ctx: UnitContext, req: dict) -> dict:
+    """Return a JSON summary payload for the requested support ticket."""
+    ticket_id = _extract_ticket_id(req.get("url", ""))
+    payload = {
+        "ticket_id": ticket_id,
+        "summary": "Parcel delayed in transit for ten days.",
+    }
+    return {
+        "status": 200,
+        "headers": {"Content-Type": ["application/json"]},
+        "body": json.dumps(payload).encode("utf-8"),
+    }
+```
+
+```ts lifecycle/routes.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+/** Parse the ticket_id segment from a request URI like /tickets/T-1/summary. */
+function extractTicketId(rawUrl: string): string {
+  const path = rawUrl.split("?", 1)[0].replace(/^\/+|\/+$/g, "");
+  const parts = path.split("/");
+  // Return the second segment when the path matches /tickets/<id>/summary.
+  return parts.length >= 2 ? parts[1] : "";
+}
+
+lifecycle.httpRoute("POST /tickets/{ticket_id}/summary", (_ctx, req) => {
+  const ticketId = extractTicketId(req.url);
+  const body = Buffer.from(
+    JSON.stringify({
+      ticket_id: ticketId,
+      summary: "Parcel delayed in transit for ten days.",
+    }),
+  );
+  return {
+    status: 200,
+    headers: { "Content-Type": ["application/json"] },
+    body,
+  };
+});
+```
+
+</CodeGroup>
 
 Test it against the local dev server (`harnest serve . --reload`):
 
@@ -40,15 +121,18 @@ Test it against the local dev server (`harnest serve . --reload`):
 curl -X POST http://127.0.0.1:1907/tickets/T-1/summary
 ```
 
-Route patterns follow Go's standard `http.ServeMux` syntax, including HTTP method prefixes (`GET`, `POST`) and path parameters (`{ticket_id}`).
+Route patterns follow Go's standard `http.ServeMux` syntax, including HTTP method prefixes (`GET`, `POST`) and path parameters (`{ticket_id}`). Harnest runs server authentication before dispatching the route and strips `Authorization` and `Cookie` headers from the forwarded request payload. In Go, if you need a raw `net/http.Handler` (including `r.PathValue(...)`), you can also register `harnest.RegisterHTTPRoute(pattern, handler)` inside `func init()`.
+
+---
 
 ## Intercept requests with HTTP lifecycle hooks
 
-Use `HTTPScope`, `BeforeHTTP`, `AfterHTTP`, and `OnHTTPError` in Go (or `lifecycle.beforeHttp` / `lifecycle.afterHttp` in `@harnest/sdk`) to inspect headers, add response headers, rewrite paths, or short-circuit requests:
+Use HTTP lifecycle hooks (`HTTPScope`, `BeforeHTTP`, `AfterHTTP`, `OnHTTPError` in Go; `@lifecycle.http_scope`, `@lifecycle.before_http`, `@lifecycle.after_http`, `@lifecycle.on_http_error` in Python; or `lifecycle.httpScope`, `lifecycle.beforeHttp`, `lifecycle.afterHttp`, `lifecycle.onHttpError` in TypeScript) to inspect headers, attach response headers, rewrite paths, or short-circuit requests:
 
-<CodeGroup>
+<CodeGroup dropdown>
 
-```go lifecycle/http_hooks.go
+```go lifecycle/http_hooks.go icon="golang"
+// Package lifecycle intercepts incoming HTTP requests for custom health checks and response headers.
 package lifecycle
 
 import (
@@ -58,8 +142,10 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-func RegisterHTTPHooks(reg *harnest.Registry) {
-	reg.BeforeHTTP(func(_ context.Context, hc *harnest.HTTPHookContext) error {
+// init registers the before_http lifecycle hook on the default registry.
+func init() {
+	harnest.Lifecycle.BeforeHTTP(func(_ context.Context, hc *harnest.HTTPHookContext) error {
+		// Short-circuit /health-custom directly without invoking route handlers.
 		if hc.Path == "/health-custom" {
 			hc.Finish(http.StatusOK, map[string]any{"status": "ok"})
 			return nil
@@ -70,12 +156,30 @@ func RegisterHTTPHooks(reg *harnest.Registry) {
 }
 ```
 
-```typescript lifecycle/http.ts
+```python lifecycle/http_hooks.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
+
+
+@lifecycle.before_http
+async def before_http(_ctx: UnitContext, request: dict) -> dict:
+    """Short-circuit /health-custom or attach a custom response header."""
+    # Answer the custom health endpoint directly before normal route dispatch.
+    if request.get("path") == "/health-custom":
+        return {"status_code": 200, "finish_result": {"status": "ok"}}
+    return {"headers": {"X-Harnest-App": "support"}}
+```
+
+```ts lifecycle/http_hooks.ts icon="js"
 import { lifecycle } from "@harnest/sdk";
 
-export default lifecycle.beforeHttp({
-  description: "Attach a custom response header to HTTP requests.",
-  async run(_ctx, _request) {
+lifecycle.beforeHttp({
+  description: "Short-circuit /health-custom or attach a custom response header.",
+  /** Answer /health-custom directly or attach an outbound header to other responses. */
+  async run(_ctx, request) {
+    // Answer the custom health endpoint directly before normal route dispatch.
+    if (request.path === "/health-custom") {
+      return { status_code: 200, finish_result: { status: "ok" } };
+    }
     return {
       headers: { "X-Harnest-App": "support" },
     };
@@ -85,14 +189,21 @@ export default lifecycle.beforeHttp({
 
 </CodeGroup>
 
-On `HTTPHookContext` in Go, `hc.Header(name)` performs a case-insensitive lookup, `hc.SetHeader(name, value)` sets an outbound response header, `hc.RewriteRequest(method, path)` updates the method or rooted path before dispatch, and `hc.Finish(statusCode, body)` stops processing with a custom status and response payload.
+- **Go (`*harnest.HTTPHookContext`):** read headers case-insensitively with `hc.Header(name)`, attach outbound headers with `hc.SetHeader(name, value)`, rewrite routing before dispatch with `hc.RewriteRequest(method, path)`, or short-circuit with `hc.Finish(statusCode, body)`.
+- **Python and TypeScript:** return `headers` to attach response headers, `status_code` with `finish_result` to short-circuit, or `payload: {"rewritten_method": ..., "rewritten_path": ...}` to rewrite routing before dispatch.
+
+---
 
 ## List conversations by your own domain objects
 
 `GET /sessions` lists a user's conversations. It does not know about your workspace, project, or inbox hierarchy. Maintain a lightweight mapping table linking `(user_id, project_id, session_id)` and expose a custom route to query it rather than fetching one page of `/sessions` and filtering in memory.
 
+---
+
 ## Limits
 
-- Register custom routes on the root application registry, not inside SubAgents.
+- Register custom routes on the root application, not inside SubAgents.
 - Do not shadow built-in Harnest routes such as `/responses`, `/sessions`, `/approvals`, `/agent`, or `/healthz`.
-- Compiled executables (`harnest compile . --output ./dist/agent --format executable`) serve custom Go routes on the same configured port and TLS listener.
+- Compiled executables (`harnest compile . --output ./dist/agent --format executable`) serve custom routes on the same configured port and TLS listener.
+
+See the [Lifecycle reference](/harnest/reference/lifecycle), [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for complete HTTP hook and route types.

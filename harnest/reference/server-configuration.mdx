@@ -1,55 +1,142 @@
 ---
 title: "Server configuration reference"
 sidebarTitle: "Server settings"
-description: "All fields of ServerRuntimeSpec under server: in config.yaml and ServerConfig in the Go SDK."
-icon: "sliders"
+description: "Strict server: fields in config.yaml and code-first ServerConfig / configure_app / configureApp options across Go, Python, and TypeScript."
 ---
 
-Configure HTTP surfaces, concurrency, request limits, TLS, and CORS under `server:` in `config.yaml`, or pass a `harnest.ServerConfig` to `harnest.RegisterServerConfig(...)` in Go. To learn when to change each option, see [Configure the server](/harnest/runtime/serving/server-configuration).
+Configure HTTP surfaces, concurrency, request limits, Playground serving, and TLS under `server:` in `config.yaml` (or a standalone `server.yaml`), or set full `ServerRuntimeSpec` options in code with `harnest.Lifecycle.ServerConfig(...)` in Go, `configure_app(runtime={"server": {...}})` in Python, or `configureApp({ runtime: { server: {...} } })` in TypeScript. To learn when to change each option, see [Configure the server](/harnest/runtime/serving/server-configuration).
 
 ```yaml config.yaml
 server:
   live: true
   a2a: true
+  playground:
+    enabled: false
   http:
     host: 127.0.0.1
     port: 8080
     maxConcurrentRequests: 32
+  limits:
+    maxRequestBytes: 10485760
 ```
 
-## Server properties
+---
 
-These fields map directly to `ServerRuntimeSpec` in `agent-ir.json` (`internal/agentir/types.go`).
+## config.yaml server properties
 
-| Field (`config.yaml` / IR) | Type | Default | Description |
-| --- | --- | --- | --- |
-| `a2a` | boolean | `false` | Expose A2A Agent Card, JSON-RPC 2.0, and HTTP binding routes. |
-| `agui` | boolean | `true` | Expose `POST /agui` and advertise the AG-UI transport. |
-| `live` | boolean | `false` | Enable bidirectional WebSocket sessions at `GET /live`. |
-| `openapi` | boolean | `true` | Expose `/openapi.json`, `/openapi.yaml`, `/docs`, and `/redoc`. |
-| `playground` | boolean | `true` | Serve the embedded local Playground UI and `/_harnest/*` dev routes during `harnest serve`. |
-| `http.host` (`host`) | string | `"127.0.0.1"` | TCP bind host. |
-| `http.port` (`port`) | integer | `1907` | TCP bind port. |
-| `http.allowRemote` (`allowRemote`) | boolean | `false` | Explicit opt-in required before binding to a non-loopback address. |
-| `http.requestTimeoutSeconds` (`requestTimeoutSeconds`) | number | `300` | Deadline in seconds for non-streaming requests. |
-| `http.maxConcurrentRequests` (`maxConcurrentRequests`) | integer | `8` | Maximum active in-process requests (`1`–`100000`). Excess callers receive `503` when queued callers cancel or time out. |
-| `limits.maxRequestBytes` (`maxRequestBytes`) | integer | `1048576` (1 MiB) | Maximum HTTP body and WebSocket frame size in bytes. |
-| `agentPrincipal` | string | `"optional"` | Set to `"required"` to require runtime principal grants on invocations. |
-| `feedback` | boolean | `false` | Enable response feedback and inbox review endpoints. |
-| `onlineEval` | boolean | `false` | Enable online evaluation endpoints (`HEAD/GET /evaluations/online`). |
-| `protectedStatePrefixes` | string[] | `[]` | Session state key prefixes that clients cannot write via `POST /sessions` or `PATCH /sessions/{id}`. |
-| `tls.certFile` | string | unset | Path to PEM server certificate (requires `tls.keyFile`; supports `${VAR}`). |
-| `tls.keyFile` | string | unset | Path to PEM server private key (requires `tls.certFile`; supports `${VAR}`). |
-| `tls.caCerts` | string | unset | Path to PEM CA bundle for client certificate verification (supports `${VAR}`). |
-| `tls.clientAuth` | string | `"none"` | Client certificate policy: `none`, `optional`, or `required` (requires `tls.caCerts`). |
-| `cors.allowedOrigins` | string[] | `[]` | Permitted cross-origin `Origin` values. |
-| `cors.allowedMethods` | string[] | `[]` | Permitted CORS HTTP methods. |
-| `cors.allowedHeaders` | string[] | `[]` | Permitted CORS request headers. |
-| `cors.allowCredentials` | boolean | `false` | Emit `Access-Control-Allow-Credentials: true`. |
-| `cors.maxAgeSeconds` | integer | `0` | Preflight cache duration (`Access-Control-Max-Age`). |
+`config.yaml` is validated strictly (`KnownFields(true)`). Only the 17 fields below are valid under `server:` in `config.yaml` (and in `server.yaml`).
+
+```yaml title="config.yaml server: — all 17 supported fields and defaults" expandable
+server:
+  # Protocol surfaces & server mode:
+  a2a: false                     # boolean (default: false) — expose A2A Agent Card, JSON-RPC 2.0, and HTTP binding routes
+  agui: true                     # boolean (default: true)  — expose POST /agui and advertise the AG-UI transport
+  frameworkServer: false         # boolean (default: false) — opt in to serving the underlying framework's native HTTP server
+  live: false                    # boolean (default: false) — enable bidirectional WebSocket sessions at GET /live
+  openapi: true                  # boolean (default: true)  — expose /openapi.json, /openapi.yaml, /docs, and /redoc
+  agentPrincipal: optional       # string  (default: "optional") — set to "required" to require runtime principal grants
+
+  # Embedded local Playground UI & /_harnest/* dev routes (nested object):
+  playground:
+    enabled: true                # boolean (default: true for `harnest serve`) — enable/disable Playground UI and dev routes
+
+  # HTTP listener & request concurrency (top-level aliases: host, port, allowRemote, maxConcurrentRequests):
+  http:
+    host: 127.0.0.1              # string  (default: "127.0.0.1") — TCP bind host
+    port: 1907                   # integer (default: 1907)        — TCP bind port
+    allowRemote: false           # boolean (default: false)       — explicit opt-in required for non-loopback binds
+    requestTimeoutSeconds: 300   # number  (default: 300)         — deadline in seconds for non-streaming requests
+    maxConcurrentRequests: 8     # integer (default: 8; 1..100000) — max active requests (excess callers get 503 if queued & cancelled/timed out)
+
+  # Body & frame limits:
+  limits:
+    maxRequestBytes: 1048576     # integer (default: 1048576 = 1 MiB) — max HTTP body and WebSocket frame size in bytes
+
+  # TLS & mutual TLS (all file paths support ${VAR} expansion):
+  tls:
+    certFile: "${TLS_CERT_FILE}" # string  (default: unset)  — path to PEM server certificate (requires tls.keyFile)
+    keyFile: "${TLS_KEY_FILE}"   # string  (default: unset)  — path to PEM server private key (requires tls.certFile)
+    caCerts: "${TLS_CA_CERTS}"   # string  (default: unset)  — path to PEM CA bundle for client cert verification
+    clientAuth: none             # string  (default: "none") — "none", "optional", or "required" (requires tls.caCerts)
+```
 
 Unknown fields, invalid types, and out-of-range values fail during compilation. Omit optional fields to inherit their defaults rather than setting them to `null`.
 
+---
+
+## Code-first ServerConfig and runtime.server properties
+
+In addition to all HTTP, limit, Playground, and TLS fields above, code-first server configuration supports the 8 additional properties below. Placing these keys under `server:` in `config.yaml` fails compilation.
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+harnest.Lifecycle.ServerConfig(harnest.ServerConfig{
+	// Enable response feedback and inbox review endpoints (also auto-enabled by spec.storage.feedback or feedback hooks):
+	Feedback: false,                            // bool (default: false)
+
+	// Enable online evaluation review endpoints (HEAD/GET /evaluations/online):
+	OnlineEval: false,                          // bool (default: false)
+
+	// Session state key prefixes clients cannot write via POST /sessions or PATCH /sessions/{id}
+	// (also configurable via harnest.Lifecycle.ProtectedStateKeys(...)):
+	ProtectedStatePrefixes: []string{"_auth"}, // []string (default: [])
+
+	// Cross-Origin Resource Sharing (CORS) policy:
+	CORS: &harnest.ServerCORSConfig{
+		AllowedOrigins:   []string{"https://app.example.com"}, // []string (default: [])    — permitted Origin values
+		AllowedMethods:   []string{"GET", "POST", "OPTIONS"},  // []string (default: [])    — permitted HTTP methods
+		AllowedHeaders:   []string{"Authorization", "Content-Type"}, // []string (default: []) — permitted request headers
+		AllowCredentials: false,                               // bool     (default: false) — emit Access-Control-Allow-Credentials: true
+		MaxAgeSeconds:    600,                                 // int      (default: 0)     — preflight Access-Control-Max-Age seconds
+	},
+})
+```
+
+```python Python icon="python" expandable
+configure_app(
+    runtime={
+        # Also accepts runtime.protected_state_keys at the RuntimeOptions level:
+        "server": {
+            "feedback": False,                        # bool      (default: False) — enable feedback & inbox endpoints
+            "onlineEval": False,                      # bool      (default: False) — enable HEAD/GET /evaluations/online
+            "protectedStatePrefixes": ["_auth"],      # list[str] (default: [])    — client-unwritable session state prefixes
+            "cors": {
+                "allowedOrigins": ["https://app.example.com"], # list[str] (default: [])    — permitted Origin values
+                "allowedMethods": ["GET", "POST", "OPTIONS"],  # list[str] (default: [])    — permitted HTTP methods
+                "allowedHeaders": ["Authorization", "Content-Type"], # list[str] (default: []) — permitted request headers
+                "allowCredentials": False,                     # bool      (default: False) — Access-Control-Allow-Credentials: true
+                "maxAgeSeconds": 600,                          # int       (default: 0)     — preflight Access-Control-Max-Age
+            },
+        },
+    }
+)
+```
+
+```ts TypeScript icon="js" expandable
+configureApp({
+  runtime: {
+    // Also accepts runtime.protectedStateKeys at the RuntimeOptions level:
+    server: {
+      feedback: false,                           // boolean  (default: false) — enable feedback & inbox endpoints
+      onlineEval: false,                         // boolean  (default: false) — enable HEAD/GET /evaluations/online
+      protectedStatePrefixes: ["_auth"],         // string[] (default: [])    — client-unwritable session state prefixes
+      cors: {
+        allowedOrigins: ["https://app.example.com"], // string[] (default: [])    — permitted Origin values
+        allowedMethods: ["GET", "POST", "OPTIONS"],  // string[] (default: [])    — permitted HTTP methods
+        allowedHeaders: ["Authorization", "Content-Type"], // string[] (default: []) — permitted request headers
+        allowCredentials: false,                     // boolean  (default: false) — Access-Control-Allow-Credentials: true
+        maxAgeSeconds: 600,                          // number   (default: 0)     — preflight Access-Control-Max-Age
+      },
+    },
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
 ## Requiring runtime agent principals
 
-When you set `agentPrincipal: required`, `goruntime` rejects new invocations on `/responses`, `/live`, `/agui`, and A2A unless an `http_agent_principal` lifecycle hook grants an `AgentRuntimePrincipal` (via `harnest.HTTPAgentRuntimePrincipal` in Go or `@lifecycle.http_agent_principal` in Python). See [Go SDK reference](/harnest/reference/api/go-sdk#agentruntimeprincipal) and [Agent runtime principals](/harnest/runtime/agent-runtime-principals).
+When you set `agentPrincipal: required`, `goruntime` rejects new invocations on `/responses`, `/live`, `/agui`, and A2A unless an `http_agent_principal` lifecycle hook grants an `AgentRuntimePrincipal` — registered via `harnest.Lifecycle.HTTPAgentRuntimePrincipal(...)` in Go, `@lifecycle.http_agent_principal` in Python, or `lifecycle.httpAgentPrincipal(...)` in TypeScript. See [Go SDK reference](/harnest/reference/api/go-sdk#agentruntimeprincipal) and [Agent runtime principals](/harnest/runtime/agent-runtime-principals).

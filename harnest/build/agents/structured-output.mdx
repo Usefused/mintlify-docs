@@ -1,44 +1,117 @@
 ---
-icon: "brackets-curly"
 title: "Structured input and output"
 sidebarTitle: "Structured output"
 description: "Validate incoming requests and return typed JSON instead of free text."
 ---
 
-By default an agent accepts text and returns text. When another service reads the answer, structured fields—such as a category, priority, or list of IDs—are much safer to handle. Give your agent JSON Schemas for `InputSchema` and `OutputSchema` (or derive them automatically from Go structs with `harnest.SchemaFor[T]()`), and Harnest validates both incoming requests and model responses.
+Attach JSON Schemas to an agent so Harnest validates incoming requests before the turn runs and enforces typed JSON responses instead of free text. This makes downstream service integration predictable across Go (`InputSchema` / `OutputSchema`), Python (`input_schema` / `output_schema`), and TypeScript (`inputSchema` / `outputSchema`).
 
-## Return typed data in Go
+---
 
-```go agent.go
-package main
+## Return typed data
 
-import (
-	"github.com/usefused/harnest/sdk/go/harnest"
-)
+<CodeGroup dropdown>
 
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Ticket defines the structured support request validated before the turn runs.
 type Ticket struct {
 	Subject string `json:"subject" desc:"Short subject line from the ticket."`
 	Body    string `json:"body" desc:"Full message sent by the customer."`
 }
 
+// Triage defines the validated JSON classification returned by the agent.
 type Triage struct {
 	Team    string `json:"team" enum:"billing,support,sales" desc:"Owning team for this ticket."`
 	Urgent  bool   `json:"urgent" desc:"True when the customer cannot use the product."`
 	Summary string `json:"summary" desc:"One sentence for the person picking this up."`
 }
 
-func main() {
-	root := harnest.NewAgent(harnest.AgentConfig{
-		Name:         "triage",
-		Model:        harnest.FromOpenAIEnvironment(),
-		History:      harnest.HistoryTurn,
-		InputSchema:  harnest.SchemaFor[Ticket](),
-		OutputSchema: harnest.SchemaFor[Triage](),
-	})
-
-	_ = harnest.RunApp(root, nil)
-}
+// RootAgent validates incoming tickets and returns a typed Triage JSON object.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:         "triage",
+	Instruction:  "Classify incoming support tickets into team, urgency, and a one-sentence summary.",
+	Model:        harnest.FromOpenAIEnvironment(),
+	History:      harnest.HistoryTurn,
+	InputSchema:  harnest.SchemaFor[Ticket](),
+	OutputSchema: harnest.SchemaFor[Triage](),
+})
 ```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent
+
+TICKET_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "subject": {"type": "string", "description": "Short subject line from the ticket."},
+        "body": {"type": "string", "description": "Full message sent by the customer."},
+    },
+    "required": ["subject", "body"],
+}
+
+TRIAGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "team": {
+            "type": "string",
+            "enum": ["billing", "support", "sales"],
+            "description": "Owning team for this ticket.",
+        },
+        "urgent": {"type": "boolean", "description": "True when the customer cannot use the product."},
+        "summary": {"type": "string", "description": "One sentence for the person picking this up."},
+    },
+    "required": ["team", "urgent", "summary"],
+}
+
+root_agent = Agent(
+    "triage",
+    instructions="Classify incoming support tickets into team, urgency, and a one-sentence summary.",
+    history="turn",
+    input_schema=TICKET_SCHEMA,
+    output_schema=TRIAGE_SCHEMA,
+)
+```
+
+```ts agent.ts icon="js"
+import { agent } from "@harnest/sdk";
+
+const ticketSchema = {
+  type: "object",
+  properties: {
+    subject: { type: "string", description: "Short subject line from the ticket." },
+    body: { type: "string", description: "Full message sent by the customer." },
+  },
+  required: ["subject", "body"],
+};
+
+const triageSchema = {
+  type: "object",
+  properties: {
+    team: {
+      type: "string",
+      enum: ["billing", "support", "sales"],
+      description: "Owning team for this ticket.",
+    },
+    urgent: { type: "boolean", description: "True when the customer cannot use the product." },
+    summary: { type: "string", description: "One sentence for the person picking this up." },
+  },
+  required: ["team", "urgent", "summary"],
+};
+
+export default agent({
+  name: "triage",
+  instructions: "Classify incoming support tickets into team, urgency, and a one-sentence summary.",
+  history: "turn",
+  inputSchema: ticketSchema,
+  outputSchema: triageSchema,
+});
+```
+
+</CodeGroup>
 
 Send a structured request to the compiled or served agent:
 
@@ -48,12 +121,63 @@ curl -sS http://127.0.0.1:1907/responses \
   -d '{"input": {"subject": "Charged twice", "body": "I see two payments for May."}}'
 ```
 
-Read the validated JSON object from `result` in the response. Writing clear `desc:"..."` tags pays off: the model sees those field descriptions as guidance when filling each field.
+Read the validated JSON object from the structured output in the response. Writing clear field descriptions (`desc:"..."` tags in Go or `description` properties in JSON Schema) pays off because the model uses them as guidance when filling each field.
 
-## Enforce output policy
+---
 
-Use `harnest.RegisterOutputPolicy(policy)` or `AgentConfig.OutputPolicy` to control how Harnest validates, retries, and exposes metadata on structured outputs across JSON, SSE, and WebSocket responses.
+## Control client visibility with output policy
+
+Use `OutputPolicy` to control which internal execution signals clients receive across JSON, SSE, and WebSocket responses. Configure a project-wide policy via `Lifecycle.OutputPolicy` / `lifecycle.output_policy` / `lifecycle.outputPolicy`, or override it per agent (`AgentConfig.OutputPolicy`, `output_policy`, or `outputPolicy`):
+
+<CodeGroup dropdown>
+
+```go lifecycle/output_policy.go icon="golang" expandable
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init configures which internal execution signals clients receive in responses.
+func init() {
+	harnest.Lifecycle.OutputPolicy(harnest.OutputPolicy{
+		ToolActivity:     false, // default: true  — emit tool call and tool result events
+		Thinking:         false, // default: false — emit model reasoning / thinking deltas
+		SubagentMessages: false, // default: false — expose internal SubAgent turns
+		DecisionResults:  false, // default: false — emit typed decision judge outputs
+		AgentMetadata:    false, // default: false — include internal agent metadata fields
+	})
+}
+```
+
+```python lifecycle/output_policy.py icon="python" expandable
+from harnest.sdk import lifecycle
+
+lifecycle.output_policy(
+    {
+        "tool_activity": False,     # default: True  — emit tool call and tool result events
+        "thinking": False,          # default: False — emit model reasoning / thinking deltas
+        "subagent_messages": False, # default: False — expose internal SubAgent turns
+        "decision_results": False,  # default: False — emit typed decision judge outputs
+        "agent_metadata": False,    # default: False — include internal agent metadata fields
+    }
+)
+```
+
+```ts lifecycle/output_policy.ts icon="js" expandable
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.outputPolicy({
+  toolActivity: false,     // default: true  — emit tool call and tool result events
+  thinking: false,         // default: false — emit model reasoning / thinking deltas
+  subagentMessages: false, // default: false — expose internal SubAgent turns
+  decisionResults: false,  // default: false — emit typed decision judge outputs
+  agentMetadata: false,    // default: false — include internal agent metadata fields
+});
+```
+
+</CodeGroup>
+
+---
 
 ## Validate media inputs
 
-Input schemas can reference uploaded images, audio, and files. See [Accept multimodal data](/harnest/build/models-and-libraries/typed-multimodal-contracts) and the [Go SDK reference](/harnest/reference/api/go-sdk).
+Input schemas can reference uploaded images, audio, and files. See [Accept multimodal data](/harnest/build/models-and-libraries/typed-multimodal-contracts) and the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node and TypeScript SDK reference](/harnest/reference/api/node-sdk).

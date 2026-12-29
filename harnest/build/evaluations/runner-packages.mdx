@@ -1,120 +1,207 @@
 ---
 title: "Run your own evaluation tool"
 sidebarTitle: "Use your own tool"
-description: "Let harnest test start the evaluation framework that your team already has."
-icon: "boxes-stacked"
+description: "Run Harnest's built-in eval runner or drive your own evaluation harness programmatically against an embedded Runtime."
 ---
 
-Your team may already have an evaluation tool, with its own test cases and reports. You do not have to move the cases to Harnest. Write a small function, called a runner, and `harnest test --evals` starts your tool against the agent.
+Your team may already have an evaluation dataset, a regression script, or a hosted platform such as LangSmith or Braintrust. You do not need to migrate your datasets into `.evalset.json` to evaluate a Harnest agent.
 
-If you only want one more score, write a [score](/harnest/build/evaluations/custom-metrics). It is less work.
+Harnest separates suite execution from custom scoring cleanly:
 
-## Example
+- **Built-in CLI runner (`harnest`):** `harnest test . --evals` executes `tests/evals/*.evalset.json` through the pure-Go `"harnest"` runner and invokes your `Judge` in `lifecycle/evals_improvement` on every turn. External code runner packages declared in `config.yaml` are refused so results always come from verified code.
+- **Programmatic evaluation harness (embedded `Runtime`):** To drive your own external evaluation framework, custom JSON datasets, or experiment tracker directly against your agent, boot your compiled bundle with the embedded `Runtime` in Go, Python, or TypeScript.
 
-This runner reads questions from a JSON file, asks the agent, and checks that the answer contains a certain word.
+---
 
-<CodeGroup>
+## Drive your own harness with the embedded `Runtime`
 
-```python lib/regression.py
-import json
+Compile your agent once with `harnest compile . --output ./dist/bundle`, then run your custom dataset or external experiment SDK against the compiled bundle via `Runtime`:
 
-from harnest.evals import EvalMetricOutcome, EvalRunnerContext, EvalRunnerResult
-
-
-def run(context: EvalRunnerContext) -> EvalRunnerResult:
-    cases = json.loads((context.project_dir / context.options["cases"]).read_text())
-
-    rows, outcomes = [], []
-    for case in cases:
-        response = context.client.post("/responses", json={"input": case["question"]})
-        answer = response.raise_for_status().json()["outputText"]
-        passed = case["must_contain"] in answer
-        rows.append({"id": case["id"], "answer": answer, "passed": passed})
-        outcomes.append(EvalMetricOutcome(
-            metric="contains",
-            case_id=case["id"],
-            status="passed" if passed else "failed",
-            score=float(passed),
-        ))
-
-    (context.report_dir / "answers.json").write_text(json.dumps(rows, indent=2))
-    return EvalRunnerResult(
-        "passed" if all(row["passed"] for row in rows) else "failed",
-        artifacts=("answers.json",),
-        outcomes=tuple(outcomes),
-    )
+```json datasets/support.json
+[
+  {"id": "stock_a1", "question": "How many A1 do we have?", "must_contain": "7"}
+]
 ```
+
+<CodeGroup dropdown>
+
+```go eval_harness.go icon="golang"
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+
+	"harnest.dev/harnest/embedded"
+)
+
+type datasetCase struct {
+	ID          string `json:"id"`
+	Question    string `json:"question"`
+	MustContain string `json:"must_contain"`
+}
+
+// runHarness executes a custom JSON dataset against a compiled Harnest bundle and saves a report.
+func runHarness(ctx context.Context, bundleDir, datasetPath, reportPath string) error {
+	raw, err := os.ReadFile(datasetPath)
+	if err != nil {
+		return err
+	}
+	var cases []datasetCase
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		return err
+	}
+
+	rt, err := embedded.StartBundle(ctx, bundleDir, embedded.Options{})
+	if err != nil {
+		return err
+	}
+	defer rt.Close()
+
+	type row struct {
+		ID     string `json:"id"`
+		Answer string `json:"answer"`
+		Passed bool   `json:"passed"`
+	}
+	rows := make([]row, 0, len(cases))
+	failed := 0
+
+	for _, c := range cases {
+		res, err := rt.Run(ctx, embedded.RunRequest{
+			SessionID: "harness-" + c.ID,
+			UserID:    "eval-user",
+			Input:     c.Question,
+		}, nil)
+		if err != nil {
+			return err
+		}
+		passed := res.Status == "done" && strings.Contains(res.OutputText, c.MustContain)
+		// Track failures so the harness exits non-zero after writing the complete report.
+		if !passed {
+			failed++
+		}
+		rows = append(rows, row{ID: c.ID, Answer: res.OutputText, Passed: passed})
+	}
+
+	out, err := json.MarshalIndent(rows, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(reportPath, out, 0o644); err != nil {
+		return err
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d dataset case(s) failed", failed)
+	}
+	return nil
+}
+```
+
+```python eval_harness.py icon="python"
+import asyncio
+import json
+from pathlib import Path
+from harnest.sdk import Runtime
+
+
+async def run_harness(bundle_dir: str, dataset_path: str, report_path: str) -> None:
+    """Run a custom JSON dataset against a compiled Harnest bundle and write a report."""
+    cases = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
+    rows = []
+    failed = 0
+
+    async with Runtime.from_bundle(bundle_dir) as rt:
+        for case in cases:
+            res = await rt.run(
+                case["question"],
+                session_id=f"harness-{case['id']}",
+                user_id="eval-user",
+            )
+            passed = res.status == "done" and case["must_contain"] in res.text
+            # Count failures while still finishing the rest of the dataset.
+            if not passed:
+                failed += 1
+            rows.append({"id": case["id"], "answer": res.text, "passed": passed})
+
+    Path(report_path).write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+    if failed > 0:
+        raise SystemExit(f"{failed} dataset case(s) failed")
+
+
+asyncio.run(run_harness("./dist/bundle", "datasets/support.json", "answers.json"))
+```
+
+```ts eval_harness.ts icon="js"
+import { readFileSync, writeFileSync } from "node:fs";
+import { Runtime } from "@harnest/sdk";
+
+interface DatasetCase {
+  id: string;
+  question: string;
+  must_contain: string;
+}
+
+/** Run a custom JSON dataset against a compiled Harnest bundle and write a report. */
+async function runHarness(bundleDir: string, datasetPath: string, reportPath: string): Promise<void> {
+  const cases = JSON.parse(readFileSync(datasetPath, "utf8")) as DatasetCase[];
+  const rows: Array<{ id: string; answer: string; passed: boolean }> = [];
+  let failed = 0;
+
+  const rt = Runtime.fromBundle(bundleDir);
+  await rt.start();
+  try {
+    for (const c of cases) {
+      const res = await rt.run(c.question, {
+        sessionId: `harness-${c.id}`,
+        userId: "eval-user",
+      });
+      const answer = res.text ?? "";
+      const passed = res.status === "done" && answer.includes(c.must_contain);
+      // Record every failure and finish the dataset before exiting non-zero.
+      if (!passed) failed++;
+      rows.push({ id: c.id, answer, passed });
+    }
+  } finally {
+    await rt.close();
+  }
+
+  writeFileSync(reportPath, JSON.stringify(rows, null, 2) + "\n");
+  if (failed > 0) {
+    throw new Error(`${failed} dataset case(s) failed`);
+  }
+}
+
+await runHarness("./dist/bundle", "datasets/support.json", "answers.json");
+```
+
+</CodeGroup>
+
+Need an HTTP target for an external evaluation tool that expects a URL? Call `rt.Serve(...)` in Go (`await rt.serve()` in Python or TypeScript) to bind an ephemeral loopback HTTP server exposing `/responses` until `rt.Close()` / `await rt.close()`, or pass `rt.Evaluate` / `await rt.evaluate` to replay `.evalset.json` suites inside the same script.
+
+---
+
+## Reuse a scoring package inside `harnest test . --evals`
+
+If you already have a scoring library and want `harnest test . --evals` to run it on every turn of your `.evalset.json` suites, call that library from `Judge` in `lifecycle/evals_improvement.{go,py,ts}` instead of adding an external runner in `config.yaml`. That single `Judge` scores both offline eval sets and live traffic. See [Use your own scorer](/harnest/build/evaluations/online-evaluation/own-evaluator) and [Write your own score](/harnest/build/evaluations/custom-metrics).
+
+---
+
+## Configure the built-in runner in `config.yaml`
+
+The built-in runner is named `harnest`. When `spec.evaluation.runners` is omitted, Harnest runs it automatically. You can declare it explicitly when you want `harnest test . --evals --eval-output results.json` to emit a sibling `results.json.runners.json` (`EvalRunnerSummary`) alongside `results.json`:
 
 ```yaml config.yaml
 spec:
   evaluation:
     runners:
-      - name: regression
-        entrypoint: harnest.lib.regression:run
-        options:
-          cases: datasets/support.json
-      - name: adk
+      - name: harnest
 ```
 
-```json datasets/support.json
-[
-  {"id": "stock", "question": "How many A1 do we have?", "must_contain": "7"}
-]
+```bash
+harnest test . --evals --eval-runner harnest --eval-output results.json
 ```
 
-```bash Run it
-harnest test . --evals
-```
-
-```text .harnest/eval-results/
-run-qgymi6e5/
-  summary.json
-  regression/answers.json
-  adk/result.json
-```
-
-</CodeGroup>
-
-`spec.evaluation` is an addition to the `spec` you already have in `config.yaml`.
-
-- **`context.client`** talks to your agent. Use the same paths as for a [running agent](/harnest/runtime/serving/neutral-api). No server is started.
-- **`context.options`** is what you wrote in `config.yaml`. Do not put keys there. Read them from the environment.
-- **`context.report_dir`** is an empty folder for your report. List each file you want to keep in `artifacts`.
-- **Return** `passed`, `failed`, or `not_evaluated`. The command succeeds only if every runner passed.
-- **`outcomes`** are optional. They let an [exporter](/harnest/build/evaluations/components#send-scores-somewhere) send the individual scores on.
-
-`adk` is the name of Harnest's own evaluation, which runs your eval sets. Keep it in the list to run both, in this order. Leave it out to run only yours. You then need no `.evalset.json` files. If you have no `runners` at all, only Harnest's own evaluation runs.
-
-If a runner raises an error, its status is `error`, and the next one still runs.
-
-## Use LangSmith or another service
-
-The function can call any SDK. Give the service a function that asks your agent through `context.client`, and write the address of the report into a file:
-
-```python lib/experiment.py
-from harnest.evals import EvalRunnerContext, EvalRunnerResult
-from harnest.lib.company_service import run_experiment
-
-
-def run(context: EvalRunnerContext) -> EvalRunnerResult:
-    def ask(question: str) -> str:
-        response = context.client.post("/responses", json={"input": question})
-        return response.raise_for_status().json()["outputText"]
-
-    result = run_experiment(context.options["dataset"], ask)
-    (context.report_dir / "link.txt").write_text(result.url)
-    return EvalRunnerResult("passed" if result.passed else "failed", artifacts=("link.txt",))
-```
-
-You decide what is sent to the service. Remember that answers can contain private data.
-
-## Share it as a package
-
-To reuse a runner across multiple agents, package it in your CI or evaluation environment and point `entrypoint` to `company_evals.harnest:run`. Keep evaluation packages out of your deployed agent binary.
-
-## Good to know
-
-- Names use lowercase letters, numbers, and hyphens. Each can be used once.
-- Runners start after the unit tests have passed.
-- `--eval-output results/summary.json` puts the summary somewhere else. The reports go next to it.
-- The **Evals** page in the Playground shows only Harnest's own eval sets. Use the command for runners.
+`spec.evaluation.runners` accepts only `- name: harnest` (with no `entrypoint` or `options`). Declaring an external package runner in `config.yaml` causes `harnest test . --evals` to stop with an error directing you to `Judge` in `lifecycle/evals_improvement`.

@@ -1,98 +1,179 @@
 ---
-icon: "clock-rotate-left"
 title: "Learn from saved conversations"
 sidebarTitle: "Saved conversations"
 description: "Save real conversations, try a new score on them, and turn a failure into a test."
 ---
 
-Suppose you write a new rule today: the agent must look up an order before it makes a refund. How often did it break this rule last week? If you saved the conversations, you can find out now, without asking the agent anything again.
+Suppose you add a new business rule today—such as requiring every refund reply to include an order reference. Saved production captures let you validate that rule locally against recent turns in milliseconds before deploying it, then lock real failures into permanent offline regression cases.
 
-## Save whole conversations
+---
 
-The agent sees one reply at a time. To find the replies of one conversation again, they need a common ID. The real session ID would work, but it leads straight to a customer. Instead, Harnest can make a code from it with a secret that only you have:
+## Enable persistent capture and eval storage
 
-```python lifecycle/archive.py
-import os
+Score records in `spec.storage.evals` store only numeric scores and run references, never conversation text. To retain redacted turn captures locally for offline rule testing, configure `spec.storage.evals` in `config.yaml` and opt in to local daily JSONL capture with `HARNEST_EVAL_CAPTURE=on`:
 
-from harnest import evals
-
-
-@evals.online(
-    store="quality",
-    conversation_secret=bytes.fromhex(os.environ["CAPTURE_KEY_HEX"]),
-)
-def archive(event: evals.Event):
-    return evals.capture(
-        reason="review",
-        conversation_id=event.conversation_id,
-        tool_calls=event.tool_calls,
-    )
+```yaml config.yaml
+spec:
+  storage:
+    sessions:
+      kind: sqlite
+    evals:
+      kind: sqlite
 ```
 
-Make the secret once with `openssl rand -hex 32` and use it on all servers. Harnest also reads this file when it compiles, so set the variable there too. Any valid value will do for compiling. If you change it, old and new replies no longer belong together.
+```bash
+export HARNEST_EVAL_CAPTURE=on
+export HARNEST_EVAL_CAPTURE_SAMPLE_RATE=0.25
+harnest serve .
+```
 
-This saves the names of the tools and whether they failed. It does not save what was said. To keep the text as well, [decide which text](/harnest/build/evaluations/production-capture#save-the-text-of-a-conversation) first.
+Harnest writes redacted `CaptureRecord` JSON lines to `.harnest/eval_captures/captures-YYYY-MM-DD.jsonl` (grouped by `session_id`). Failures are always captured when `HARNEST_EVAL_CAPTURE=on` is active, and `.gitignore` keeps `.harnest/` out of version control.
 
 <Warning>
-  Ask whether you may keep the data. A flag in the request, such as `save_for_review`, is not proof that the user agreed, because whoever sends the request can set it.
+  Confirm you have legal and privacy authorization before enabling conversation capture. Automatic redaction strips common credentials and emails, but domain-specific personal data still requires review before saving or replaying captures.
 </Warning>
 
-You have to save each reply when it happens. You cannot go back later for the earlier ones.
+---
 
-## Try a new score
+## Try a new rule on saved captures
 
-This script checks the rule on one saved conversation. Run it from the agent's folder, with the same environment variables:
+Load one day's `.harnest/eval_captures/captures-YYYY-MM-DD.jsonl` file and run your candidate scoring function locally. This tests the rule in milliseconds without modifying stored records or calling an LLM:
 
-```python review.py
-import asyncio
+<CodeGroup dropdown>
 
-from harnest.evals import Event, Metric, SQLiteEvalStore, evaluate_capture
+```go review.go icon="golang"
+package main
 
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+)
 
-def lookup_before_refund(event: Event) -> float | None:
-    """1 if the agent looked up the order first, 0 if it did not."""
-    names = [call.name for call in event.tool_calls]
-    if "refund_order" not in names:
-        return None
-    return float("lookup_order" in names[:names.index("refund_order")])
+type captureLine struct {
+	ID         string         `json:"id"`
+	SessionID  string         `json:"session_id"`
+	ResponseID string         `json:"response_id"`
+	Outcome    string         `json:"outcome"`
+	Fields     map[string]any `json:"fields"`
+}
 
+// mentionsOrderRef scores 1 when a refund reply cites an order ID prefix, or 0 otherwise.
+func mentionsOrderRef(answer string) float64 {
+	lower := strings.ToLower(answer)
+	// Ignore replies that are not about refunds.
+	if !strings.Contains(lower, "refund") {
+		return 1.0
+	}
+	if strings.Contains(answer, "ORD-") {
+		return 1.0
+	}
+	return 0.0
+}
 
-async def main() -> None:
-    rule = Metric("lookup_first", lookup_before_refund, version="1", threshold=1)
-    store = SQLiteEvalStore("/var/lib/support/quality.db", namespace="support-prod")
-    await store.start()
-    try:
-        seen = set()
-        for record in await store.list(limit=100):
-            group = record.conversation_id
-            if group is None or group in seen:
-                continue
-            seen.add(group)
-            for turn in await store.conversation(group, limit=100):
-                for score in await evaluate_capture(turn, metrics=[rule]):
-                    print(group[:8], score.metric, score.status, score.score)
-    finally:
-        await store.close()
+// main reads one day's JSONL captures and prints candidate scores grouped by session.
+func main() {
+	f, err := os.Open(".harnest/eval_captures/captures-2026-12-28.jsonl")
+	if err != nil {
+		panic(err)
+	}
+	defer f.Close()
 
-
-asyncio.run(main())
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		var rec captureLine
+		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
+			panic(err)
+		}
+		text, _ := rec.Fields["output_text"].(string)
+		score := mentionsOrderRef(text)
+		fmt.Printf("session=%s response=%s outcome=%s score=%.2f\n", rec.SessionID, rec.ResponseID, rec.Outcome, score)
+	}
+}
 ```
 
-The path and the `namespace` must be the same as in your [store](/harnest/build/evaluations/online-evaluation#choose-a-store). `evaluate_capture` only returns the scores. It does not change what is saved.
+```python review.py icon="python"
+import json
+from pathlib import Path
 
-If the rule works, add it to your [online evaluation](/harnest/build/evaluations/online-evaluation#choose-what-to-check), so that new replies are checked too.
 
-Tool *arguments* are not saved. The rule can see that an order was looked up, but not which one.
+def mentions_order_ref(answer: str) -> float:
+    """Score 1 when a refund reply cites an ORD- reference, or 0 otherwise."""
+    # Ignore replies that do not discuss refunds.
+    if "refund" not in answer.lower():
+        return 1.0
+    return 1.0 if "ORD-" in answer else 0.0
 
-To try a [judge](/harnest/build/evaluations/online-evaluation/judges-and-results), you need the saved text. Pass `project`, `store`, and `max_calls_per_day` to `evaluate_capture` as well.
+
+def main() -> None:
+    """Read one day's JSONL captures and evaluate the candidate rule locally."""
+    path = Path(".harnest/eval_captures/captures-2026-12-28.jsonl")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        text = str((rec.get("fields") or {}).get("output_text") or "")
+        score = mentions_order_ref(text)
+        print(f"session={rec.get('session_id')} response={rec.get('response_id')} outcome={rec.get('outcome')} score={score:.2f}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+```ts review.ts icon="js"
+import { readFileSync } from "node:fs";
+
+interface CaptureLine {
+  id: string;
+  session_id?: string;
+  response_id: string;
+  outcome: string;
+  fields?: Record<string, unknown>;
+}
+
+/** Score 1 when a refund reply cites an ORD- reference, or 0 otherwise. */
+function mentionsOrderRef(answer: string): number {
+  // Ignore replies that do not discuss refunds.
+  if (!answer.toLowerCase().includes("refund")) return 1;
+  return answer.includes("ORD-") ? 1 : 0;
+}
+
+const lines = readFileSync(".harnest/eval_captures/captures-2026-12-28.jsonl", "utf8")
+  .split("\n")
+  .filter((line) => line.trim().length > 0);
+
+for (const line of lines) {
+  const rec = JSON.parse(line) as CaptureLine;
+  const text = String(rec.fields?.output_text ?? "");
+  const score = mentionsOrderRef(text);
+  console.log(`session=${rec.session_id ?? ""} response=${rec.response_id} outcome=${rec.outcome} score=${score.toFixed(2)}`);
+}
+```
+
+</CodeGroup>
+
+Once the rule behaves as expected on saved records, move the helper function into `lib/` and call it from `Judge` in `lifecycle/evals_improvement.{go,py,ts}` so it scores both future live replies and `harnest test . --evals`. See [Write your own score](/harnest/build/evaluations/custom-metrics).
+
+---
 
 ## Build a regression case
 
-When a real conversation goes wrong, make it a test. In the Playground, open the result under **Evals → Online** and click **Draft regression case**. Then:
+When online evaluation or a saved capture surfaces a real failure, lock in a permanent offline regression test:
 
-1. Replace names, numbers, and everything else that belongs to a real person.
-2. Write down what the agent *should* have done. Do not copy what it did.
-3. Save it in `tests/evals/`, and [run it](/harnest/build/evaluations/run-and-inspect-results). It should fail.
-4. Fix the agent until it passes.
-
-You can also [write the case by hand](/harnest/build/evaluations/eval-sets-and-configuration). Point the tools at test data first, because the test calls them for real.
+<Steps>
+  <Step title="Anonymize the transcript">
+    Remove all real customer names, email addresses, tokens, and production order IDs. Replace them with synthetic test fixtures (such as `ORD-100`).
+  </Step>
+  <Step title="Write the expected behavior">
+    Add a new case under `tests/evals/` (or save a clean reproducer from the Playground with **Save as eval**). Write the tool calls (`intermediateData.toolUses`) and `finalResponse` the agent *should* produce—not the broken output it produced in production.
+  </Step>
+  <Step title="Confirm the regression fails first">
+    Run `harnest test . --evals` against staging/test tool endpoints and confirm the new case fails for the expected reason.
+  </Step>
+  <Step title="Fix the agent and re-run">
+    Update your instructions, tools, or lifecycle hooks until `harnest test . --evals` passes cleanly, then commit the `.evalset.json` file alongside the fix.
+  </Step>
+</Steps>

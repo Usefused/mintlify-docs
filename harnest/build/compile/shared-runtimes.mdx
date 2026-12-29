@@ -1,37 +1,85 @@
 ---
-icon: "layer-group"
 title: "Native IR bundles and shared hosting"
 sidebarTitle: "IR bundles"
 description: "Ship multiple agents cleanly using native IR bundles and --format executable builds."
 ---
 
-Every Harnest agent compiles with the pure-Go compiler into either a standalone native executable (`--format executable`) or a compact native IR bundle. Choose the format that matches how you run services.
+Every Harnest agent compiles with the pure-Go compiler into either a standalone native executable (`--format executable`) or a compact native IR bundle. Use executables when each agent deploys independently, and use IR bundles when one host service loads and runs multiple compiled agents.
 
-| Deployment pattern | Recommended format | Why |
-|---|---|---|
-| One agent per container or server | `--format executable` | Zero runtime dependencies beyond your secrets and databases |
-| Many agents managed by one Go host | Native IR bundle or [embedded agents](/harnest/build/embedded-agents) | Small per-agent artifacts loaded by one shared Go runtime binary |
-| Sidecar / desktop host process | `--format executable --watch-stdin` | Exits automatically when the parent process closes stdin |
+---
 
 ## Standalone native executable
 
-```bash
+Build and start an isolated single-binary server with your environment-specific `server.yaml`:
+
+```bash title="Build and run a standalone executable"
 harnest compile ./support --output ./dist/support --format executable
-./dist/support serve --server-config ./server.yaml
+./dist/support --server-config ./server.yaml serve
 ```
 
-The executable is a single native binary containing the Harnest turn-loop runtime, your compiled agent graph, instructions, skills, and Go/WASM units. You do not need to manage separate runtime archives or shared virtual environments.
+Pass launcher flags (`--server-config` and `--watch-stdin`) before `serve` or `run`. The executable is a single native binary containing the Harnest turn-loop runtime, your compiled agent graph, instructions, skills, and Go/WASM units. You do not need to manage separate runtime archives or shared virtual environments.
+
+---
 
 ## Native IR bundles
 
-When you omit `--format executable`, `harnest compile` writes a native bundle directory containing the compiled agent IR, metadata, and unit manifests:
+When you omit `--format executable`, `harnest compile` writes a native bundle directory containing `agent-ir.json`, metadata, and unit manifests:
 
-```bash
+```bash title="Compile multiple agents into IR bundles"
 harnest compile ./sales --output ./dist/sales-bundle
 harnest compile ./support --output ./dist/support-bundle
 ```
 
-Bundles are small, deterministic, and easy to diff or archive per release. Because Go builds binaries fast and self-contained, most production teams deploy `--format executable` for independent scaling and isolate each agent's credentials, server config, and rollout lifecycle.
+Bundles are small, deterministic, and easy to diff or archive per release. Load compiled bundle directories directly inside a Go, Python, or TypeScript host service:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang"
+// Open a compiled bundle directory inside your Go host service.
+rt, err := embedded.StartBundle(ctx, "./dist/support-bundle", embedded.Options{Name: "support"})
+if err != nil {
+	return err
+}
+defer rt.Close()
+```
+
+```python Python icon="python"
+# Open a compiled bundle directory inside your Python host service.
+from harnest.sdk import Runtime
+
+async with Runtime.from_bundle("./dist/support-bundle") as rt:
+    res = await rt.run("Check order A-100", session_id="sess-1")
+```
+
+```ts TypeScript icon="js"
+// Open a compiled bundle directory inside your TypeScript host service.
+import { Runtime } from "@harnest/sdk";
+
+const rt = Runtime.fromBundle("./dist/support-bundle");
+await rt.start();
+try {
+  const res = await rt.run("Check order A-100", { sessionId: "sess-1" });
+  console.log(res.status, res.text);
+} finally {
+  await rt.close();
+}
+```
+
+</CodeGroup>
+
+Because Go builds binaries fast and self-contained, most production teams deploy `--format executable` for independent scaling and isolate each agent's credentials, server config, and rollout lifecycle.
+
+### Choose a deployment format
+
+Match the build artifact to your deployment architecture:
+
+| Deployment pattern | Recommended format | Why |
+| --- | --- | --- |
+| One agent per container or server | `--format executable` | Zero runtime dependencies beyond your secrets and databases |
+| Many agents managed by one host service | Native IR bundle or [embedded agents](/harnest/build/embedded-agents) | Small per-agent artifacts loaded via `embedded.StartBundle` (Go), `Runtime.from_bundle` (Python), or `Runtime.fromBundle` (TypeScript) |
+| Sidecar / desktop host process | `--format executable` launched with `--watch-stdin` | Exits automatically when the parent process closes stdin (`./dist/support --watch-stdin serve`) |
+
+---
 
 ## Polyglot unit runtimes on the host
 
@@ -42,17 +90,22 @@ If an agent includes non-Go folder units, make sure the matching host runtime is
 - **Python units**: executed via host Python 3.13+ using the stdlib-only `harnest.sdk` package (no virtualenvs or pip installs).
 - **TypeScript / JavaScript units**: executed via Node.js.
 
+---
+
 ## Operational tips
 
-- Commit `harnest.lock` so every build produces reproducible output.
-- Pass environment-specific ports, CORS rules, and limits via `--server-config` instead of rebuilding the binary for each environment.
-- Use `--watch-stdin` when launching an executable as a child process from another app so orphaned servers cannot linger after the parent exits.
+- Pass environment-specific ports, CORS rules, and limits via `--server-config` before `serve` or `run` (for example, `./dist/support --server-config ./server.yaml serve`) instead of rebuilding the binary for each environment.
+- Pass `--watch-stdin` before `serve` or `run` (or set `HARNEST_WATCH_STDIN=1`) when launching an executable as a child process from another app so orphaned servers cannot linger after the parent exits.
+
+---
+
+## Next steps
 
 <CardGroup cols={2}>
   <Card title="Compile and package" icon="box-archive" href="/harnest/build/compile">
-    Full list of compile flags and CLI mode options.
+    Full list of compile flags, launcher flags, and CLI mode options.
   </Card>
   <Card title="Embedded agents" icon="cube" href="/harnest/build/embedded-agents">
-    Compile and run Harnest agents inside your own Go service.
+    Run Harnest agents or compiled bundles directly inside your Go, Python, or TypeScript service.
   </Card>
 </CardGroup>

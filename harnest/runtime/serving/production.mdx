@@ -1,5 +1,4 @@
 ---
-icon: "rocket"
 title: "Go to production"
 sidebarTitle: "Go to production"
 description: "What to set up before real users talk to your agent."
@@ -7,11 +6,15 @@ description: "What to set up before real users talk to your agent."
 
 On your laptop, there is one user, a restart does not matter, and only localhost can reach the port. None of that holds in production. Follow these steps before opening your agent to real users.
 
+---
+
 ## 1. Know who is asking
 
-Without authentication, everyone who reaches the server shares a single anonymous user with shared conversations and memories. Register `OnAuthenticate` in Go (or `lifecycle.authenticate` in a unit hook synced via `harnest units sync`):
+Without per-user authentication, callers can share one principal and access the conversations owned by that principal. Register an `authenticate` hook in `lifecycle/` (`harnest.Lifecycle.OnAuthenticate` in Go, `@lifecycle.authenticate` in Python, or `lifecycle.authenticate` in TypeScript):
 
-```go lifecycle/auth.go
+<CodeGroup dropdown>
+
+```go lifecycle/auth.go icon="golang"
 package lifecycle
 
 import (
@@ -22,14 +25,17 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-func RegisterAuth(reg *harnest.Registry) {
-	reg.OnAuthenticate(func(ctx context.Context, req harnest.AuthRequest) (*harnest.AuthPrincipal, error) {
+// init registers bearer-token authentication for every protected HTTP request.
+func init() {
+	harnest.Lifecycle.OnAuthenticate(func(ctx context.Context, req harnest.AuthRequest) (*harnest.AuthPrincipal, error) {
 		raw := strings.TrimPrefix(req.Header("authorization"), "Bearer ")
+		// Reject requests without a bearer token before invoking verifyJWT.
 		if raw == "" {
 			return nil, errors.New("missing bearer token")
 		}
 		// Replace verifyJWT with your identity provider's verification logic.
 		sub, role, err := verifyJWT(ctx, raw)
+		// Propagate token verification failures as HTTP 401 Unauthorized.
 		if err != nil {
 			return nil, err
 		}
@@ -41,23 +47,84 @@ func RegisterAuth(reg *harnest.Registry) {
 }
 ```
 
+```python lifecycle/auth.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
+
+
+@lifecycle.authenticate
+async def authenticate_request(ctx: UnitContext, request: dict) -> dict:
+    """Verify the incoming bearer token and return the caller principal."""
+    headers = request.get("headers") or {}
+    auth_header = str(headers.get("authorization") or "")
+    token = auth_header.removeprefix("Bearer ").strip()
+    # Reject requests that omit a Bearer token.
+    if not token:
+        return {"status_code": 401, "error": "missing bearer token"}
+    # Replace verify_jwt with your identity provider's verification logic.
+    sub, role = await verify_jwt(token)
+    return {
+        "principal": {
+            "user_id": sub,
+            "claims": {"role": role},
+        }
+    }
+```
+
+```ts lifecycle/auth.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.authenticate({
+  description: "Verify the incoming bearer token and attach caller claims.",
+  /** Authenticate protected HTTP requests from the Authorization header. */
+  async run(_ctx, request) {
+    const headers = (request.headers as Record<string, string> | undefined) ?? {};
+    const authHeader = headers.authorization ?? headers.Authorization ?? "";
+    const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+    // Reject requests that omit a Bearer token.
+    if (!token) {
+      return { status_code: 401, error: "missing bearer token" };
+    }
+    // Replace verifyJWT with your identity provider's verification logic.
+    const { sub, role } = await verifyJWT(token);
+    return {
+      principal: {
+        user_id: sub,
+        claims: { role },
+      },
+    };
+  },
+});
+```
+
+</CodeGroup>
+
 See [authentication and credentials](/harnest/runtime/authentication-and-credentials). To restrict which tools each user can call, also configure [Agent Runtime Principals](/harnest/runtime/agent-runtime-principals).
+
+---
 
 ## 2. Persist conversations and work in progress
 
-Use built-in SQLite for a single server, or wire an opt-in Go store module (`sdk/go/stores/postgres` or `sdk/go/stores/redis`) plus a `DurabilityStore` for multi-replica deployments. See [memory and storage](/harnest/runtime/checkpoints-and-storage).
+Configure persistent storage for the records you need to keep. For a multi-replica deployment, use shared backends for the stores those replicas use. [Memory and storage](/harnest/runtime/checkpoints-and-storage#configure-persistent-storage)
+
+---
 
 ## 3. Require approvals for irreversible actions
 
 Review every tool that charges money, deletes records, or sends external messages. Add [human approvals](/harnest/build/human-in-the-loop) anywhere a mistaken tool call would be costly.
 
+---
+
 ## 4. Configure limits and network binding
 
 [Configure the server](/harnest/runtime/serving/server-configuration): bind host, port, `allowRemote`, request timeout, concurrency cap, and payload size limit.
 
+---
+
 ## 5. Enable observability and evaluations
 
 Export [traces and logs](/harnest/runtime/telemetry) over OTLP to your observability backend. Run your [evaluations](/harnest/build/evaluations) before each release.
+
+---
 
 ## 6. Compile and run the native binary
 
@@ -72,12 +139,14 @@ harnest compile . --output ./dist/agent --format executable
 ```bash Start
 export DATABASE_URL=postgresql://...
 export OPENAI_API_KEY=...
-./dist/agent serve --server-config ./server.yaml
+./dist/agent --server-config ./server.yaml serve
 ```
 
 </CodeGroup>
 
-Pass secrets via environment variables or your platform secret manager—never bake them into the binary. For embedded child-process deployments, launch with `--watch-stdin` (or `HARNEST_WATCH_STDIN=1`) so the agent shuts down cleanly if its parent process exits.
+Pass launcher flags (`--server-config`, `--watch-stdin`) before the `serve` or `run` subcommand. Pass secrets via environment variables or your platform secret manager—never bake them into the binary. For embedded child-process deployments, launch with `--watch-stdin` (or `HARNEST_WATCH_STDIN=1`) so the agent shuts down cleanly if its parent process exits.
+
+---
 
 ## What your platform provides
 
@@ -85,6 +154,8 @@ Pass secrets via environment variables or your platform secret manager—never b
 - **Process supervision and restarts**, monitoring `GET /healthz`.
 - **Horizontal scaling** across replicas sharing the same persistent store.
 - **Database backups and retention.**
+
+---
 
 ## Where to run it
 

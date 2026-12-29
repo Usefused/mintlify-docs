@@ -1,40 +1,24 @@
 ---
-icon: "sitemap"
 title: "SubAgents"
 sidebarTitle: "Overview"
 description: "Split a big job between specialist agents."
 ---
 
-One agent with twenty tools and a long prompt often does several things badly. A SubAgent is a second agent with its own instructions, tools, and model. The main agent hands over part of the job and uses the answer.
+Split complex agents into focused specialists when different parts of the job need separate instructions, a different model, or isolated access to sensitive tools. Each SubAgent runs with its own prompt, tools, and model while returning results to the parent agent.
 
-Use SubAgents when parts of the work need different instructions, when a part should use a cheaper or stronger model, or when only one part should have access to sensitive tools.
+---
 
 ## Add a specialist
 
-Create a file in `subagents/`. The file, the variable, and the agent all have the same name.
+### Zero-code folder specialist
+
+The fastest way to add a specialist is to create a folder under `subagents/` with an `instructions.md` file (or run `harnest add subagent billing`). Harnest discovers the folder automatically and attaches it to the root agent:
 
 <CodeGroup>
 
-```python subagents/billing.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-billing = Agent(
-    name="billing",
-    model=LiteLLMModel.from_openai_environment(),
-    description="Answers questions about invoices, charges, and refunds.",
-    instruction="You handle billing questions. Always state the currency.",
-)
-```
-
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-)
+```markdown subagents/billing/instructions.md
+You handle billing questions about invoices, charges, and refunds.
+Always state the amount and currency clearly.
 ```
 
 ```markdown instructions.md
@@ -44,62 +28,190 @@ Send questions about money to the billing agent.
 Answer everything else yourself.
 ```
 
-```python LangGraph: agent.py
-from harnest.graph import START, Edge, Event, Graph
+</CodeGroup>
 
-def choose(request: str) -> Event:
-    money = any(word in request.lower() for word in ("invoice", "refund", "charge"))
-    return Event(output=request, route="billing" if money else "general")
+### Code-first model delegation
 
-def general(request: str) -> Event:
-    return Event(message="Thanks! A colleague will help you with that.")
+When you want programmatic control over descriptions, models, or routing (or an embedded app without `subagents/` folders), declare SubAgents in `agent.go`, `agent.py`, or `agent.ts`—optionally pointing `InstructionFile` / `instruction_file` / `instructionFile` at `subagents/<name>/instructions.md`:
 
-root_agent = Graph(
-    name="support",
-    nodes={"choose": choose, "billing": "billing", "general": general},
-    edges=(
-        Edge(START, "choose"),
-        Edge("choose", "billing", route="billing"),
-        Edge("choose", "general", route="general"),
-    ),
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// billing handles invoice, charge, and refund requests using its own prompt.
+var billing = harnest.NewAgent(harnest.AgentConfig{
+	Name:            "billing",
+	Model:           harnest.FromOpenAIEnvironment(),
+	Description:     "Answers questions about invoices, charges, and refunds.",
+	InstructionFile: "subagents/billing/instructions.md",
+})
+
+// RootAgent delegates billing questions to the billing SubAgent based on its description.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:        "support",
+	Model:       harnest.FromOpenAIEnvironment(),
+	Instruction: "Send questions about money to the billing agent. Answer everything else yourself.",
+	Subagents:   []*harnest.Agent{billing},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent
+
+billing = Agent(
+    "billing",
+    description="Answers questions about invoices, charges, and refunds.",
+    instruction_file="subagents/billing/instructions.md",
 )
+
+root_agent = Agent(
+    "support",
+    instructions="Send questions about money to the billing agent. Answer everything else yourself.",
+    subagents=[billing],
+)
+```
+
+```ts agent.ts icon="js"
+import { agent } from "@harnest/sdk";
+
+const billing = agent({
+  name: "billing",
+  description: "Answers questions about invoices, charges, and refunds.",
+  instructionFile: "subagents/billing/instructions.md",
+});
+
+export default agent({
+  name: "support",
+  instructions: "Send questions about money to the billing agent. Answer everything else yourself.",
+  subagents: [billing],
+});
 ```
 
 </CodeGroup>
 
-On ADK, the main agent chooses a SubAgent by reading its `description`, so say clearly what it is for.
+With model-led delegation, the main agent chooses a SubAgent by reading its `description`, so state clearly what the specialist handles.
 
-On LangGraph, a model-led agent cannot pick up the `subagents/` folder, and compiling fails with an error that says so. Use a [graph](/harnest/build/agents/graphs) to connect them, as in the last tab. The graph works on both frameworks. See [framework behavior](/harnest/build/subagents/framework-behavior).
+### Deterministic graph routing
+
+When you want fixed routing rules instead of model-led delegation, keep your specialists in `subagents/billing/` and `subagents/general/` and wire them by name inside a [graph](/harnest/build/agents/graphs) in your root `agent.go`, `agent.py`, or `agent.ts`:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+var classifier = harnest.NewAgent(harnest.AgentConfig{
+	Name:        "support",
+	Model:       harnest.FromOpenAIEnvironment(),
+	Instruction: "Respond with route 'billing' for invoice, charge, or refund questions, or 'general' otherwise.",
+})
+
+// RootAgent routes requests deterministically to subagents/billing and subagents/general.
+var RootAgent = harnest.NewGraph(harnest.GraphConfig{
+	Name: "support",
+	Nodes: map[string]any{
+		"classify": classifier,
+		"billing":  "billing", // references subagents/billing/
+		"general":  "general", // references subagents/general/
+	},
+	Edges: []harnest.GraphEdge{
+		harnest.Edge(harnest.START, "classify"),
+		harnest.Edge("classify", "billing", "billing"),
+		harnest.Edge("classify", "general", "general"),
+		harnest.Edge("billing", harnest.END),
+		harnest.Edge("general", harnest.END),
+	},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, END, Graph, START
+
+classifier = Agent(
+    "support",
+    instructions="Respond with route 'billing' for invoice, charge, or refund questions, or 'general' otherwise.",
+)
+
+root_agent = (
+    Graph("support")
+    .add_agent("classify", classifier)
+    .add_agent("billing", "billing")  # references subagents/billing/
+    .add_agent("general", "general")  # references subagents/general/
+    .add_edge(START, "classify")
+    .add_edge("classify", "billing", route="billing")
+    .add_edge("classify", "general", route="general")
+    .add_edge("billing", END)
+    .add_edge("general", END)
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, END, graph, START } from "@harnest/sdk";
+
+const classifier = agent({
+  name: "support",
+  instructions: "Respond with route 'billing' for invoice, charge, or refund questions, or 'general' otherwise.",
+});
+
+export default graph({ name: "support" })
+  .addAgent("classify", classifier)
+  .addAgent("billing", "billing")  // references subagents/billing/
+  .addAgent("general", "general")  // references subagents/general/
+  .addEdge(START, "classify")
+  .addEdge("classify", "billing", "billing")
+  .addEdge("classify", "general", "general")
+  .addEdge("billing", END)
+  .addEdge("general", END);
+```
+
+</CodeGroup>
+
+---
 
 ## Choose a kind
 
+Start with a folder under `subagents/` when a specialist needs its own tools, or declare it inline when it only needs a prompt and a model.
+
+<Accordion title="Compare all five SubAgent kinds">
+
 | Kind | Use it when |
 |---|---|
-| [Flat file](/harnest/build/subagents/flat-subagents) | The specialist only needs instructions and a model |
+| [Inline or single-file](/harnest/build/subagents/flat-subagents) | The specialist only needs instructions and a model |
 | [Folder](/harnest/build/subagents/folder-subagents) | The specialist needs its own tools, skills, or MCP servers |
-| [Runtime](/harnest/build/subagents/runtime-subagents) | Your code decides the instructions or tools during a request |
-| [Graph node](/harnest/build/agents/graphs) | You want to fix the order in which agents run |
-| [Remote agent](/harnest/runtime/a2a/client) | The specialist runs on another server |
+| [Runtime delegation](/harnest/build/subagents/runtime-subagents) | Your tool or hook code decides when to run a declared specialist during a turn |
+| [Graph node](/harnest/build/agents/graphs) | You want fixed routing rules and execution order |
+| [Remote agent](/harnest/runtime/a2a/client) | The specialist runs on another server over A2A |
+
+</Accordion>
+
+---
 
 ## Nothing is shared by accident
 
-A SubAgent does not get the tools of its parent, and the parent does not get the tools of its SubAgent. Each agent has exactly what you give it. This lets you keep a payment tool inside the billing agent, where the main agent cannot reach it.
+A SubAgent does not inherit the tools of its parent, and the parent does not gain the tools of its SubAgent. Each agent has only what you attach to it, letting you keep sensitive payment or refund tools isolated inside one specialist.
 
-The user, the session, and your [lifecycle hooks](/harnest/runtime/lifecycle) are shared. A rule you add with `@lifecycle.tool.before` also covers SubAgents.
+The authenticated user, session, and your [lifecycle hooks](/harnest/runtime/lifecycle) are shared. A rule added with `harnest.Lifecycle.BeforeTool` (Go), `@lifecycle.before_tool` (Python), or `lifecycle.beforeTool` (TypeScript) covers SubAgents automatically.
+
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Flat SubAgents" icon="file" href="/harnest/build/subagents/flat-subagents">
-    One file per specialist.
+  <Card title="Single-file SubAgents" icon="file" href="/harnest/build/subagents/flat-subagents">
+    Declare lightweight specialists inline or in a single file.
   </Card>
-  <Card title="Folder SubAgents" icon="folder" href="/harnest/build/subagents/folder-subagents">
-    Give a specialist its own tools and skills.
+  <Card title="SubAgents with tools" icon="folder" href="/harnest/build/subagents/folder-subagents">
+    Give a specialist its own tools, skills, and MCP servers.
   </Card>
-  <Card title="Runtime SubAgents" icon="bolt" href="/harnest/build/subagents/runtime-subagents">
-    Start one from inside a tool.
+  <Card title="Start one from code" icon="bolt" href="/harnest/build/subagents/runtime-subagents">
+    Invoke a declared specialist imperatively from inside a tool.
   </Card>
-  <Card title="Framework behavior" icon="code-branch" href="/harnest/build/subagents/framework-behavior">
-    What differs between ADK and LangGraph.
+  <Card title="Routing behavior" icon="code-branch" href="/harnest/build/subagents/framework-behavior">
+    Choose between model-led delegation and deterministic graph routing.
   </Card>
 </CardGroup>

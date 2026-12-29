@@ -1,20 +1,23 @@
 ---
-icon: "plug"
 title: "Extend Harnest with plugins and external frameworks"
 sidebarTitle: "Framework extensions"
 description: "Reuse Harnest extensions across projects or govern existing ADK and LangGraph applications."
 ---
 
-In Harnest's native Go runtime, reusable hooks, tools, MCP servers, and SubAgents are packaged as **Harnest Extensions** using `harnest.NewExtension`. They run uniformly across every native agent without tying your business rules to a third-party Python framework.
+In Harnest's native runtime, reusable hooks, tools, MCP servers, and SubAgents are packaged as **Harnest Extensions** under `extensions/<name>/`. Each extension pairs an `extension.yaml` manifest with a Go (`extension.go`), Python (`extension.py`), or TypeScript (`extension.ts`) entrypoint so business rules stay shareable across teams and languages.
 
-If you operate an external **Google ADK** or **LangGraph** application, attach Harnest governance directly inside your app with `harnest.adk.govern` or `harnest.langgraph.govern`.
+If you operate an external **Google ADK** or **LangGraph** application, attach a company Pack directly inside your app with `from harnest.sdk import govern`.
+
+---
 
 ## Package reusable logic in a Harnest Extension
 
-Use `harnest.NewExtension` in Go to bundle tools, MCP servers, SubAgents, and lifecycle hooks into one shareable module:
+Create an extension entrypoint in Go, Python, or TypeScript alongside `extensions/<name>/extension.yaml`:
 
-```go extensions/audit/extension.go
-package audit
+<CodeGroup dropdown>
+
+```go extensions/audit/extension.go icon="golang"
+package extension
 
 import (
 	"context"
@@ -23,28 +26,69 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-func Extension() *harnest.Extension {
-	return harnest.NewExtension("audit", "1.0.0").
-		ContributeLifecycle(func(reg *harnest.Registry) {
-			reg.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
-				log.Printf("tool.started agent=%s tool=%s", tc.AgentName, tc.ToolName)
-				return nil
-			})
-		}, "lifecycle.tool")
+// Extension packages the reusable audit tool hook for installation in any agent.
+var Extension = harnest.NewExtension("audit", "1.0.0").
+	ContributeLifecycle(func(reg *harnest.Registry) {
+		reg.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+			log.Printf("tool.started agent=%s tool=%s", tc.AgentName, tc.ToolName)
+			return nil
+		})
+	}, "lifecycle.tool")
+
+// init registers the audit extension with the process-wide Harnest registry on import.
+func init() {
+	harnest.RegisterExtension(Extension)
 }
 ```
 
-Register the extension on your app registry with `harnest.RegisterExtension(audit.Extension())`. Calling `ContributeTools`, `ContributeMCP`, `ContributeSubagents`, or `ContributeLifecycle` automatically records the extension's capability tokens.
+```python extensions/audit/extension.py icon="python"
+"""Defines the audit extension for a Harnest agent."""
+
+
+class AuditExtension:
+    """Identify the extension whose tools and lifecycle modules are declared in extension.yaml."""
+
+    name = "audit"
+
+
+extension = AuditExtension()
+```
+
+```ts extensions/audit/extension.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+export const extension = { name: "audit" } as const;
+
+lifecycle.beforeTool({
+  description: "Log tool invocations before execution.",
+  /** Record each tool start event on the extension worker stream. */
+  async run(ctx, request) {
+    const payload = (request.payload as Record<string, unknown> | undefined) ?? {};
+    ctx.log("info", `tool.started agent=${ctx.agentName} tool=${String(payload.tool ?? "")}`);
+    return {};
+  },
+});
+```
+
+</CodeGroup>
+
+- In **Go**, `extension.go` registers the extension in `init()` via `harnest.RegisterExtension(Extension)`. Calling `ContributeTools`, `ContributeMCP`, `ContributeSubagents`, or `ContributeLifecycle` records the matching capability tokens automatically.
+- In **Python**, `extension.yaml` points to `entrypoint: extension:extension` and declares any contributed `tools/`, `skills/`, `mcp/`, `subagents/`, or `lifecycle/` folders under `contributes:`.
+- In **TypeScript**, `extension.yaml` points to `entrypoint: extension.ts`. Harnest bundles `extension.ts` with the application worker so any `lifecycle.*` registrations run on import, alongside any folders declared under `contributes:`.
+
+---
 
 ## Govern external ADK and LangGraph apps
 
-For existing Python apps built with Google ADK or LangGraph, read [ADK and LangGraph](/harnest/runtime/adk-and-langgraph) to add in-app Harnest governance (`harnest.adk.govern` and `harnest.langgraph.govern`) while keeping your existing framework runtime and checkpointer.
+For existing Python apps built with Google ADK or LangGraph, read [ADK and LangGraph](/harnest/runtime/adk-and-langgraph) to add in-app governance with `from harnest.sdk import govern` while keeping your existing framework runtime and checkpointer.
+
+---
 
 ## Choose the right extension mechanism
 
 | Goal | Use |
 |---|---|
-| Enforce rules in a native Harnest agent | [Lifecycle hooks](/harnest/runtime/lifecycle/invocation-hooks) (`lifecycle/*.go` or `hooks/` units) |
-| Share tools, MCP servers, and hooks across teams | `harnest.NewExtension` ([Extensions](/harnest/build/extensions)) |
-| Govern an existing ADK or LangGraph app | [`harnest.adk.govern` / `harnest.langgraph.govern`](/harnest/runtime/adk-and-langgraph) |
-| Add framework-native Python plugin adapters | [Framework plugins](/harnest/runtime/framework-plugins) |
+| Enforce rules in a native Harnest agent | [Lifecycle hooks](/harnest/runtime/lifecycle/invocation-hooks) (`lifecycle/` files in Go, Python, or TypeScript) |
+| Share tools, MCP servers, and hooks across teams | [Harnest Extensions](/harnest/build/extensions) (`extensions/<name>/`) |
+| Govern an existing ADK or LangGraph app | [`from harnest.sdk import govern`](/harnest/runtime/adk-and-langgraph) |
+| Govern a custom Python agent loop with a Pack | [Custom Python apps (`GovernanceCore`)](/harnest/runtime/framework-plugins) |

@@ -1,42 +1,45 @@
 ---
-icon: "list-ol"
 title: "Write an eval set"
 sidebarTitle: "Write an eval set"
 description: "Write down what users ask and what a good agent does, so that Harnest can check it before each release."
 ---
 
-An eval set is a file with questions and the behavior you expect. You keep it in the project, next to the code. When you change a prompt or switch models, it shows what got better and what broke.
+An eval set is a JSON file containing user prompts and the tool calls or responses you expect. Keep eval sets in `tests/evals/` next to your agent code. Whenever you adjust instructions, tools, or models, running the eval sets shows what improved and what regressed.
 
-Start small. Five cases that cover what users really ask are worth more than fifty that you made up.
+Start small. Five realistic cases based on actual user questions catch more bugs than fifty synthetic ones.
 
-## Create one
+---
+
+## Create an eval set
 
 <Tabs>
-  <Tab title="From a conversation">
-    This is the easiest way, because you start from a real answer.
+  <Tab title="From the Playground">
+    Starting from a real reply avoids hand-writing JSON from scratch:
 
     1. Run `harnest serve .` and open the Playground.
-    2. Ask a question and check that the answer is good.
-    3. Click **Save as eval** under the answer, and choose or name a set.
-    4. Correct the expected answer if needed, and click **Save eval**.
+    2. Send a message and confirm the response and tool calls look right.
+    3. Click **Save as eval** under the reply and pick or name a set.
+    4. Edit the expected answer if needed, then click **Save eval**.
 
-    The case is written to `tests/evals/`.
+    Harnest writes the file under `tests/evals/`.
   </Tab>
-  <Tab title="From the command line">
+  <Tab title="From the CLI">
     ```bash
     harnest add eval stock
     ```
 
-    This creates an example set and adds a score to `tests/evals/test_config.json`. Add `-i` to choose the score from a list.
+    This scaffolds `tests/evals/stock.evalset.json` and adds the metric threshold to `tests/evals/test_config.json`. Pass `--metric tool_trajectory_avg_score` to include starter tool-call expectations, or `--scoped` to write a set-specific `stock.test_config.json`.
   </Tab>
   <Tab title="By hand">
-    Create the two files in the next section.
+    Create the `.evalset.json` and `test_config.json` files directly under `tests/evals/`, as shown below.
   </Tab>
 </Tabs>
 
+---
+
 ## A complete example
 
-The agent should look up the stock and say the number.
+This case verifies that the agent checks inventory for SKU `A1` and reports the stock count:
 
 <CodeGroup>
 
@@ -49,10 +52,19 @@ The agent should look up the stock and say the number.
       "evalId": "one_product",
       "conversation": [
         {
-          "userContent": {"role": "user", "parts": [{"text": "How many A1 do we have?"}]},
-          "finalResponse": {"role": "model", "parts": [{"text": "We have 7 of A1 in stock."}]},
+          "userContent": {
+            "role": "user",
+            "parts": [{"text": "How many A1 do we have?"}]
+          },
+          "finalResponse": {
+            "role": "model",
+            "parts": [{"text": "We have 7 of A1 in stock."}]
+          },
           "intermediateData": {
-            "toolUses": [{"name": "check_stock", "args": {"sku": "A1"}}]
+            "toolUses": [
+              {"name": "check_stock", "args": {"sku": "A1"}}
+            ],
+            "toolResponses": []
           }
         }
       ]
@@ -76,15 +88,15 @@ harnest test . --evals
 
 </CodeGroup>
 
-**In the eval set**, each case has a `conversation`, and each entry in it is one turn. `userContent` is what the user says. Harnest sends it to your agent. `finalResponse` and `toolUses` are what you expect. The agent never sees them.
+- **In the eval set**, each entry in `conversation` is one turn. Harnest sends `userContent` to your agent. The agent never sees `finalResponse` or `intermediateData`; the runner uses them only for scoring.
+- **In `test_config.json`**, `criteria` sets the minimum passing score for each metric. Without a config file, Harnest runs `tool_trajectory_avg_score` (threshold `1.0`) and `response_match_score` (threshold `0.8`) by default.
+- **`eval_set_id` (or `evalSetId`)** should match the filename stem before `.evalset.json`. Harnest accepts both camelCase and snake_case field names in eval set files.
 
-**In the config**, `criteria` says how to compare, and how good is good enough. Here the tool calls must match completely, and at least 60% of the words in the answer must match. If a score is lower, the case fails and so does the command. Without this file, the same two scores are used, with 1.0 and 0.8.
+---
 
-`eval_set_id` must be the same as the file name before `.evalset.json`.
+## Ask a follow-up turn
 
-## Ask a follow-up
-
-To test a conversation, add more turns to the same case. The agent remembers the earlier ones if it has [`history="session"`](/harnest/build/agents-and-graphs):
+Add more turns to `conversation` to test multi-turn memory. All turns in the same `evalId` share one session (`eval_<evalSetId>_<evalId>`), so the agent sees earlier turns when `history` is `"session"`:
 
 ```json tests/evals/stock.evalset.json
 {
@@ -114,58 +126,213 @@ To test a conversation, add more turns to the same case. The agent remembers the
 }
 ```
 
-Separate cases do not remember each other. If you do not know how the user will react, let a model [play the user](/harnest/build/evaluations/simulations-and-live-evaluation).
+Separate cases always run in isolated sessions and never share state. For dynamic multi-turn conversations where the user reacts to the agent's replies, see [Multi-turn and simulated evaluations](/harnest/build/evaluations/simulations-and-live-evaluation).
+
+---
 
 ## Choose how strict to be
 
-**For tool calls**, decide whether extra calls are allowed. By default, the expected calls must happen in the right order, and others may happen in between. `--eval-trajectory strict` allows only exactly the calls you listed. See [run and compare](/harnest/build/evaluations/run-and-inspect-results#decide-about-extra-tool-calls).
+- **Tool calls:** By default (`business` trajectory mode), expected calls must appear in order with matching subset arguments, and extra calls are permitted. Set `"trajectory": "strict"` in `test_config.json` or pass `--eval-trajectory strict` to require an exact sequence with identical arguments.
+- **Responses:** `response_match_score` measures ROUGE-1 F1 token overlap. Equivalent wording like `"A1: seven left"` scores low against `"We have 7 of A1 in stock."`. To grade meaning or business rules, use [rubrics or a `Judge`](/harnest/build/evaluations/metrics).
 
-**For answers**, `response_match_score` counts shared words. "We have 7 of A1 in stock" and "A1: seven left" mean the same but score low. If you care about the meaning, use a score that asks a [second model](/harnest/build/evaluations/metrics#ask-a-model-to-judge).
+---
 
-## Give some sets their own rules
+## Give one set its own configuration
 
-`test_config.json` applies to every set. To score one set differently, add a file with the set's name:
+`tests/evals/test_config.json` applies to every eval set in `tests/evals/`. To override settings for one file, create `<set-name>.test_config.json`:
 
 ```json tests/evals/stock.test_config.json
 {
-  "criteria": {"tool_trajectory_avg_score": 1.0}
-}
-```
-
-It replaces the shared file for `stock.evalset.json`. Nothing is merged. `harnest add eval stock --scoped` creates it for you.
-
-## Start with data in the session
-
-If the agent expects something in its session, such as a customer number, put it in the case:
-
-```json
-{
-  "evalId": "known_customer",
-  "conversation": [],
-  "sessionInput": {
-    "appName": "orders",
-    "userId": "eval-user",
-    "state": {"customer": "C-17"}
+  "trajectory": "strict",
+  "criteria": {
+    "tool_trajectory_avg_score": 1.0
   }
 }
 ```
 
-## All fields of a case
+A set-scoped config completely replaces `test_config.json` for that file; Harnest does not merge the two. Run `harnest add eval stock --scoped` to scaffold it automatically.
 
-| Field | What it is |
-|---|---|
-| `evalId` | The name of the case. It must be unique in the set |
-| `conversation` | The turns, as above |
-| `conversationScenario` | Instead of `conversation`: a description for a [simulated user](/harnest/build/evaluations/simulations-and-live-evaluation) |
-| `sessionInput` | The user and the starting data |
-| `rubrics` | Rules for a [model that judges](/harnest/build/evaluations/metrics#give-the-judge-your-own-rules), only for this case |
+---
 
-| Field of a turn | What it is |
-|---|---|
-| `userContent` | What the user says |
-| `finalResponse` | A good answer |
-| `intermediateData.toolUses` | The tool calls you expect, with their arguments |
-| `intermediateData.toolResponses` | What the tools should return, for scores that look at it |
-| `rubrics` | Rules for this turn |
+## Seed initial session state
 
-All files go directly in `tests/evals/`, without subfolders. Evals test the whole agent. Sets inside a SubAgent's folder are not run. The format is [ADK's `EvalSet`](https://google.github.io/adk-docs/evaluate/), and it works the same for LangGraph agents.
+If your agent expects session state such as a customer ID or account tier, declare `sessionInput` on the case:
+
+```json
+{
+  "evalId": "known_customer",
+  "conversation": [
+    {
+      "userContent": {"role": "user", "parts": [{"text": "What tier am I on?"}]},
+      "finalResponse": {"role": "model", "parts": [{"text": "You are on the Enterprise tier."}]}
+    }
+  ],
+  "sessionInput": {
+    "appName": "orders",
+    "userId": "eval-user",
+    "state": {"customer_id": "C-17", "tier": "Enterprise"}
+  }
+}
+```
+
+---
+
+## Run an eval set programmatically
+
+You can replay the same eval set JSON directly inside Go, Python, or TypeScript tests using the embedded `Runtime`:
+
+<CodeGroup dropdown>
+
+```go tests/unit/eval_test.go icon="golang"
+package unit_test
+
+import (
+	"context"
+	"os"
+	"testing"
+
+	"harnest.dev/harnest/embedded"
+	agent "orders"
+)
+
+// TestStockEvalSet replays tests/evals/stock.evalset.json inside an embedded runtime.
+func TestStockEvalSet(t *testing.T) {
+	ctx := context.Background()
+	rt, err := embedded.Start(ctx, agent.RootAgent, embedded.Options{Name: "orders"})
+	// Fail immediately if the runtime cannot boot.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	raw, err := os.ReadFile("../../tests/evals/stock.evalset.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := rt.Evaluate(ctx, embedded.Evaluation{
+		Set:    raw,
+		UserID: "eval-user",
+		Config: embedded.EvaluationConfig{
+			Trajectory: "business",
+			Criteria:   map[string]any{"tool_trajectory_avg_score": 1.0, "response_match_score": 0.6},
+		},
+	})
+	// Check both infrastructure errors and failed cases.
+	if err != nil || report.Summary.FailedCases > 0 {
+		t.Fatalf("eval failed: err=%v status=%s failed=%d", err, report.Status, report.Summary.FailedCases)
+	}
+}
+```
+
+```python tests/unit/test_eval_programmatic.py icon="python"
+import json
+import unittest
+from pathlib import Path
+
+from harnest.sdk import Runtime
+from agent import root_agent
+
+
+class TestStockEvalSet(unittest.IsolatedAsyncioTestCase):
+    """Replay tests/evals/stock.evalset.json through the embedded Runtime."""
+
+    async def test_stock_evalset(self) -> None:
+        eval_set = json.loads(Path("tests/evals/stock.evalset.json").read_text(encoding="utf-8"))
+        async with Runtime(root_agent) as rt:
+            report = await rt.evaluate(
+                eval_set,
+                user_id="eval-user",
+                config={
+                    "trajectory": "business",
+                    "criteria": {"tool_trajectory_avg_score": 1.0, "response_match_score": 0.6},
+                },
+            )
+            # Fail the test if any eval case did not pass.
+            self.assertEqual(report["status"], "passed", report)
+            self.assertEqual(report["summary"]["failedCases"], 0)
+```
+
+```ts tests/unit/eval.test.ts icon="js"
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { Runtime } from "@harnest/sdk";
+import rootAgent from "../../agent.ts";
+
+/** Replay tests/evals/stock.evalset.json through the embedded Runtime. */
+test("stock eval set passes", async () => {
+  const evalSet = JSON.parse(readFileSync("tests/evals/stock.evalset.json", "utf8"));
+  const rt = await Runtime.start(rootAgent);
+  try {
+    const report = await rt.evaluate(evalSet, {
+      userId: "eval-user",
+      config: {
+        trajectory: "business",
+        criteria: { tool_trajectory_avg_score: 1.0, response_match_score: 0.6 },
+      },
+    });
+    // Fail the test if any case failed or errored.
+    assert.equal(report.status, "passed");
+    assert.equal(report.summary.failedCases, 0);
+  } finally {
+    await rt.close();
+  }
+});
+```
+
+</CodeGroup>
+
+---
+
+## Eval set field reference
+
+Harnest accepts both camelCase and snake_case keys at every level of an `.evalset.json` file.
+
+```jsonc title="Eval set case & turn schema — all fields and snake_case aliases" expandable
+{
+  "evalSetId": "stock",                       // required (alias: "eval_set_id") — should match filename stem
+  "name": "Stock questions",                  // optional — human-readable suite title
+  "description": "Checks SKU stock lookups.", // optional — suite summary
+  "evalCases": [                              // required (alias: "eval_cases") — isolated test scenarios
+    {
+      "evalId": "one_product",                // required (alias: "eval_id") — unique case ID within the set
+      "sessionInput": {                       // optional (alias: "session_input") — seeds session before turn 1
+        "appName": "orders",                  // optional (alias: "app_name") — target application name
+        "userId": "eval-user",                // optional (alias: "user_id") — user ID for session scoping
+        "state": { "tier": "Enterprise" }     // optional — initial public session state map
+      },
+      "rubrics": [                            // optional — case-level rubrics scored by response_rubric_score
+        {
+          "rubricId": "cites_sku",            // optional (alias: "rubric_id") — rubric identifier
+          "rubricContent": "Mentions SKU A1", // required (alias: "rubric_content") — grading criterion
+          "expectedResult": "A1"              // optional (alias: "expected_result") — deterministic check phrase
+        }
+      ],
+      "conversation": [                       // required — ordered turns replayed in one shared session
+        {
+          "invocationId": "turn_1",           // optional (alias: "invocation_id") — turn identifier
+          "userContent": {                    // required (alias: "user_content") — user prompt sent to the agent
+            "role": "user",
+            "parts": [{ "text": "How many A1 do we have?" }]
+          },
+          "finalResponse": {                  // optional (alias: "final_response") — reference reply for response_match_score & Judge
+            "role": "model",
+            "parts": [{ "text": "We have 7 of A1 in stock." }]
+          },
+          "intermediateData": {               // optional (alias: "intermediate_data") — expected tool trajectory
+            "toolUses": [                     // optional (alias: "tool_uses") — expected tool calls (name, args) for tool_trajectory_avg_score
+              { "name": "check_stock", "args": { "sku": "A1" } }
+            ],
+            "toolResponses": [                // optional (alias: "tool_responses") — optional expected tool responses
+              { "name": "check_stock", "response": { "count": 7 } }
+            ]
+          },
+          "rubrics": []                       // optional — turn-specific rubric items merged with case-level rubrics
+        }
+      ]
+    }
+  ]
+}
+```
+
+Place `.evalset.json` files under `tests/evals/`. Evals always run against the root agent; sets nested inside a SubAgent folder are not executed automatically.

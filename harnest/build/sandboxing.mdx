@@ -1,113 +1,346 @@
 ---
-icon: "box"
 title: "Sandboxes"
 sidebarTitle: "Overview"
-description: "Run generated or untrusted Python away from your server."
+description: "Run generated or untrusted code in isolated Docker containers or custom sandbox providers away from your server."
 ---
 
-Models are poor at arithmetic and good at writing code. Letting an agent run Python is a reliable way to calculate, transform data, or draw a chart. But code written by a model is code you did not review. If it runs inside your server, it can read your environment variables and reach your network.
+Models are weak at arithmetic and strong at writing code. Letting an agent run Python or shell commands is a reliable way to calculate, transform data, or build charts. Code written by a model is still unreviewed code, so running it inside your server process exposes your environment variables, filesystem, and internal network.
 
-A sandbox runs that code somewhere else, with limits on time, memory, and network access. Your tool sends the code in and gets the output back.
+A **sandbox** runs that code in an isolated container or remote environment with strict limits on network access, time, memory, and output size. Your tool sends the code in and decides what comes back.
 
 ```text
 Model → your tool → sandbox → your tool → model
 ```
 
-The model never talks to the sandbox directly. Your tool decides what code runs and what comes back.
+The model never talks to the sandbox directly. Your tool controls what executes and what the model sees.
+
+---
 
 ## Run code in Docker
 
-The [Docker example](/harnest/build/extensions#extensions-you-can-start-from) in the Harnest repository is the quickest way to start. Install it into your agent from a Harnest checkout:
+Harnest includes a built-in Docker sandbox executor, so you do not need to install an extension. Make sure Docker is available on the host, then add three pieces: a sandbox profile, a grant on the agent, and a tool that runs code in it.
 
-```bash
-harnest extensions install ./examples/extensions/docker --project my-agent
+<Steps>
+  <Step title="Declare the sandbox profile">
+    Configure a `calculations` Docker profile with no outbound network access, a 120-second timeout, and a 1 MiB output cap. Setting `language` to `python` tells the built-in Docker executor to run `python3 -c` inside the container instead of `sh -c`.
+
+    <CodeGroup dropdown>
+
+    ```go sandbox/calculations.go icon="golang"
+    // Package sandbox declares isolated container profiles for this agent.
+    package sandbox
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // Calculations runs Python snippets in an offline Docker container with strict limits.
+    var Calculations = harnest.DockerSandbox("python:3.13-slim").
+    	Language("python").
+    	NetworkNone().
+    	TimeoutSeconds(120).
+    	MaxOutputBytes(1_048_576)
+    ```
+
+    ```python lifecycle/sandboxes.py icon="python"
+    """Declare the calculations Docker sandbox profile."""
+
+    from harnest.sdk import configure_app
+
+    configure_app(
+        sandboxes={
+            "calculations": {
+                "name": "calculations",
+                "provider": "docker",
+                "image": "python:3.13-slim",
+                "language": "python",
+                "network": {"mode": "none"},
+                "timeoutSeconds": 120,
+                "maxOutputBytes": 1_048_576,
+            }
+        }
+    )
+    ```
+
+    ```ts lifecycle/sandboxes.ts icon="js"
+    // Declare the calculations Docker sandbox profile.
+    import { configureApp } from "@harnest/sdk";
+
+    configureApp({
+      sandboxes: {
+        calculations: {
+          name: "calculations",
+          provider: "docker",
+          image: "python:3.13-slim",
+          language: "python",
+          network: { mode: "none" },
+          timeoutSeconds: 120,
+          maxOutputBytes: 1_048_576,
+        },
+      },
+    });
+    ```
+
+    </CodeGroup>
+  </Step>
+  <Step title="Grant the agent access">
+    List `"calculations"` on every agent whose tools may invoke it.
+
+    <CodeGroup dropdown>
+
+    ```go agent.go icon="golang"
+    // Package agent defines the root agent and its allowed sandbox profiles.
+    package agent
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // RootAgent can invoke tools that target the calculations sandbox.
+    var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+    	Name:      "support",
+    	Model:     harnest.FromOpenAIEnvironment(),
+    	Sandboxes: []string{"calculations"},
+    })
+    ```
+
+    ```python agent.py icon="python"
+    """Define the root agent with access to the calculations sandbox."""
+
+    from harnest.sdk import Agent, Model
+
+    root_agent = Agent(
+        "support",
+        model=Model(),
+        sandboxes=["calculations"],
+    )
+    ```
+
+    ```ts agent.ts icon="js"
+    import { agent, model } from "@harnest/sdk";
+
+    export default agent({
+      name: "support",
+      model: model(),
+      sandboxes: ["calculations"],
+    });
+    ```
+
+    </CodeGroup>
+
+    In Go folder projects without `agent.go`, files under root `sandbox/*.go` attach to the root agent automatically. In Python, TypeScript, and multi-agent apps, list the sandbox names explicitly on each agent.
+  </Step>
+  <Step title="Call the sandbox from a tool">
+    Build the Python snippet inside your tool, serialize user values as JSON text rather than interpolating raw code, and inspect `status` before parsing `stdout`.
+
+    <CodeGroup dropdown>
+
+    ```go tools/total_values.go icon="golang"
+    // Package tools declares model-callable tools for this agent.
+    package tools
+
+    import (
+    	"encoding/json"
+    	"fmt"
+    	"strconv"
+    	"strings"
+
+    	"github.com/usefused/harnest/sdk/go/harnest"
+    )
+
+    // TotalValuesInput holds the list of whole numbers to sum inside the sandbox.
+    type TotalValuesInput struct {
+    	Values []int `json:"values" desc:"Up to 1,000 whole numbers to sum"`
+    }
+
+    // TotalValues runs a short Python snippet in the calculations sandbox and returns the sum.
+    var TotalValues = harnest.NewTool(func(ctx *harnest.Ctx, in TotalValuesInput) (any, error) {
+    	// Bound input size before starting a container.
+    	if len(in.Values) > 1000 {
+    		return map[string]string{"error": "Provide at most 1,000 numbers."}, nil
+    	}
+    	// Encode the data as JSON text so input values are never parsed as code.
+    	payload, err := json.Marshal(in.Values)
+    	if err != nil {
+    		return nil, err
+    	}
+    	code := fmt.Sprintf("import json\nprint(sum(json.loads(%q)))", string(payload))
+
+    	result, err := ctx.Sandbox("calculations").Run(code)
+    	// Handle host errors and non-zero sandbox exits without exposing raw runtime internals.
+    	if err != nil || result.Status != "succeeded" {
+    		return map[string]string{"error": "The calculation failed. Try a smaller input."}, nil
+    	}
+    	total, err := strconv.Atoi(strings.TrimSpace(result.Stdout))
+    	if err != nil {
+    		return map[string]string{"error": "The sandbox returned an unexpected output."}, nil
+    	}
+    	return map[string]int{"total": total}, nil
+    })
+    ```
+
+    ```python tools/total_values.py icon="python"
+    """Sum whole numbers inside the isolated calculations sandbox."""
+
+    import json
+
+    from harnest.sdk import HostError, UnitContext, tool
+
+
+    @tool
+    async def total_values(ctx: UnitContext, values: list[int]) -> dict[str, int | str]:
+        """Add up to 1,000 whole numbers and return their total."""
+        # Bound input size before starting a container.
+        if len(values) > 1_000:
+            return {"error": "Provide at most 1,000 numbers."}
+
+        # Pass the data as a JSON string literal so it is never parsed as code.
+        payload = json.dumps(values)
+        code = f"import json\nprint(sum(json.loads({payload!r})))"
+
+        try:
+            result = await ctx.sandboxes["calculations"].run(code)
+        except HostError:
+            return {"error": "The sandbox is not available right now."}
+
+        # Check status rather than stderr because programs can emit warnings and still succeed.
+        if result.get("status") != "succeeded":
+            return {"error": "The calculation failed. Try a smaller input."}
+        return {"total": int(result["stdout"].strip())}
+    ```
+
+    ```ts tools/total_values.ts icon="js"
+    import { HostError, s, tool } from "@harnest/sdk";
+
+    export default tool({
+      description: "Add up to 1,000 whole numbers and return their total.",
+      input: {
+        values: s.array(s.integer("Whole number"), "Up to 1,000 whole numbers to sum"),
+      },
+      // Execute the summation inside the calculations sandbox and return only the parsed total.
+      async run(ctx, { values }) {
+        // Bound input size before starting a container.
+        if (values.length > 1_000) {
+          return { error: "Provide at most 1,000 numbers." };
+        }
+
+        // Pass the data as a JSON string literal so input values are never parsed as code.
+        const payload = JSON.stringify(values);
+        const code = `import json\nprint(sum(json.loads(${JSON.stringify(payload)})))`;
+
+        try {
+          const result = await ctx.sandboxes["calculations"].run(code);
+          // Check status rather than stderr because programs can emit warnings and still succeed.
+          if (result.status !== "succeeded") {
+            return { error: "The calculation failed. Try a smaller input." };
+          }
+          return { total: Number.parseInt(result.stdout.trim(), 10) };
+        } catch (err) {
+          // Return a safe message when Docker or the sandbox host is unavailable.
+          if (err instanceof HostError) {
+            return { error: "The sandbox is not available right now." };
+          }
+          throw err;
+        }
+      },
+    });
+    ```
+
+    </CodeGroup>
+  </Step>
+</Steps>
+
+- Pin production images by digest (for example, `python:3.13-slim@sha256:<approved-digest>`) so container contents never change unexpectedly.
+- In Go, the file stem in `sandbox/<name>.go` sets the sandbox name and matches the PascalCase exported variable (`sandbox/calculations.go` declares `var Calculations`).
+- Docker containers start on demand when a tool runs, not when the server boots. If Docker is unavailable, the call fails instead of falling back to running code on your server.
+
+---
+
+## Read the result
+
+A sandbox run returns a result with five fields (`status`, `exit_code`, `stdout`, `stderr`, and `files`):
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// Returned by ctx.Sandbox("calculations").Run(code, files...):
+type SandboxResult struct {
+	Status   string        `json:"status"`    // "succeeded", "failed", "timed_out", "output_limit_exceeded", or "cancelled"
+	ExitCode *int          `json:"exit_code"` // process exit code (0 on success; nil if process did not exit normally)
+	Stdout   string        `json:"stdout"`    // captured standard output
+	Stderr   string        `json:"stderr"`    // captured standard error
+	Files    []SandboxFile `json:"files"`     // files created in the sandbox working directory
+}
+
+type SandboxFile struct {
+	Name          string `json:"name"`                // relative filename inside the sandbox working directory
+	ContentBase64 string `json:"content_base64"`      // base64-encoded file bytes
+	MimeType      string `json:"mime_type,omitempty"` // optional MIME type (e.g. "image/png", "text/csv")
+}
 ```
 
-Then add three things: a sandbox, permission for the agent to use it, and a tool that calls it.
-
-<CodeGroup>
-
-```python sandbox/calculations.py
-from harnest.extensions.docker import docker
-from harnest.sandbox import SandboxNetworkPolicy
-
-calculations = docker.sandbox(
-    image="python:3.12-slim@sha256:<approved-digest>",
-    network_policy=SandboxNetworkPolicy.none(),
-    timeout_seconds=120,
-    max_output_bytes=1_048_576,
-)
+```python Python icon="python" expandable
+# Dict returned by await ctx.sandboxes["calculations"].run(code):
+result = {
+    "status": "succeeded",  # "succeeded", "failed", "timed_out", "output_limit_exceeded", or "cancelled"
+    "exit_code": 0,         # int | None — process exit code (0 on success)
+    "stdout": "",           # str — captured standard output
+    "stderr": "",           # str — captured standard error
+    "files": [              # list[dict] — files created in the sandbox working directory
+        {
+            "name": "chart.png",          # str — relative filename
+            "content_base64": "...",      # str — base64-encoded file bytes
+            "mime_type": "image/png",     # str (optional) — MIME type
+        }
+    ],
+}
 ```
 
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
+```ts TypeScript icon="js" expandable
+// Returned by await ctx.sandboxes["calculations"].run(code, { files }):
+export interface SandboxResult {
+  status: "succeeded" | "failed" | "timed_out" | "output_limit_exceeded" | "cancelled";
+  exit_code: number | null; // process exit code (0 on success)
+  stdout: string;           // captured standard output
+  stderr: string;           // captured standard error
+  files: SandboxFile[];     // files created in the sandbox working directory
+}
 
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    sandboxes=["calculations"],
-)
-```
-
-```python tools/total_values.py
-import json
-
-from harnest import context
-from harnest.agent import tool
-from harnest.sandbox import SandboxStatus
-
-@tool
-async def total_values(values: list[int]) -> dict:
-    """Add up to 1,000 whole numbers and return their total."""
-    if len(values) > 1_000:
-        return {"error": "Provide at most 1,000 numbers."}
-
-    # Pass the data as text, so it can never be read as code.
-    payload = json.dumps(values)
-    code = f"import json\nprint(sum(json.loads({payload!r})))"
-
-    result = await context.sandboxes["calculations"].aexecute(code)
-    if result.status != SandboxStatus.SUCCEEDED:
-        return {"error": "The calculation failed. Try a smaller input."}
-    return {"total": int(result.stdout.strip())}
+export interface SandboxFile {
+  name: string;           // relative filename inside the sandbox working directory
+  content_base64: string; // base64-encoded file bytes
+  mime_type?: string;     // optional MIME type (e.g. "image/png", "text/csv")
+}
 ```
 
 </CodeGroup>
 
-- The file name and the variable name must match. Here both are `calculations`.
-- An agent can use a sandbox only if it lists the name in `sandboxes`. Adding the file is not enough.
-- Docker starts when the tool first runs, not when the server starts. If Docker is not available, the call fails. It never runs the code on your server instead.
-- In Go-authored projects, define Docker sandboxes directly with `harnest.DockerSandbox` or `harnest.RegisterSandbox` from `github.com/usefused/harnest/sdk/go/harnest`.
+Always check `status` rather than checking whether `stderr` is empty, because programs can print warnings to `stderr` and still succeed. Return only what the model needs, because raw output can be long or contain sensitive details.
 
-## Read the result
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node and TypeScript SDK reference](/harnest/reference/api/node-sdk) for full sandbox signatures and budget options.
 
-`SandboxResult` has `stdout`, `stderr`, `output_files`, `status`, and `metadata` (see the [Go SDK reference](/harnest/reference/api/go-sdk)). Always check `status`. A program can print warnings to `stderr` and still succeed.
-
-Return only what the model needs. Raw output can be long, and may contain details you do not want to show.
+---
 
 ## Try it
 
-1. Start Docker, and check that `docker version` works.
-2. Run `harnest serve .` in the agent folder.
-3. Open the playground at `http://127.0.0.1:1907/` and ask: "Use total_values to add 17, 23, and 41."
-4. Open the tool call in the playground. The result should be `{"total": 81}`.
+1. Start Docker and confirm that `docker version` succeeds.
+2. Run `harnest serve .` in your agent directory.
+3. Open the Playground at `http://127.0.0.1:1907/` and ask: "Use total_values to add 17, 23, and 41."
+4. Inspect the tool call in the Playground. The tool result should be `{"total": 81}`.
 
-`harnest test .` checks that the project is valid. It does not start Docker.
+`harnest test .` validates your sandbox declarations and unit tests without starting Docker.
+
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
   <Card title="Several sandboxes" icon="boxes-stacked" href="/harnest/build/sandboxing/several-sandboxes">
-    Give each agent its own set.
+    Give each agent only the sandbox profiles it needs.
   </Card>
   <Card title="Custom providers" icon="plug" href="/harnest/build/sandboxing/providers">
-    Use your company's isolation service.
+    Connect your company's isolation service through `Lifecycle`.
   </Card>
   <Card title="Failures and cleanup" icon="triangle-exclamation" href="/harnest/build/sandboxing/failures">
-    Handle timeouts, crashes, and cancelled runs.
+    Handle non-zero exits, timeouts, `HostError`, and cancellation cleanup.
   </Card>
-  <Card title="Sandbox API" icon="code" href="/harnest/reference/api/go-sdk">
-    Go SDK sandbox helpers (`DockerSandbox`, `RegisterSandbox`, `RegisterSandboxProvider`).
+  <Card title="SDK references" icon="code" href="/harnest/reference/api/overview">
+    Browse the Go, Python, and Node/TypeScript SDK references.
   </Card>
 </CardGroup>

@@ -1,153 +1,234 @@
 ---
-icon: "plug"
 title: "Use another decision provider"
 sidebarTitle: "Use another provider"
-description: "Let a classifier, a rules engine, or your own service answer typed decisions."
+description: "Connect a trained classifier, rules engine, internal gateway, or deterministic test stub behind DecisionModel and modelProvider."
 ---
 
-`Judge()` answers [typed decisions](/harnest/build/models-and-libraries/typed-decisions) with your normal model. You may have something better: a small classifier that your data team trained, a company service, or a model that gives a reliable confidence. Put it behind a provider, and the question, the policy, and the rest of your code stay as they are.
+Any built-in OpenAI-compatible, Anthropic, Gemini, Ollama, or [JEV](/harnest/build/models-and-libraries/typed-decisions/jev) endpoint can power [typed decisions](/harnest/build/models-and-libraries/typed-decisions) via `DecisionModel`. When you want a cloud SDK (AWS Bedrock, Google Vertex AI, Azure OpenAI, LiteLLM), a custom classifier, a rules engine, an internal scoring service, or a deterministic offline fixture to answer decisions instead, register a custom `modelProvider` on `lifecycle` and point `DecisionModel` at it.
 
-## Write a provider
+Your tools, hooks, `ChoicePolicy`, `ThresholdPolicy`, and `evals_improvement` checks stay unchanged.
 
-A provider has two parts: what it can do, and a method that answers. This one calls a classifier over HTTP:
+---
 
-<CodeGroup>
+## Route decisions through a custom `modelProvider`
 
-```python lib/classifier.py
-import httpx
+When `DecisionModel` uses a custom `provider` name (with default `apiStyle: "chat_completions"`), Harnest sends the batched decision prompt to your `modelProvider` and expects a JSON string in `text` matching:
 
-from harnest.decisions import (
-    Choice,
-    ChoiceResult,
-    DecisionCapabilities,
-    DecisionRequest,
-    DecisionResponse,
-    QuestionKind,
-)
-
-
-class ClassifierProvider:
-    """Ask the company classifier."""
-
-    version = "tickets-2026-05"
-    capabilities = DecisionCapabilities(
-        kinds=frozenset({QuestionKind.CHOICE}),
-        batching=True,
-        confidence=True,
-    )
-
-    def __init__(self, client: httpx.AsyncClient) -> None:
-        self._client = client
-
-    async def evaluate(self, request: DecisionRequest) -> DecisionResponse:
-        answers = {}
-        for question in request.definition.questions:
-            response = await self._client.post(
-                "/classify",
-                json={
-                    "text": request.state["ticket"],
-                    "labels": list(question.options),
-                },
-            )
-            result = response.raise_for_status().json()
-            answers[question.name] = ChoiceResult(
-                value=result["label"], confidence=result["confidence"]
-            )
-        return DecisionResponse(answers)
+```json Expected decision JSON payload
+{
+  "answers": [
+    {"name": "team", "answer": "billing", "confidence": 0.94}
+  ]
+}
 ```
 
-```python lifecycle/decisions.py
-import os
-from contextlib import asynccontextmanager
+Your provider can call an internal classifier, evaluate deterministic rules, or return canned answers in tests — without needing `DECISION_BASE_URL` or `DECISION_API_KEY`:
 
-import httpx
+<CodeGroup dropdown>
 
-from harnest import context, lifecycle
-from harnest.decisions import DecisionBinding, Decisions
-from harnest.lib.classifier import ClassifierProvider
-from harnest.lib.triage import ASK_A_PERSON, ROUTING, TRIAGE
+```go lifecycle/decision_provider.go icon="golang"
+package lifecycle
+
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// classifyTicket runs a fast local heuristic or calls your internal classifier service.
+func classifyTicket(promptText string) (string, float64) {
+	lower := strings.ToLower(promptText)
+	// Match billing-related terms directly before falling back to general support.
+	if strings.Contains(lower, "charge") || strings.Contains(lower, "invoice") || strings.Contains(lower, "refund") {
+		return "billing", 0.94
+	}
+	if strings.Contains(lower, "login") || strings.Contains(lower, "error") {
+		return "support", 0.88
+	}
+	return "other", 0.55
+}
+
+// init registers a custom modelProvider and binds DecisionModel to it.
+func init() {
+	harnest.Lifecycle.ModelProvider("classifier", func(_ *harnest.Ctx, req harnest.ModelProviderRequest) (harnest.ModelStreamResult, error) {
+		var combined strings.Builder
+		for _, msg := range req.Messages {
+			combined.WriteString(msg.Text)
+			combined.WriteByte('\n')
+		}
+		label, confidence := classifyTicket(combined.String())
+		payload, err := json.Marshal(map[string]any{
+			"answers": []map[string]any{
+				{"name": "team", "answer": label, "confidence": confidence},
+			},
+		})
+		if err != nil {
+			return harnest.ModelStreamResult{}, err
+		}
+		return harnest.ModelStreamResult{Text: string(payload)}, nil
+	})
+
+	harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{
+		ID:       "decision",
+		Provider: "classifier",
+		Model:    "tickets-v1",
+	}))
+}
+```
+
+```python lifecycle/decision_provider.py icon="python"
+import json
+from harnest.sdk import Model, UnitContext, lifecycle
 
 
-@lifecycle.resource
-@context.provider("decisions")
-@asynccontextmanager
-async def decisions():
-    async with httpx.AsyncClient(base_url=os.environ["CLASSIFIER_URL"], timeout=5) as client:
-        yield Decisions(
-            providers={"classifier": ClassifierProvider(client)},
-            bindings=(
-                DecisionBinding(TRIAGE, "classifier", ROUTING, on_error=ASK_A_PERSON),
-            ),
-            timeout_seconds=6,
-        )
+def classify_ticket(prompt_text: str) -> tuple[str, float]:
+    """Run a local rule or call your internal classifier service."""
+    lower = prompt_text.lower()
+    # Route billing keywords directly before falling back to general support.
+    if any(word in lower for word in ("charge", "invoice", "refund")):
+        return "billing", 0.94
+    if any(word in lower for word in ("login", "error")):
+        return "support", 0.88
+    return "other", 0.55
+
+
+@lifecycle.model_provider("classifier")
+async def decision_classifier(_ctx: UnitContext, req: dict) -> dict:
+    """Answer batched typed decision questions using the custom classifier."""
+    messages = req.get("messages", [])
+    combined = "\n".join(str(m.get("text") or m.get("content") or "") for m in messages)
+    label, confidence = classify_ticket(combined)
+    payload = {
+        "answers": [
+            {"name": "team", "answer": label, "confidence": confidence},
+        ]
+    }
+    return {"text": json.dumps(payload)}
+
+
+lifecycle.decision_model(Model("decision", provider="classifier", model="tickets-v1"))
+```
+
+```ts lifecycle/decision_provider.ts icon="js"
+import { lifecycle, model } from "@harnest/sdk";
+
+/** Run a local rule or call your internal classifier service. */
+function classifyTicket(promptText: string): { label: string; confidence: number } {
+  const lower = promptText.toLowerCase();
+  // Route billing keywords directly before falling back to general support.
+  if (lower.includes("charge") || lower.includes("invoice") || lower.includes("refund")) {
+    return { label: "billing", confidence: 0.94 };
+  }
+  if (lower.includes("login") || lower.includes("error")) {
+    return { label: "support", confidence: 0.88 };
+  }
+  return { label: "other", confidence: 0.55 };
+}
+
+// Register a custom modelProvider and bind DecisionModel to it.
+lifecycle.modelProvider("classifier", async (_ctx, req) => {
+  const combined = (req.messages ?? []).map((m) => String(m.content ?? "")).join("\n");
+  const { label, confidence } = classifyTicket(combined);
+  return {
+    text: JSON.stringify({
+      answers: [{ name: "team", answer: label, confidence }],
+    }),
+  };
+});
+
+lifecycle.decisionModel(
+  model({
+    name: "decision",
+    provider: "classifier",
+    model: "tickets-v1",
+  }),
+);
 ```
 
 </CodeGroup>
 
-`TRIAGE`, `ROUTING`, and `ASK_A_PERSON` come from [the first example](/harnest/build/models-and-libraries/typed-decisions#example-send-a-ticket-to-the-right-team).
+<Note>
+  Leave `apiStyle` omitted (defaults to `"chat_completions"`) when routing `DecisionModel` through a custom `modelProvider`. Setting `apiStyle: "jev"` bypasses `modelProvider` and calls a JEV HTTP endpoint directly.
+</Note>
 
-The second file opens the connection when the server starts and closes it at the end. Because it is registered as `decisions`, your tools and graph steps use `context.decisions.evaluate("triage", {...})`.
+---
 
-## Say what it can do
+## Implement `harnest.DecisionProvider` directly in Go
 
-Harnest reads `capabilities` when the server starts. If a question or a policy needs more than the provider offers, the server does not start, and you find out before a user does.
+When writing Go code with `harnest.NewJudge` or `harnest.NewBoundJudge`, you can also implement the `harnest.DecisionProvider` interface directly for in-process classifiers, custom HTTP clients, or fast Go unit tests:
 
-| Setting | Set it when |
-|---|---|
-| `kinds` | Always. Which [kinds of questions](/harnest/build/models-and-libraries/typed-decisions#three-kinds-of-questions) it answers |
-| `batching` | It can answer a definition with more than one question |
-| `confidence` | It returns a confidence with *every* answer |
-| `probabilities` | It returns a probability for *every* option |
+```go lib/classifier_provider.go icon="golang"
+package lib
 
-Promise only what is always true. If `confidence` is set and an answer has none, Harnest rejects the answer.
+import (
+	"context"
+	"strings"
 
-## Use the confidence
-
-With a confidence, the policy can hand doubtful cases to a person:
-
-```python lib/triage.py
-from harnest.decisions import ChoicePolicy, DecisionAction, DecisionOutcome
-
-ASK_A_PERSON = DecisionOutcome(DecisionAction.REVIEW)
-
-ROUTING = ChoicePolicy(
-    question="team",
-    routes={
-        "billing": DecisionOutcome(DecisionAction.ROUTE, "billing"),
-        "support": DecisionOutcome(DecisionAction.ROUTE, "support"),
-        "other": ASK_A_PERSON,
-    },
-    minimum_confidence=0.8,
-    uncertain=ASK_A_PERSON,
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
+
+// TicketClassifier implements harnest.DecisionProvider for direct Go judges and tests.
+type TicketClassifier struct{}
+
+// Capabilities declares that TicketClassifier handles choice decisions.
+func (TicketClassifier) Capabilities() harnest.DecisionCapabilities {
+	return harnest.DecisionCapabilities{
+		Kinds: []harnest.DecisionKind{harnest.DecisionKindChoice},
+	}
+}
+
+// Decide evaluates a DecisionRequest directly and returns a typed DecisionResult.
+func (TicketClassifier) Decide(_ context.Context, req harnest.DecisionRequest) (harnest.DecisionResult, error) {
+	text := strings.ToLower(strings.TrimSpace(req.Prompt))
+	if inputMap, ok := req.Input.(map[string]any); ok {
+		if ticket, ok := inputMap["ticket"].(string); ok {
+			text = strings.ToLower(ticket)
+		}
+	}
+	// Match billing keywords deterministically and fall back to "other" when unclear.
+	choice := "other"
+	confidence := 0.55
+	if strings.Contains(text, "charge") || strings.Contains(text, "invoice") {
+		choice = "billing"
+		confidence = 0.94
+	}
+	return harnest.DecisionResult{
+		Kind:       harnest.DecisionKindChoice,
+		Choice:     choice,
+		Confidence: harnest.Float64(confidence),
+	}, nil
+}
 ```
 
-Find the number with real examples. Ask for 100 tickets that people have already sorted, and see below which confidence the mistakes begin.
+Pass `TicketClassifier{}` to `harnest.NewJudge(TicketClassifier{})` or `harnest.NewBoundJudge(TicketClassifier{}, template, budget)` to test policies and routing rules in milliseconds with zero network calls.
 
-`Judge()` gives no confidence, so this policy does not work with it.
+---
 
-## When a provider fails
+## Validation, confidence, and safe error handling
 
-| What happened | Error |
-|---|---|
-| The provider raised an error | [`DecisionProviderError`](/harnest/reference/api/overview) |
-| It took longer than `timeout_seconds` | [`DecisionTimeoutError`](/harnest/reference/api/overview) |
-| The answer is not in the list, or something is missing | [`DecisionValidationError`](/harnest/reference/api/overview) |
+Harnest validates every answer returned by your provider before passing it back to `Decide` / `decide`:
 
-With `on_error`, your code gets that outcome instead of an error, `result.response` is `None`, and `result.error` says which of the three it was. `on_error` cannot be "go ahead" or a route. A failure must never approve something.
+- **Type and option checks:** A `predicate` must be a boolean, a `choice` must match one of the declared options, and a `score` must fall inside `[min_score, max_score]`. Invalid or missing answers return an error instead of letting malformed data through.
+- **Gate on confidence:** Combine `ThresholdPolicy` on `confidence` with `ChoicePolicy` fallback labels so uncertain classifications always route to human review.
+- **Safe failure path:** Handle errors returned by `Decide` / `decide` explicitly (for example, returning `"person"` or `approved: false`). A provider error or timeout must never silently approve an action.
+- **Tracing:** Every decision evaluation emits a `harnest.decision.evaluate` span in [telemetry](/harnest/runtime/telemetry) with timing and metadata, without recording sensitive input payloads.
 
-Harnest does not try again and does not save answers. If you want retries, set them in your HTTP client, and keep them shorter than `timeout_seconds`.
+---
 
-## The actions an outcome can have
+## Next steps
 
-`ROUTE` (with a destination), `PROCEED`, `BLOCK`, `REVIEW`, `REASON`, and `ABSTAIN`. They are names for your code to act on. Harnest attaches no behavior to them. `ABSTAIN` is the default when a policy is not sure.
-
-## Test without the provider
-
-`FixtureDecisionProvider` gives the answer that you choose, so you can test your policy in milliseconds. The [first example](/harnest/build/models-and-libraries/typed-decisions#example-send-a-ticket-to-the-right-team) has such a test. This checks your code, not the model. To know how good the provider is, score it on examples with known answers, with a [`DecisionJudge`](/harnest/build/models-and-libraries/typed-decisions/judges#score-a-decision-you-already-have).
-
-## Share it
-
-To use a provider in several agents, put it in an [extension](/harnest/build/extensions) with the `context.resources` capability. Keep one `Decisions` object for each agent, and add several providers to it.
-
-Every decision leaves a `harnest.decision.evaluate` entry in your [traces](/harnest/runtime/telemetry), with the names, the versions, the time, and the outcome. The question's data is not included.
+<CardGroup cols={2}>
+  <Card title="Typed decisions overview" icon="code-branch" href="/harnest/build/models-and-libraries/typed-decisions#example-send-a-ticket-to-the-right-team">
+    Connect `DecisionModel`, ask `Predicate`, `Choice`, and `Score` questions, and control client visibility.
+  </Card>
+  <Card title="Use Jev" icon="bolt" href="/harnest/build/models-and-libraries/typed-decisions/jev">
+    Use Harnest's built-in `apiStyle: "jev"` adapter for dedicated JEV services.
+  </Card>
+  <Card title="Reusable judges" icon="scale-balanced" href="/harnest/build/models-and-libraries/typed-decisions/judges">
+    Share `BoundJudge`, `DailyBudget`, and `lifecycle/evals_improvement.*` across tools and evals.
+  </Card>
+  <Card title="SDK references" icon="book" href="/harnest/reference/api/overview">
+    Inspect full provider APIs in the [Go SDK](/harnest/reference/api/go-sdk), [Python SDK](/harnest/reference/api/python-sdk), and [Node / TS SDK](/harnest/reference/api/node-sdk).
+  </Card>
+</CardGroup>

@@ -1,13 +1,10 @@
 ---
-icon: "sliders"
 title: "Configure the server"
 sidebarTitle: "Configure the server"
 description: "Change the port, the limits, and which parts of the API are on."
 ---
 
-By default, the server listens on `127.0.0.1:1907` so only your local machine can reach it. Before deploying, adjust binding, concurrency limits, timeouts, and enabled protocol surfaces in `config.yaml`, `server.yaml`, or Go code.
-
-<CodeGroup>
+By default, the server listens on `127.0.0.1:1907` so only your local machine can reach it. Before deploying, adjust network binding, concurrency limits, timeouts, and enabled protocol surfaces in `config.yaml`, `server.yaml`, or code.
 
 ```yaml config.yaml
 server:
@@ -19,16 +16,59 @@ server:
     requestTimeoutSeconds: 600
     maxConcurrentRequests: 50
   limits:
-    maxRequestBytes: 10MiB
+    maxRequestBytes: 10485760
 ```
 
-```go lifecycle/server.go
+<Warning>
+  `allowRemote: true` exposes the network listener; it does not add authentication. Always configure [authentication](/harnest/runtime/authentication-and-credentials) and HTTPS before accepting external traffic.
+</Warning>
+
+---
+
+## Server settings
+
+All `server:` properties accepted in `config.yaml` and `server.yaml`, including [WebSocket `/live`](/harnest/runtime/serving/neutral-api#keep-one-connection-open) and [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals) enforcement:
+
+```yaml title="config.yaml — all server: settings" expandable
+server:
+  live: false                      # optional (default: false)       — enable bidirectional WebSocket endpoint at /live
+  agui: true                       # optional (default: true)        — expose POST /agui transport
+  a2a: false                       # optional (default: false)       — expose A2A Agent Card and RPC routes
+  openapi: true                    # optional (default: true)        — expose /docs, /redoc, and /openapi.json
+  agentPrincipal: optional         # optional (default: "optional")  — set "required" to reject requests missing an Agent Runtime Principal
+  playground:
+    enabled: true                  # optional (default: true in dev) — serve the local Playground UI
+  http:
+    host: 127.0.0.1                # optional (default: "127.0.0.1") — TCP bind host (requires allowRemote: true for non-loopback)
+    port: ${PORT}                  # optional (default: 1907)        — listening port (supports ${VAR} full-value interpolation in YAML)
+    allowRemote: false             # optional (default: false)       — explicit opt-in required alongside non-loopback host
+    requestTimeoutSeconds: 300     # optional (default: 300)         — maximum duration in seconds for one request
+    maxConcurrentRequests: 8       # optional (default: 8)           — concurrent request cap per replica; excess requests receive 503
+  limits:
+    maxRequestBytes: 1048576       # optional (default: 1048576)     — max accepted request body in integer bytes (e.g. 10485760 for 10 MiB)
+  tls:
+    certFile: ${AGENT_TLS_CERT}    # optional — PEM server certificate path (must be paired with keyFile)
+    keyFile: ${AGENT_TLS_KEY}      # optional — PEM server private key path (must be paired with certFile)
+    caCerts: ${AGENT_TLS_CA}       # optional — PEM CA bundle for client certificate verification
+    clientAuth: none               # optional (default: "none")      — none, optional, or required (requires caCerts)
+```
+
+---
+
+## Configure in code
+
+To configure runtime server settings in code — including code-only options such as `feedback`, `onlineEval`, `protectedStatePrefixes`, and `cors` — register them in `lifecycle/`:
+
+<CodeGroup dropdown>
+
+```go lifecycle/server.go icon="golang"
 package lifecycle
 
 import "github.com/usefused/harnest/sdk/go/harnest"
 
-func RegisterServer(reg *harnest.Registry) {
-	reg.RegisterServerConfig(harnest.ServerConfig{
+// init configures production HTTP surfaces, limits, and feedback endpoints.
+func init() {
+	harnest.Lifecycle.ServerConfig(harnest.ServerConfig{
 		A2A:                   true,
 		AGUI:                  true,
 		Live:                  true,
@@ -45,21 +85,53 @@ func RegisterServer(reg *harnest.Registry) {
 }
 ```
 
+```python lifecycle/server.py icon="python"
+from harnest.sdk import configure_app
+
+configure_app(runtime={
+    "server": {
+        "a2a": True,
+        "agui": True,
+        "live": True,
+        "openapi": True,
+        "host": "0.0.0.0",
+        "port": 1907,
+        "allowRemote": True,
+        "maxRequestBytes": 10 * 1024 * 1024,
+        "maxConcurrentRequests": 50,
+        "requestTimeoutSeconds": 600,
+        "agentPrincipal": "required",
+        "feedback": True,
+    },
+})
+```
+
+```ts lifecycle/server.ts icon="js"
+import { configureApp } from "@harnest/sdk";
+
+configureApp({
+  runtime: {
+    server: {
+      a2a: true,
+      agui: true,
+      live: true,
+      openapi: true,
+      host: "0.0.0.0",
+      port: 1907,
+      allowRemote: true,
+      maxRequestBytes: 10 * 1024 * 1024,
+      maxConcurrentRequests: 50,
+      requestTimeoutSeconds: 600,
+      agentPrincipal: "required",
+      feedback: true,
+    },
+  },
+});
+```
+
 </CodeGroup>
 
-| Setting | Purpose |
-|---|---|
-| `live` | Enables the [WebSocket](/harnest/runtime/serving/neutral-api#keep-one-connection-open) endpoint at `/live`. |
-| `host`, `allowRemote` | Allows remote connections. Both must be set so exposure is intentional. |
-| `port` | Listening port (supports `${PORT}` environment variable interpolation in YAML). |
-| `requestTimeoutSeconds` | Maximum duration for one request. |
-| `maxConcurrentRequests` | Concurrent request cap per replica; excess requests receive `503`. |
-| `maxRequestBytes` | Maximum accepted request body size (for example uploaded media). |
-| `agentPrincipal` | Set to `"required"` to reject requests missing an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals). |
-
-<Warning>
-  `allowRemote: true` exposes the network listener; it does not add authentication. Always configure [authentication](/harnest/runtime/authentication-and-credentials) and HTTPS before accepting external traffic.
-</Warning>
+---
 
 ## Enable WebSockets, AG-UI, and OpenAPI
 
@@ -67,9 +139,11 @@ func RegisterServer(reg *harnest.Registry) {
 - AG-UI is enabled by default; set `agui: false` to disable it.
 - Set `openapi: false` to hide `/docs`, `/redoc`, and `/openapi.json` without disabling API routes.
 
+---
+
 ## TLS and CORS
 
-In Go, configure `ServerConfig.TLS` (`*harnest.ServerTLSConfig`) and `ServerConfig.CORS` (`*harnest.ServerCORSConfig`). In `config.yaml`:
+Configure CORS in code using `ServerConfig.CORS` in Go or `runtime.server.cors` in Python (`configure_app`) and TypeScript (`configureApp`). Configure TLS either in code (`ServerConfig.TLS` / `runtime.server.tls`) or in `config.yaml`:
 
 ```yaml config.yaml
 server:
@@ -82,18 +156,22 @@ server:
 
 `certFile` and `keyFile` must be supplied together, and `clientAuth: required` also requires `caCerts`.
 
+---
+
 ## Parent-exit watchdog
 
-When embedding a compiled binary as a child process, launch it with `--watch-stdin` (or `HARNEST_WATCH_STDIN=1`):
+When embedding a compiled binary as a child process, pass launcher flags before `serve` or `run` (or set `HARNEST_WATCH_STDIN=1`):
 
 ```bash
-./dist/agent serve --server-config ./server.yaml --watch-stdin
+./dist/agent --server-config ./server.yaml --watch-stdin serve
 ```
 
 Closing stdin shuts the agent down cleanly so it never becomes an orphaned background process.
 
+---
+
 ## Environment interpolation and compiled configs
 
-In YAML, `${NAME}` must occupy the entire field value (not `${HOST}:8080`). Missing or invalid values stop startup with an explicit error. Pass `--server-config ./server.yaml` to override settings on a compiled executable without rebuilding.
+In YAML, `${NAME}` must occupy the entire field value (not `${HOST}:8080`). Missing or invalid values stop startup with an explicit error. Pass `--server-config ./server.yaml` before `serve` or `run` to override settings on a compiled executable without rebuilding.
 
-See the [Go SDK reference](/harnest/reference/api/go-sdk) for every `ServerConfig` field and the [CLI reference](/harnest/reference/api/cli) for serve flags.
+See the [server configuration reference](/harnest/reference/server-configuration), [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), [Node SDK reference](/harnest/reference/api/node-sdk), and [CLI reference](/harnest/reference/api/cli) for all fields and serve flags.

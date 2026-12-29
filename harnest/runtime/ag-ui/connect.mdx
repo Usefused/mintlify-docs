@@ -1,17 +1,18 @@
 ---
-icon: "plug"
 title: "Connect any AG-UI client"
 sidebarTitle: "Connect any client"
 description: "Send messages to POST /agui from JavaScript or any other language, continue a conversation, and stop a run."
 ---
 
-Use this page if you write your own interface, or work in a language without an AG-UI library. For React, start with [CopilotKit](/harnest/runtime/ag-ui/copilotkit).
+Connect any custom frontend or HTTP client directly to `POST /agui` using server-sent events—no UI framework required. For React, start with [CopilotKit](/harnest/runtime/ag-ui/copilotkit).
+
+---
 
 ## Send a message
 
-<CodeGroup>
+<CodeGroup dropdown>
 
-```js JavaScript
+```js JavaScript icon="js"
 import { HttpAgent } from '@ag-ui/client';
 
 const agent = new HttpAgent({
@@ -26,7 +27,7 @@ await agent.runAgent({}, {
 });
 ```
 
-```bash curl
+```bash curl icon="terminal"
 curl -sS -N http://127.0.0.1:1907/agui \
   -H 'Content-Type: application/json' \
   -d '{
@@ -38,7 +39,7 @@ curl -sS -N http://127.0.0.1:1907/agui \
   }'
 ```
 
-```text Response
+```text Response icon="code"
 data: {"type": "RUN_STARTED", "threadId": "demo-thread", "runId": "run-1"}
 
 data: {"type": "TEXT_MESSAGE_START", "messageId": "msg-99d1", "role": "assistant"}
@@ -56,31 +57,29 @@ The answer is a stream of server-sent events, one JSON object per `data:` line. 
 
 If your agent requires sign-in, send the same header as for the [HTTP API](/harnest/runtime/serving/neutral-api). With `HttpAgent`, pass `headers: { Authorization: 'Bearer …' }`.
 
+---
+
 ## Continue the conversation
 
-Use the same `threadId` with a new `runId`. Harnest keeps the conversation, so the last message is enough:
+Use the same `threadId` with a new `runId`. Harnest keeps the conversation history on the server, so sending only the latest user message is enough (AG-UI libraries that resend the full array also work—Harnest reads the last user message and ignores earlier entries):
 
-```json
+```jsonc title="POST /agui request payload fields" expandable
 {
-  "threadId": "demo-thread",
-  "runId": "run-2",
-  "messages": [
-    {"id": "m2", "role": "user", "content": "And in French?"}
+  "threadId": "demo-thread", // optional — conversation ID scoped to the signed-in user (auto-generated if omitted)
+  "runId": "run-2",          // optional — identifier for this request (auto-generated if omitted)
+  "messages": [              // optional — last item must be a user text message; empty array creates the thread without invoking the agent
+    { "id": "m2", "role": "user", "content": "And in French?" }
   ]
 }
 ```
 
-AG-UI libraries send the whole history each time. That is fine. Harnest uses the last user message and ignores the rest.
-
-| Field | Rules |
-|---|---|
-| `threadId` | The conversation. It belongs to the signed-in user, so two users can use the same ID without meeting. Leave it out, and Harnest makes one |
-| `runId` | This request. Leave it out, and Harnest makes one |
-| `messages` | The last one must be the user's, with text. An empty list creates the thread and does not call the agent |
+---
 
 ## Know when it is done
 
-`RUN_FINISHED` means that this request is over. It does not always mean that the agent is finished. Look at what comes with it:
+`RUN_FINISHED` ends the current HTTP stream, not necessarily the overall turn. Inspect its fields and the latest assistant message to decide whether the agent is done or waiting for client input.
+
+<Accordion title="RUN_FINISHED outcomes (5 cases)">
 
 | In `RUN_FINISHED` | What to do |
 |---|---|
@@ -90,7 +89,11 @@ AG-UI libraries send the whole history each time. That is fine. Harnest uses the
 | The last message has a tool call without a result | The browser must [run a tool](/harnest/runtime/ag-ui/interactions#run-a-tool-in-the-browser) |
 | `result.status` is `in_progress` | The agent waits for [slow work](/harnest/runtime/ag-ui/interactions#wait-for-slow-work) |
 
+</Accordion>
+
 While the agent waits for the user, a new message gets `409` with "Resolve every pending interaction before sending new input".
+
+---
 
 ## Handle errors
 
@@ -101,9 +104,13 @@ While the agent waits for the user, a new message gets `409` with "Resolve every
 
 After an error, the user can send another message on the same thread.
 
+---
+
 ## Stop a run
 
 Close the connection. With `HttpAgent`, call `agent.abortRun()`. Harnest stops the agent as soon as it can. A tool that has already done something, such as sending an email, is not undone.
+
+---
 
 ## Never trust these fields for security
 

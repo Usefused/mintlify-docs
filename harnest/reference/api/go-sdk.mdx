@@ -1,272 +1,711 @@
 ---
 title: "Go SDK reference"
 sidebarTitle: "Go SDK"
-description: "Complete API reference for sdk/go/harnest, sdk/go/unit, sdk/go/stores/postgres, and sdk/go/stores/redis."
-icon: "code"
+description: "API reference for github.com/usefused/harnest/sdk/go/harnest, harnest.dev/harnest/embedded, and Go store adapters."
 ---
 
-Use the Go SDK to author native Harnest agents, deterministic workflow graphs, models, tools, tasks, cron jobs, lifecycle hooks, extensions, and custom storage providers. All core packages depend only on the Go standard library; database adapters live in separate Go submodules under `sdk/go/stores/`.
+Use the Go SDK to build folder units (`tools/`, `tasks/`, `cron/`, `lifecycle/`), code-first agents and graphs (`agent.go`), extensions, standalone unit binaries, and in-process embedded runtimes. Core packages depend only on the Go standard library; database adapters live in separate Go submodules under `sdk/go/stores/`.
 
-- App authoring & runtime bridge: `github.com/usefused/harnest/sdk/go/harnest`
-- In-process Go embedding: `harnest.dev/harnest/embedded`
-- Company project packs (`pack.go`): `github.com/usefused/harnest/sdk/go/pack`
-- Unit worker SDK: `github.com/usefused/harnest/sdk/go/unit`
-- PostgreSQL session store: `github.com/usefused/harnest/sdk/go/stores/postgres`
-- Redis session store: `github.com/usefused/harnest/sdk/go/stores/redis`
+```go title="Imports"
+import (
+	"github.com/usefused/harnest/sdk/go/harnest"         // Authoring, units, lifecycle, providers
+	"harnest.dev/harnest/embedded"                       // In-process runtime embedding
+	"github.com/usefused/harnest/sdk/go/stores/postgres" // Optional PostgreSQL session store
+	"github.com/usefused/harnest/sdk/go/stores/redis"    // Optional Redis session store
+)
+```
 
-## In-process embedding (`harnest.dev/harnest/embedded`)
+---
 
-Boots Go-authored Harnest Loop applications directly inside a Go host process with isolated `harnest.Registry` instances, zero subprocesses, and zero TCP sockets.
+## In-process embedding
 
-| Symbol | Signature / role |
-| --- | --- |
-| `Start(ctx, root, opts) (*Runtime, error)` | Initializes `root` in-process, applies optional `Options.Packs` non-relaxably, and returns a live `*Runtime`. |
-| `Options` | `Registry *harnest.Registry`, `Name`, `BaseDir`, `MaxConcurrency`, `MaxBodyBytes`, `RequestTimeout`, `ProtectedStatePrefixes []string`, `Packs []string`, `Logger`, `HTTPClient`. |
-| `(*Runtime).Run(ctx, req, emit)` | Invokes the entrypoint directly in memory (`RunRequest` → `RunResult{RunID, SessionID, Status, OutputText, Output, ErrorCode, ErrorMessage}`). |
-| `(*Runtime).Resume(ctx, req, emit)` | Continues a suspended turn (`ResumeRequest` with `Approved` or `ToolOutput`). |
-| `(*Runtime).Handler()` | Returns the wrapped in-process `http.Handler` (panic recovery, body limits, non-streaming timeouts). |
-| `(*Runtime).RoundTripper()` | Returns an in-memory `http.RoundTripper` targeting the runtime handler with zero TCP sockets. |
-| `(*Runtime).ToolNames()` | Returns sorted tool names registered in the compiled IR. |
-| `(*Runtime).Close()` | Idempotently releases runtime resources and any temporary pack staging directory. |
-| `NewHandlerRoundTripper(h)` | Wraps any `http.Handler` as an in-memory `http.RoundTripper`. |
+Import `harnest.dev/harnest/embedded` to boot a Go `*harnest.Agent`, `*harnest.Graph`, or compiled bundle directly inside your Go process with isolated registries, zero subprocesses, and zero TCP sockets.
 
-## Company packs (`sdk/go/pack`)
+### embedded.Runtime
 
-Zero-dependency Go library for authoring `pack.go` project lifecycle hooks, custom branded CLI subcommands, coding-IDE skills, and Python package declarations. Harnest compiles `pack.go` offline against the embedded Go SDK and precompiles it into `_prebuilt_pack_runner` inside stamped binaries.
+Start an embedded runtime from code or a bundle directory, run turns, stream events, or mount its HTTP handler on your own mux.
 
-| Symbol | Signature / role |
-| --- | --- |
-| `WritePolicy` | `IfMissing` (`"if_missing"`, default) or `Managed` (`"managed"`, updates/deletes only when ownership SHA-256 digest matches). |
-| `Config` | `SchemaVersion int`, `TemplatesDir string`, `Skills []string`, `Packages []string`, `Options []OptionSpec`. |
-| `OptionSpec` | `Name`, `Description`, `Required bool`, `Default`, `Choices []string`. |
-| `New(cfg Config) *Pack` | Constructs a pack definition (`SchemaVersion` defaults to `1`). |
-| `(*Pack).Initialize(fn)` | Registers `func(*Context) (*ChangePlan, error)` executed during `init --pack`. |
-| `(*Pack).Migration(from, to, fn)` | Registers a version upgrade hook executed during `upgrade` (shortest BFS path). |
-| `(*Pack).Command(name, help, fn)` | Registers `func(*CommandContext) error` exposed via `pack run` and stamped branded binaries. |
-| `(*Pack).AddSkills(paths...)` | Appends pack-relative coding-IDE skill folders containing `SKILL.md`. |
-| `(*Pack).AddPackages(specs...)` | Appends PEP 508 requirements or pack-relative `.whl` / directory paths. |
-| `Plan(items...) *ChangePlan` | Flattens `Operation` values and nested `*ChangePlan` values in order. |
-| `(*Context).Files()` | `WriteText`, `FromTemplate`, `FromFile`, `Delete` (all accept optional `WritePolicy`). |
-| `(*Context).YAML()` | `Set(path, key, value, policy...)`, `RenameKey(path, source, destination, policy...)`. |
-| `(*Context).Option(name)` | Returns the validated option value for `name`. |
-| `CommandContext` | `Args []string`, `PackDir`, `WorkDir`, `Stdin`, `Stdout`, `Stderr`. |
-| `Run(p *Pack)` | Executes the pack runner protocol (`--describe`, `--plan-init`, `--plan-migrate`, `--run-command`). |
+```go title="embedded.Start, StartBundle, Options & Runtime methods" expandable
+// Start from a Go *harnest.Agent or *harnest.Graph, or open a compiled bundle directory:
+rt, err := embedded.Start(ctx, root, embedded.Options{
+	Registry:               harnest.NewRegistry(), // optional — isolated registry for hooks, tools, providers
+	Name:                   "support",             // optional — logical application name
+	BaseDir:                ".",                   // optional — base dir for relative instructions/skills/TLS files
+	Workspace:              nil,                   // optional — enables local Playground / workspace endpoints
+	MaxConcurrency:         8,                     // optional — max concurrent turns (default: 8)
+	MaxBodyBytes:           1 << 20,               // optional — HTTP body limit in bytes (default: 1 MiB)
+	RequestTimeout:         30 * time.Minute,      // optional — per-request timeout (default: 30m)
+	ProtectedStatePrefixes: []string{"_internal"}, // optional — state prefixes clients cannot overwrite
+	Logger:                 slog.Default(),        // optional — structured runtime logger
+	HTTPClient:             http.DefaultClient,    // optional — custom outbound HTTP client
+})
+rt, err = embedded.StartBundle(ctx, "./dist/support-agent", embedded.Options{Name: "support"})
 
-## Entrypoint and bridge (`sdk/go/harnest`)
+// Methods on *embedded.Runtime:
+res, err := rt.Run(ctx, runReq, func(ev embedded.StreamEvent) {}) // emit callback is optional (pass nil to skip)
+res, err  = rt.Resume(ctx, resumeReq, nil)                        // resume a suspended approval or client-tool turn
+ev, err  := rt.Evaluate(ctx, embedded.Evaluation{})               // replay offline eval suite
+handler  := rt.Handler()                                          // http.Handler for mounting on your own mux
+tripper  := rt.RoundTripper()                                     // in-memory http.RoundTripper (zero sockets)
+baseURL, err := rt.Serve(embedded.ListenOptions{})                // start HTTP listener on loopback/port
+tools    := rt.ToolNames()                                        // sorted registered tool names
+err       = rt.Close()                                            // idempotent graceful shutdown
+```
 
-`RunApp` connects a compiled Go agent executable to the Harnest CLI and runtime bridge using three mutually exclusive flags: `--emit-ir` (prints `AppManifest` JSON to stdout), `--serve-units` (serves unit protocol v1 with `describe.app` over stdin/stdout), and `--serve-app` (starts a loopback HTTP bridge bound to `--addr`, default `127.0.0.1:0`, protected by `HARNEST_APP_BRIDGE_TOKEN`).
+### RunRequest, ResumeRequest, and RunResult
 
-| Symbol | Signature / role |
-| --- | --- |
-| `RunApp` | `RunApp(root any, args []string) error` — runs against `DefaultRegistry()` using `os.Stdin`/`os.Stdout`. |
-| `(*Registry).RunApp` | `RunApp(root any, args []string) error` |
-| `(*Registry).RunAppWithWriter` | `RunAppWithWriter(ctx context.Context, root any, args []string, stdout io.Writer) error` |
-| `(*Registry).RunAppWithIO` | `RunAppWithIO(ctx context.Context, root any, args []string, stdin io.Reader, stdout io.Writer) error` |
-| `(*Registry).StartServer` | `StartServer(ctx context.Context, root any, addr string) (*AppServer, error)` — starts managed resources, unit runner, and loopback HTTP bridge. |
-| `(*Registry).StartInProcess` | `StartInProcess(ctx context.Context, root any, cbTransport http.RoundTripper) (http.Handler, *AppManifest, func(context.Context) error, error)` — runs without opening a TCP port. |
-| `AppServer` | Exposes `Addr() string`, `Wait()`, and `Shutdown(ctx context.Context) error`. |
-| `NewRegistry` / `DefaultRegistry` / `ResetDefaultRegistry` | Create, read, or reset the process-wide `*Registry`. |
-| `IsCompiling` | Reports `true` when `HARNEST_COMPILING=1` during offline IR emission. |
-| `UnitBinary` | `UnitBinary(projectDir string) string` — resolves a packaged unit binary path. |
-| `SchemaFor[T]` / `SchemaFromType` | Generate JSON Schema maps from Go types. |
-| `Bool` / `Int` / `Float64` / `String` | Pointer helpers for optional config fields. |
+Request, resumption, response, and streaming event structs used with `rt.Run` and `rt.Resume`.
+
+```go title="embedded.RunRequest, ResumeRequest, RunResult & StreamEvent" expandable
+// Pass to rt.Run(ctx, req, emit):
+runReq := embedded.RunRequest{
+	Input:     "Where is order A-101?", // required — prompt string or structured payload
+	SessionID: "sess-1",                // optional — conversation session ID
+	UserID:    "user-1",                // optional — authenticated user scoping sessions & approvals
+	RunID:     "",                      // optional — caller-supplied run ID (auto-generated if omitted)
+	State:     map[string]any{},        // optional — initial public session state patch
+	Claims:    map[string]any{},        // optional — verified auth claims
+	Metadata:  map[string]any{},        // optional — additional per-turn metadata
+}
+
+// Pass to rt.Resume(ctx, req, emit) when res.Status == "suspend":
+approved := true
+resumeReq := embedded.ResumeRequest{
+	ContinuationID: res.Suspend.ContinuationID, // required — from RunResult.Suspend
+	SessionID:      "sess-1",                   // required — owning session ID
+	UserID:         "user-1",                   // optional — owning user ID
+	Approved:       &approved,                  // optional — set for human-approval waits
+	ToolOutput:     nil,                        // optional — set for client-hosted tool waits
+	State:          map[string]any{},           // optional — state patch on resume
+	Claims:         map[string]any{},           // optional — verified auth claims
+}
+
+// Returned by rt.Run and rt.Resume:
+type RunResult struct {
+	RunID        string            // executed run identifier
+	SessionID    string            // conversation session identifier
+	Status       string            // "done", "suspend", or "failed"
+	OutputText   string            // final assistant reply text
+	Output       any               // structured output when OutputSchema is set
+	Suspend      *SuspendInfo      // pending approval/client-tool metadata when Status == "suspend"
+	StateDelta   map[string]any    // public session state mutations produced by the turn
+	ErrorCode    string            // machine-readable code when Status == "failed"
+	ErrorMessage string            // human-readable detail when Status == "failed"
+	Retryable    bool              // whether the failure is transient
+	Metadata     map[string]any    // additional response metadata
+}
+
+// Delivered to emit(ev) during streaming:
+type StreamEvent struct {
+	Type string         // event type (e.g. text.delta, tool.call, tool.result, turn.done)
+	Data map[string]any // event payload
+}
+```
+
+---
 
 ## Agents and graphs
 
-### `AgentConfig` and `NewAgent`
+Define single agents, delegated subagents, or multi-step workflows in `agent.go` or embedded Go applications.
 
-Construct an agent with `NewAgent(cfg AgentConfig) *Agent` (or `SubAgent(cfg AgentConfig) *Agent` to register a delegated child agent in `DefaultRegistry()`). History constants are `HistorySession` (`"session"`, default), `HistoryTurn` (`"turn"`), and `HistoryNone` (`"none"`).
+### AgentConfig and NewAgent
 
-| Field | Type | Description |
-| --- | --- | --- |
-| `Name` | `string` | Agent identifier (trimmed). |
-| `Description` | `string` | Short summary used in A2A cards and subagent routing. |
-| `Instruction` | `string` | Inline system instructions. |
-| `InstructionFile` | `string` | Path to a Markdown instruction file. |
-| `Model` | `*Model` | Model connector (defaults to `FromOpenAIEnvironment()`). |
-| `History` | `string` | `HistorySession`, `HistoryTurn`, or `HistoryNone`. |
-| `InputSchema`, `OutputSchema` | `map[string]any` | Optional JSON Schemas for structured I/O. |
-| `OutputKey` | `string` | Session state key receiving the agent output. |
-| `Tools` | `[]*ToolDef` | Model-callable server or client tools. |
-| `MCP` | `[]*MCPServer` | Attached MCP servers. |
-| `Skills` | `[]string` | Allowed progressive-disclosure skill IDs. |
-| `SkillSelection` | `*SkillSelector` | Dynamic selector from `DecisionSkillSelector(max)` or `KeywordSkillSelector(max)` with optional `.WithThreshold(float64)`. |
-| `Subagents` | `[]*Agent` | Child agents for delegation. |
-| `Sandboxes`, `Permissions` | `[]string` | Named sandbox profiles and required permissions. |
-| `MaxSteps`, `MaxTokens`, `MaxToolConcurrency`, `DoomLoopThreshold` | `int` | Turn-loop execution bounds. |
-| `Compaction` | `*CompactionConfig` | `{Enabled bool, TriggerRatio float64}` automatic history compaction. |
-| `TokenPolicy` | `*TokenPolicy` | Token caps, turn retention, truncation, `ToolSelector`, and `RequestTransform`. |
-| `OutputPolicy` | `*OutputPolicy` | Visibility controls for tool activity, thinking, decision results, and metadata. |
+Construct a root agent with `harnest.NewAgent(cfg)` or a delegated child with `harnest.SubAgent(cfg)`.
 
-### `GraphConfig`, `NewGraph`, and edges
+```go title="AgentConfig & TokenPolicy — all fields and options" expandable
+root := harnest.NewAgent(harnest.AgentConfig{
+	Name:               "support",                        // required — agent identifier
+	Description:        "Answers order questions.",       // optional — shown in A2A cards & subagent routing
+	Instruction:        "Be concise.",                    // optional — inline system instructions
+	InstructionFile:    "instructions.md",                // optional — Markdown instruction file path
+	Model:              harnest.FromOpenAIEnvironment(),  // optional — defaults to FromOpenAIEnvironment()
+	History:            harnest.HistorySession,           // optional — HistorySession (default), HistoryTurn, HistoryNone
+	InputSchema:        nil,                              // optional — JSON Schema validating input
+	OutputSchema:       nil,                              // optional — JSON Schema enforcing structured output
+	OutputKey:          "",                               // optional — session state key receiving output
+	Tools:              []*harnest.ToolDef{},             // optional — server and client tools
+	MCP:                []*harnest.MCPServer{},           // optional — attached MCP servers
+	Skills:             []string{},                       // optional — allowed progressive-disclosure skill IDs
+	SkillSelection:     harnest.DecisionSkillSelector(3), // optional — DecisionSkillSelector(max) or KeywordSkillSelector(max) + .WithThreshold(f)
+	Subagents:          []*harnest.Agent{},               // optional — child agents (also harnest.SubAgent(cfg))
+	Sandboxes:          []string{},                       // optional — named sandbox profiles
+	Permissions:        []string{},                       // optional — required Agent Runtime Principal permissions
+	MaxSteps:           0,                                // optional — max model/tool loop iterations
+	MaxTokens:          0,                                // optional — turn token cap
+	MaxToolConcurrency: 0,                                // optional — max parallel tool calls per step
+	DoomLoopThreshold:  0,                                // optional — repeated identical tool-call cutoff
+	Compaction: &harnest.CompactionConfig{                // optional — automatic history compaction
+		Enabled:      true,
+		TriggerRatio: 0.8,
+	},
+	TokenPolicy: &harnest.TokenPolicy{                    // optional — token caps, truncation, callbacks
+		Enabled:              harnest.Bool(true),         // optional — enable token accounting
+		Observe:              harnest.Bool(true),         // optional — emit token budget observations
+		Enforce:              harnest.Bool(true),         // optional — enforce caps
+		MaxInputTokens:       0,                          // optional — input token cap per run
+		MaxOutputTokens:      0,                          // optional — output token cap per run
+		MaxTotalTokens:       0,                          // optional — combined token cap per run
+		MaxModelCalls:        0,                          // optional — max model calls per run
+		ContextWindow:        0,                          // optional — model context window size
+		ReserveOutputTokens:  0,                          // optional — reserved output headroom
+		OutputTokenParameter: "max_tokens",               // optional — "max_tokens", "max_completion_tokens", or "max_output_tokens"
+		KeepRecentTurns:      0,                          // optional — turns kept verbatim on trim
+		MaxToolResultChars:   0,                          // optional — truncate oversized tool outputs
+		OnExceed:             "compact",                  // optional — "error", "compact", "truncate", or "warn"
+		DryRun:               false,                      // optional — log actions without mutating requests
+		ToolSelector:         nil,                        // optional — per-turn tool filter callback
+		RequestTransform:     nil,                        // optional — outbound request transform callback
+		CountTokens:          nil,                        // optional — custom token counter callback
+		Observer:             nil,                        // optional — content-free token report observer
+	},
+	OutputPolicy: nil, // optional — see OutputPolicy below
+})
+```
 
-`START` (`"START"`) and `END` (`"END"`) mark graph boundaries. `JoinNode()` returns a `JoinNodeDef` synchronization barrier.
+### GraphConfig and NewGraph
 
-| Symbol | Signature / fields |
-| --- | --- |
-| `GraphConfig` | `Name string`, `Description string`, `MaxConcurrency int`, `Nodes map[string]any`, `Edges []GraphEdge`, `OutputSchema map[string]any`. |
-| `NewGraph(cfg)` | Returns `*Graph` with `Name() string` and `Config() GraphConfig`. |
-| `Edge(source, target, route...)` | Builds a `GraphEdge` with optional string route label. |
-| `EdgeWithRoute(from, to, route)` | Builds a `GraphEdge` preserving typed `string`, `bool`, numeric, or slice route guards. |
-| `GraphContext` | Read-only node metadata (`GraphName`, `NodeID`, `InvocationID`, `SessionID`, `Step`, `State`, `Metadata`, `Principal`) with `Clone()`. |
+Connect agents, tools, remote agents, and fan-in joins into a directed workflow with `harnest.NewGraph(cfg)`.
+
+```go title="GraphConfig, Edges, JoinNode & GraphContext" expandable
+workflow := harnest.NewGraph(harnest.GraphConfig{
+	Name:           "triage_flow", // required — graph identifier
+	Description:    "Triage flow", // optional — workflow summary
+	MaxConcurrency: 4,             // optional — max parallel fan-out branches
+	OutputSchema:   nil,           // optional — JSON Schema for final graph output
+	Nodes: map[string]any{         // required — node ID -> *Agent, subagents/<name> string ref, *ToolDef, *RemoteAgent, or harnest.JoinNode()
+		"triage":  triageAgent,
+		"billing": "billing",      // string references subagents/billing/ by folder name
+		"merge":   harnest.JoinNode(),
+	},
+	Edges: []harnest.GraphEdge{    // required — connect harnest.START, node IDs, and harnest.END
+		harnest.Edge(harnest.START, "triage"),
+		harnest.Edge("triage", "billing", "invoice"),   // optional string route label
+		harnest.EdgeWithRoute("triage", "merge", true), // typed string, bool, numeric, or slice route guard
+		harnest.Edge("billing", "merge"),
+		harnest.Edge("merge", harnest.END),
+	},
+})
+
+// GraphContext (passed to graph callbacks; supports .Clone()):
+// Fields: GraphName, NodeID, InvocationID, SessionID, Step, State, Metadata, Principal
+```
+
+---
 
 ## Models and providers
 
-API style constants: `APIStyleResponses` (`"responses"`), `APIStyleChatCompletions` (`"chat_completions"`), `APIStyleAnthropicMessages` (`"anthropic_messages"`), and `APIStyleGemini` (`"gemini"`).
+Configure built-in providers (OpenAI, OpenAI-compatible gateways, Ollama, Anthropic, Gemini), private TLS certificates, or deferred runtime constructors. For cloud SDKs (AWS Bedrock, Vertex AI, Azure OpenAI) or custom packages like LiteLLM, plug your client in through `harnest.Lifecycle.ModelProvider`.
 
-| Constructor | Defaults |
-| --- | --- |
-| `NewModel(cfg ModelConfig)` | Defaults `ID` to `"default"`, `Provider` to `"openai"`, `APIStyle` to `APIStyleChatCompletions`, and registers on `DefaultRegistry()`. |
-| `FromOpenAIEnvironment()` | Uses `OPENAI_MODEL`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `AllowEmptyAPIKey: true`. |
-| `BedrockModel(modelID, opts...)` | `ID: "bedrock"`, `Provider: "bedrock"`, `APIStyle: APIStyleAnthropicMessages`. |
-| `VertexModel(modelID, opts...)` | `ID: "vertex"`, `Provider: "vertex"`, `APIStyle: APIStyleGemini`. |
-| `AzureOpenAIModel(deployment, opts...)` | `ID: "azure_openai"`, `Provider: "azure_openai"`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`. |
-| `NewDeferredModel(placeholder, factory)` | Defers runtime model construction when `IsCompiling()` is `true`; exposes `Resolve()`, `Model()`, and `PlaceholderConfig()`. |
+### ModelConfig and NewModel
 
-### `ModelConfig`
+Full configuration options and convenience constructors for primary, small, and decision models.
 
-| Field | Type | Description |
-| --- | --- | --- |
-| `ID`, `Provider`, `APIStyle` | `string` | Logical model key, provider name, and wire protocol style. |
-| `Model`, `ModelEnv` | `string` | Model slug and env var override. |
-| `BaseURL`, `BaseURLEnv` | `string` | Upstream endpoint URL and env var override. |
-| `APIKey`, `APIKeyEnv`, `AllowEmptyAPIKey` | `string` / `bool` | Secret key (`json:"-"`), env var name, and local-endpoint opt-in. |
-| `Headers`, `HeadersEnv` | `map[string]string` | Static headers and env-expanded headers (`${VAR}` or var name). |
-| `Thinking`, `ThinkingEnabled`, `ThinkingBudget`, `ReasoningEffort` | `*bool` / `*int` / `string` | Provider reasoning controls. |
-| `PromptCache` | `*bool` | Opt-in prompt caching. |
-| `Temperature`, `TopP`, `MaxOutputTokens` | `*float64` / `*int` | Sampling parameters. |
-| `MaxAttempts`, `InitialBackoffMs` | `int` | Retry configuration. |
-| `AzureDeployment`, `AzureAPIVersion`, `BedrockRegion`, `VertexProject`, `VertexLocation`, `CredentialsFile`, `ProviderPackage` | `string` | Cloud connector metadata. |
-| `Lifecycle` | `ModelLifecycle` | Optional per-model transport and request/response hooks. |
+```go title="ModelConfig, TLS & deferred constructors — all fields" expandable
+// Built-in HTTP model or custom Lifecycle.ModelProvider target:
+m := harnest.NewModel(harnest.ModelConfig{
+	ID:               "default",                       // optional — defaults to "default"
+	Provider:         "openai",                        // optional — "openai", "openai_compatible", "anthropic", "gemini", "ollama", or a Lifecycle.ModelProvider name
+	APIStyle:         harnest.APIStyleChatCompletions, // optional — APIStyleChatCompletions (default), APIStyleResponses, APIStyleAnthropicMessages, APIStyleGemini
+	Model:            "gpt-5-mini",                    // optional — literal model slug (or set ModelEnv)
+	ModelEnv:         "OPENAI_MODEL",                  // optional — env var overriding Model
+	BaseURL:          "",                              // optional — literal endpoint URL (or set BaseURLEnv)
+	BaseURLEnv:       "OPENAI_BASE_URL",               // optional — env var overriding BaseURL
+	APIKey:           "",                              // optional — raw key (json:"-"; prefer APIKeyEnv)
+	APIKeyEnv:        "OPENAI_API_KEY",                // optional — env var holding API key
+	AllowEmptyAPIKey: false,                           // optional — true for local/unauthenticated endpoints
+	Headers:          map[string]string{},             // optional — static HTTP headers
+	HeadersEnv:       map[string]string{},             // optional — env-expanded headers ("VAR" or "${VAR}")
+	Temperature:      harnest.Float64(0.2),            // optional — sampling temperature
+	TopP:             harnest.Float64(0.9),            // optional — nucleus sampling
+	MaxOutputTokens:  harnest.Int(2048),               // optional — max completion tokens
+	Thinking:         harnest.Bool(false),             // optional — enable provider thinking/reasoning
+	ThinkingEnabled:  harnest.Bool(false),             // optional — tri-state thinking toggle (overrides Thinking)
+	ThinkingBudget:   harnest.Int(1024),               // optional — reasoning token budget
+	ReasoningEffort:  "medium",                        // optional — reasoning effort level
+	PromptCache:      harnest.Bool(true),              // optional — opt-in prompt caching
+	MaxAttempts:      3,                               // optional — retry attempts on transient errors
+	InitialBackoffMs: 250,                             // optional — initial retry backoff in ms
+	TLS: &harnest.ModelTLS{                            // optional — custom CA / mutual TLS for private gateways
+		CAFile:   "certs/ca.pem",
+		CertFile: "certs/client.pem",
+		KeyFile:  "certs/client.key",
+	},
+})
 
-### `ModelLifecycle` and `ModelProvider`
+// Convenience constructors:
+_ = harnest.FromOpenAIEnvironment() // OPENAI_MODEL, OPENAI_BASE_URL, OPENAI_API_KEY, AllowEmptyAPIKey: true
+_ = harnest.NewDeferredModel(placeholderCfg, func() (*harnest.Model, error) {
+	return harnest.FromOpenAIEnvironment(), nil // resolved at runtime, skipped when harnest.IsCompiling() == true
+})
+```
 
-Embed `BaseModelLifecycle` to override only the methods you need:
+### Model provider and lifecycle types
 
-- `CreateTransport(ctx, model ModelConfig) (*http.Client, error)`
-- `BeforeRequest(ctx, req *http.Request, body map[string]any, model ModelConfig) (map[string]any, error)`
-- `AfterResponse(ctx, res ModelStreamResult, model ModelConfig) (ModelStreamResult, error)`
-- `OnError(ctx, err error, model ModelConfig)`
-- `Close(ctx, model ModelConfig) error`
+Register custom LLM clients (LiteLLM, Bedrock, Vertex AI, Azure OpenAI, or internal wrappers) via `harnest.Lifecycle.ModelProvider(name, fn)` and request/response hooks via `harnest.Lifecycle.ModelLifecycle(modelID, hooks)`.
 
-Custom provider factories implement `ModelProvider` (`BuildModel(cfg ModelConfig) (*Model, error)`) or use `ModelProviderFunc`, registered via `RegisterModelProvider(name, provider)`.
+Message and streaming types: `ModelMessage`, `ModelContentPart`, `ModelToolSchema`, `ModelToolCall`, `ModelUsage`, `ModelStreamResult`, `ModelStreamRequest`, `ModelProviderRequest`, `ModelLifecycleHooks`.
 
-Message/streaming types: `ModelMessage`, `ModelContentPart`, `ModelToolSchema`, `ModelToolCall`, `ModelUsage`, `ModelStreamResult`, `ModelStreamRequest`, `ModelStreamEvent`.
+---
 
-## Tools, tasks, crons, MCP, and remote agents
+## Tools, tasks, crons, and hooks
 
-| Function | Purpose |
-| --- | --- |
-| `Tool[In](name, description, fn)` | Declares and registers a server tool (`fn func(*unit.Ctx, In) (any, error)`). Fluent methods: `Approval(prompt)`, `OnDeny(policy)`, `EndRunOnDeny()`, `Durable()`, `Timeout(d)`, `OnResume(fn)`, `WithOutputSchema(schema)`, `Permission(perm)`, `ApprovalTimeout(secs)`, `ClientToolTimeout(secs)`, `PrivateInput()`, `PrivateInputResponse(msg)`. |
-| `ClientTool[In](name, description)` | Declares a schema-only client/browser-executed tool. |
-| `PrivateInput[In](name, description)` | Declares a schema-only one-shot private input tool excluded from durable history. |
-| `Task[In](name, description, fn)` | Declares a background task (default queue `"default"`, 3 retries). Fluent: `Queue(q)`, `MaxRetries(n)`, `Durable()`, `Timeout(d)`. |
-| `Cron(name, schedule, fn)` / `CronTask(name, schedule, taskName)` | Declares a 5-field UTC cron job inline or targeting a registered task. Fluent: `Description(desc)`, `Queue(q)`, `MaxRetries(n)`, `Durable()`, `Timeout(d)`. |
-| `NewMCPServer(name, cfg MCPConfig)` | Configures a `stdio` (when `Command` is set) or `streamable_http` (default for `URL`) MCP server with filtering, headers env, approvals, permissions, resources, prompts, subscriptions, and `MaxContentBytes`. |
-| `NewRemoteAgent(cfg RemoteAgentConfig)` | Configures an external A2A/HTTP remote agent (`AsTool()`, `AsNode()`). |
-| `NewA2AClient(endpoint, opts...)` | Pure-stdlib A2A JSON-RPC 2.0/SSE client with `Send`, `SendStream`, `Connect`, `GetTask`, `ListTasks`, `Subscribe`, `Cancel`, `Close`. Options: `WithA2AHTTPClient`, `WithA2ATimeout`, `WithA2AHeaders`, `WithA2AAllowedHosts`, `WithA2AAllowInsecure`. |
-| `NewExtension(name, version)` | Bundles reusable extensions (`Path`, `Entrypoint`, `Requires`, `Capabilities`, `ContributeTools`, `ContributeMCP`, `ContributeSubagents`, `ContributeLifecycle`), registered with `RegisterExtension(ext)`. |
-| `NewCustomHTTPRoute(pattern, handler)` | Registers a custom HTTP route pattern on `DefaultRegistry()`. |
-| `Retryable(err)` / `NonRetryable(err)` / `IsRetryable(err)` | Retry classification helpers. |
+Use `New*` constructors inside folder files (`tools/*.go`, `tasks/*.go`, `cron/*.go`, `lifecycle/*.go`), where the file name and doc comment supply the name and description. Use named constructors (`Tool`, `ClientTool`, `Task`, `Cron`) in `agent.go` or standalone `RunUnits(...)` binaries.
 
-## Unified `harnest.Lifecycle` namespace
+### Tools, tasks, crons, and hook units
 
-`harnest.Lifecycle` (targeting `DefaultRegistry()`) and `reg.Lifecycle()` (targeting an isolated `*Registry`) provide the unified entry point for everything registered in `lifecycle/`, mirroring Python and TypeScript 1:1:
+All unit constructors, fluent modifiers, and retry classification helpers in one view.
 
-- **27 phase hooks** (accepting optional `WithOrder(int)`, ascending, default `0`; returning `DropEvent` from `OnEvent` suppresses emission):
-  - **Auth & HTTP**: `Lifecycle.OnAuthenticate`, `Lifecycle.HTTPScope`, `Lifecycle.BeforeHTTP`, `Lifecycle.AfterHTTP`, `Lifecycle.OnHTTPError`, `Lifecycle.HTTPAgentPrincipal`, `Lifecycle.HTTPAgentRuntimePrincipal`
-  - **Agent**: `Lifecycle.BeforeAgent`, `Lifecycle.AfterAgent`, `Lifecycle.OnEvent`, `Lifecycle.OnAgentError`
-  - **Model**: `Lifecycle.BeforeModel`, `Lifecycle.AfterModel`, `Lifecycle.AfterModelMutator`, `Lifecycle.OnModelError`
-  - **Tool & MCP**: `Lifecycle.BeforeTool`, `Lifecycle.AfterTool`, `Lifecycle.OnToolError`, `Lifecycle.BeforeMCP`, `Lifecycle.AfterMCP`, `Lifecycle.OnMCPError`
-  - **Sessions**: `Lifecycle.BeforeCreateSession`, `Lifecycle.BeforeListSessions`, `Lifecycle.OnSessionCreated`
-  - **Feedback & eval**: `Lifecycle.ConfigureFeedback`, `Lifecycle.BeforeFeedback`, `Lifecycle.AfterFeedback`, `Lifecycle.OnFeedbackError`, `Lifecycle.OnlineEval`
-- **6 lifecycle features & runtime policies**: `Lifecycle.SmallModel`, `Lifecycle.DecisionModel`, `Lifecycle.Memory`, `Lifecycle.Compaction`, `Lifecycle.EvalsImprovement`, `Lifecycle.SkillsImprovement`, `Lifecycle.OutputPolicy`, `Lifecycle.ProtectedStateKeys`, `Lifecycle.ServerConfig`, `Lifecycle.Sandbox`, `Lifecycle.Extension`.
-- **22 typed portable providers**: `Lifecycle.ModelProvider`, `Lifecycle.ModelLifecycle`, `Lifecycle.SessionStore`, `Lifecycle.AssetStore`, `Lifecycle.MemoryStore`, `Lifecycle.DurabilityStore`, `Lifecycle.DurabilityCodec`, `Lifecycle.CustomStore`, `Lifecycle.Credentials`, `Lifecycle.SkillSource`, `Lifecycle.Telemetry`, `Lifecycle.SandboxProvider`, `Lifecycle.HTTPRoute`, `Lifecycle.Resource`, `Lifecycle.TokenCounter`, `Lifecycle.TokenObserver`, `Lifecycle.ToolSelector`, `Lifecycle.RequestTransform`, `Lifecycle.TokenScope`, `Lifecycle.Interaction`, `Lifecycle.OnlineEvaluator`, `Lifecycle.EvalExporter`.
+```go title="Tools, tasks, crons, hooks & all fluent modifiers" expandable
+// Folder tool (tools/refund_order.go) — or named harnest.Tool("refund_order", "desc", fn) in agent.go:
+var RefundOrder = harnest.NewTool(func(ctx *harnest.Ctx, in RefundInput) (any, error) {
+	return map[string]string{"status": "refunded"}, nil
+}).
+	WithDescription("Refund an order.").            // optional — overrides doc comment
+	Approval("Refund order {order_id}?").           // optional — pre-call human confirmation ({field} placeholders)
+	OnDeny("tell_model").                           // optional — "tell_model" (default) or "end_run" (also .EndRunOnDeny())
+	ApprovalTimeout(600).                           // optional — approval wait TTL in seconds
+	Durable().                                      // optional — journal result for crash replay
+	Timeout(30 * time.Second).                      // optional — per-call execution deadline
+	Permission("orders.refund").                    // optional — required Agent Runtime Principal permission
+	WithOutputSchema(map[string]any{}).             // optional — JSON Schema for tool output
+	OnResume(func(ctx *harnest.Ctx, d harnest.Resumption) (any, error) { // optional — handles mid-call ctx.RequestApproval
+		return map[string]bool{"approved": d.Approved}, nil
+	})
 
-Package-level phase hook helpers (`BeforeModel`, `AfterModelMutator`, etc.) and native Go interface registrars (`RegisterSessionStore`, `RegisterMemoryStore`, etc.) also remain available on `*Registry`.
+// Client-executed and one-shot private-input tools (schema-only, handled on the client):
+var OpenTab = harnest.NewClientTool[OpenTabInput]().ClientToolTimeout(120)     // or harnest.ClientTool[In](name, desc)
+var Connect = harnest.NewPrivateInput[SecretInput]().                          // or harnest.PrivateInput[In](name, desc)
+	PrivateInputResponse("connected")                                          // implies ClientTool; excluded from history/telemetry
 
-Key context structs:
+// Queued background task (tasks/send_receipt.go — or harnest.Task(name, desc, fn)):
+var SendReceipt = harnest.NewTask(func(ctx *harnest.Ctx, in ReceiptInput) (any, error) {
+	return map[string]string{"sent": in.OrderID}, nil
+}).
+	Description("Send a receipt email."). // optional
+	Queue("default").                     // optional — default: "default"
+	MaxRetries(3).                        // optional — 0..100, default: 3
+	Durable().                            // optional
+	Timeout(60 * time.Second)             // optional
+// Invoke a task directly from another handler: out, err := SendReceipt.Run(ctx, input)
 
-- `AuthPrincipal` (aliased as `HookPrincipal`): `UserID`, `Claims`, `Credentials`.
-- `AuthRequest`: `Method`, `Path`, `Headers`, `Query`, `Metadata`, `Payload`, plus case-insensitive `Header(name)`.
-- `AgentContext`: `RewriteInput(v)`, `RewriteOutput(v)`, `Finish(v)`, `SetServerStateDelta(delta)`.
-- `ModelContext`: read-only turn facts with `UserID()` and defensive `Claims()`.
-- `ModelCallRequest`: immutable fluent modifiers `WithMessages`, `WithModel`, `HideTools`, `AllowTools`, `AppendDirective`, `ShortCircuit`, `ShortCircuitText`.
-- `ModelCallResponse`: `RewriteOutput(v)`, `Finish(v)`, `SetServerStateDelta(delta)`.
-- `ToolHookContext`: `RewriteInput(v)`, `RewriteOutput(v)`, `Finish(v)`, `SetServerStateDelta(delta)`.
-- `HTTPHookContext`: `Header(name)`, `SetHeader(k, v)`, `RewriteRequest(method, path)`, `Finish(status, body)`.
-- `SessionCreateHookRequest` (`SetHidden`, `SetTTLSeconds`), `SessionListHookQuery` (`SetIncludeHidden`), `MCPHookContext`, `FeedbackHookContext`, `OnlineEvalContext`.
+// Scheduled cron jobs (cron/*.go — or harnest.Cron / harnest.CronTask):
+var DailyReport   = harnest.NewCron("0 9 * * 1-5", func(ctx *harnest.Ctx) (any, error) { return "ok", nil })
+var ScheduledTask = harnest.NewCronTask("0 9 * * 1-5", "send_receipt")
+var DynamicTarget = harnest.NewDynamicCronTask("send_receipt") // allows tools to schedule send_receipt dynamically
+var AgentReminder = harnest.NewAgentTurnCron()                 // allows scheduling a future turn in the session
+
+// Private host-invoked hook units (never shown to models):
+var MyHook     = harnest.NewHook(func(ctx *harnest.Ctx, in HookInput) (any, error) { return nil, nil })
+var NoArgsHook = harnest.NewHookFunc(func(ctx *harnest.Ctx) (any, error) { return nil, nil })
+
+// Error retry helpers:
+_ = harnest.Retryable(err)    // eligible for task/cron retry backoff
+_ = harnest.NonRetryable(err) // fail permanently without retrying
+_ = harnest.IsRetryable(err)  // check whether err is marked retryable
+```
+
+### MCP servers, remote agents, and extensions
+
+Attach MCP servers, delegate to remote A2A agents, call A2A endpoints directly, or bundle reusable extensions.
+
+```go title="MCPConfig, RemoteAgentConfig, A2AClient & Extension — all fields" expandable
+// MCP server (NewMCPServer):
+mcp := harnest.NewMCPServer("catalog", harnest.MCPConfig{
+	Transport:             "streamable_http",              // optional — "streamable_http" (default with URL) or "stdio" (with Command)
+	URL:                   "https://mcp.example.com/mcp",  // optional — required for streamable_http
+	Command:               []string{"npx", "mcp-server"},  // optional — required for stdio
+	Cwd:                   "",                             // optional — working dir for stdio command
+	Env:                   map[string]string{},            // optional — env vars for stdio command
+	HeadersEnv:            map[string]string{"Authorization": "Bearer ${MCP_TOKEN}"}, // optional
+	Prefix:                "catalog_",                     // optional — tool name prefix
+	AllowTools:            []string{},                     // optional — allowlist of MCP tool names
+	DenyTools:             []string{},                     // optional — denylist of MCP tool names
+	TimeoutSeconds:        30,                             // optional — per-call timeout
+	SSEReadTimeoutSeconds: 300,                            // optional — SSE stream read timeout
+	Approval:              "",                             // optional — approval prompt for all tools on this server
+	ApprovalOnDeny:        "tell_model",                   // optional — "tell_model" or "end_run"
+	ApprovalSpec:          nil,                            // optional — fine-grained *IRApprovalSpec
+	Permission:            "",                             // optional — global permission required for server tools
+	ToolPermissions:       map[string]string{},            // optional — per-tool permission map
+	Resources:             false,                          // optional — enable MCP resource reads
+	ResourcesAllow:        []string{},                     // optional — allowed resource URIs/patterns
+	Prompts:               false,                          // optional — enable MCP prompts
+	PromptsAllow:          []string{},                     // optional — allowed prompt names
+	Subscriptions:         []string{},                     // optional — subscribed resource URIs
+	OpenAPISpec:           "",                             // optional — OpenAPI spec path for OpenAPI-to-MCP bridge
+	MaxContentBytes:       0,                              // optional — response payload byte cap
+	OAuth: &harnest.MCPOAuthConfig{                        // optional — per-user OAuth 2.1 + PKCE (streamable_http & sse only)
+		Enabled:          harnest.Bool(true),              // optional — defaults to true when OAuth is non-nil
+		Scopes:           []string{"repo"},                // optional — OAuth scopes to request
+		ClientID:         "",                              // optional — omit for RFC 7591 dynamic client registration
+		ClientSecretEnv:  "GITHUB_MCP_SECRET",             // optional — uppercase env var name (never an inline secret)
+		AuthorizationURL: "",                              // optional — explicit http(s) authorization endpoint override
+		TokenURL:         "",                              // optional — explicit http(s) token endpoint override
+		RegistrationURL:  "",                              // optional — explicit http(s) registration endpoint override
+		RedirectURL:      "",                              // optional — explicit http(s) callback URL override
+		Resource:         "",                              // optional — explicit RFC 8707 resource indicator URL
+	},
+})
+
+// Remote A2A agent & direct A2A client:
+remote := harnest.NewRemoteAgent(harnest.RemoteAgentConfig{
+	Name:          "billing",                     // required
+	Description:   "Handles billing queries.",    // optional
+	URL:           "https://billing.example.com", // required
+	Audience:      "",                            // optional — OAuth/token audience
+	Scopes:        []string{},                    // optional — required scopes
+	HeadersEnv:    map[string]string{},           // optional — env-expanded headers
+	TimeoutSecs:   60,                            // optional — call timeout in seconds
+	Permissions:   []string{},                    // optional — required caller permissions
+	AllowedHosts:  []string{},                    // optional — outbound host allowlist
+	AllowInsecure: false,                         // optional — allow plain HTTP for local testing
+})
+// Use as a tool or graph node: remote.AsTool(), remote.AsNode()
+
+client := harnest.NewA2AClient("https://billing.example.com",
+	harnest.WithA2AHTTPClient(http.DefaultClient),       // optional
+	harnest.WithA2ATimeout(30*time.Second),              // optional
+	harnest.WithA2AHeaders(map[string]string{}),         // optional
+	harnest.WithA2AAllowedHosts("billing.example.com"),  // optional
+	harnest.WithA2AAllowInsecure(),                      // optional
+)
+// Methods: Send, SendStream, Connect, GetTask, ListTasks, Subscribe, Cancel, Close
+
+// Reusable Extension:
+ext := harnest.NewExtension("stock", "0.1.0").
+	ContributeTools(RefundOrder).
+	ContributeMCP(mcp).
+	ContributeSubagents(subAgent).
+	ContributeLifecycle(registerFn, "lifecycle.tool")
+harnest.RegisterExtension(ext)
+```
+
+---
+
+## Execution context (*harnest.Ctx)
+
+Every tool, task, cron, and hook handler receives `*harnest.Ctx` (which embeds `context.Context` for deadline cancellation).
+
+```go title="All methods available on *harnest.Ctx" expandable
+// Identity, metadata, logging & custom model streaming:
+ctx.InvocationID()    // shared ID across one agent run
+ctx.CallID()          // unique ID for this tool/task call
+ctx.SessionID()       // owning conversation session ID
+ctx.IdempotencyKey()  // replay-stable key for external writes
+ctx.Framework()       // executing runtime name
+ctx.AgentName()       // active agent name
+ctx.ParentAgentName() // delegating parent agent name (empty for root)
+ctx.Depth()           // subagent nesting depth (0 for root)
+ctx.IsRoot()          // true when running in the root agent
+ctx.Principal()       // authenticated caller ID
+ctx.Metadata()        // shallow copy of invocation metadata
+ctx.Log("info", "msg")                  // structured log line to stderr
+ctx.ModelDelta("chunk", "text.delta")   // stream "text.delta" or "reasoning.delta" from Lifecycle.ModelProvider
+
+// Tools, approvals, client tools, tasks, crons & UI:
+ctx.CallTool("lookup_order", map[string]any{"id": "A-1"}, &out)          // call another tool (approvals apply)
+ctx.RequestApproval("Approve refund?", state)                            // suspend for durable human approval
+ctx.RequestApprovalLive(ctx, "Approve?", input, state)                   // inline approval decision
+ctx.RequestClientTool(ctx, "browser_open", map[string]any{"url": "..."}) // call client-hosted tool
+ctx.DeferTask("send_receipt", map[string]any{"id": "A-1"})               // enqueue after tool succeeds
+ctx.TaskDefer(ctx, "send_receipt", input, "default", 0)                  // enqueue immediately (returns taskID, err)
+handle, err := ctx.TaskCreate(ctx, harnest.TaskRequest{Name: "...", Target: SendReceipt, Arguments: input})
+out, err    := handle.Run(ctx)
+schedID, err := ctx.CronCreate(ctx, harnest.CronRequest{Name: "...", Target: handle, Schedule: "0 9 * * *"})
+ctx.EmitUI(ctx, map[string]any{"type": "progress", "pct": 50})           // custom UI event (<= 64 KiB)
+
+// State, journal, credentials, assets, memory, skills & host services:
+ctx.Session()          // Get, Set, Update, Delete, GetServer, SetServer, DeleteServer, ServerSnapshot, Namespace
+ctx.Lease()            // owner-scoped session lease: Snapshot, PatchState, ReplaceState, PatchServerState, ReplaceServerState
+ctx.Journal()          // durable key-value Get(key) / Put(key, val)
+ctx.Credentials()      // Resolve(ctx, name) / ResolveWithScopes(ctx, name, scopes) -> redacted Credential
+ctx.Assets()           // Put, Get, Stat, Delete, URL
+ctx.Memory()           // Search(scope, prefix, limit) / Store(scope, key, val)
+ctx.Skills()           // List, Load, LoadResource, RecordOutcome, Propose
+ctx.MCP("catalog")     // Call, ReadResource, GetPrompt
+ctx.Sandbox("py")      // Run(code, opts...)
+ctx.Storage("orders")  // Call(method, args) on custom store
+ctx.Resource("db")     // fetch named managed resource projection
+```
+
+---
+
+## Unified harnest.Lifecycle
+
+`harnest.Lifecycle` (targeting `DefaultRegistry()`) and `reg.Lifecycle()` (targeting an isolated `*Registry`) are the single entry point for phase hooks, background features, and runtime providers. See the [Lifecycle reference](/harnest/reference/lifecycle) for cross-language signatures.
+
+### Phase hooks
+
+Register deterministic hooks across auth, HTTP, agent, model, tool, MCP, session, feedback, and online eval phases.
+
+```go title="27 phase hooks & context types (optional WithOrder(int))" expandable
+// Register on harnest.Lifecycle (global) or reg.Lifecycle() (isolated):
+// Optional ordering: harnest.WithOrder(-10) (ascending, default 0). Return harnest.DropEvent from OnEvent to suppress.
+
+// Auth & HTTP:
+harnest.Lifecycle.OnAuthenticate(fn)              // (ctx, AuthRequest) -> (*AuthPrincipal, error)
+harnest.Lifecycle.HTTPScope(fn)                   // HTTP scope check
+harnest.Lifecycle.BeforeHTTP(fn)                  // (ctx, *HTTPHookContext) — Header, SetHeader, RewriteRequest, Finish
+harnest.Lifecycle.AfterHTTP(fn)
+harnest.Lifecycle.OnHTTPError(fn)
+harnest.Lifecycle.HTTPAgentPrincipal(fn)
+harnest.Lifecycle.HTTPAgentRuntimePrincipal(fn)
+
+// Agent:
+harnest.Lifecycle.BeforeAgent(fn)                 // (ctx, *AgentContext) — RewriteInput, RewriteOutput, Finish, SetServerStateDelta
+harnest.Lifecycle.AfterAgent(fn)
+harnest.Lifecycle.OnEvent(fn)
+harnest.Lifecycle.OnAgentError(fn)
+
+// Model:
+harnest.Lifecycle.BeforeModel(fn)                 // (ctx, ModelContext, ModelCallRequest) -> (ModelCallRequest, error)
+                                                  // ModelCallRequest: WithMessages, WithModel, HideTools, AllowTools, AppendDirective, ShortCircuit, ShortCircuitText
+harnest.Lifecycle.AfterModel(fn)                  // (ctx, ModelContext, *ModelCallResponse)
+harnest.Lifecycle.AfterModelMutator(fn)
+harnest.Lifecycle.OnModelError(fn)
+
+// Tool & MCP:
+harnest.Lifecycle.BeforeTool(fn)                  // (ctx, *ToolHookContext) — RewriteInput, RewriteOutput, Finish, SetServerStateDelta
+harnest.Lifecycle.AfterTool(fn)
+harnest.Lifecycle.OnToolError(fn)
+harnest.Lifecycle.BeforeMCP(fn)                   // (ctx, *MCPHookContext)
+harnest.Lifecycle.AfterMCP(fn)
+harnest.Lifecycle.OnMCPError(fn)
+
+// Sessions, Feedback & Online Eval:
+harnest.Lifecycle.BeforeCreateSession(fn)         // *SessionCreateHookRequest: SetHidden, SetTTLSeconds
+harnest.Lifecycle.BeforeListSessions(fn)          // *SessionListHookQuery: SetIncludeHidden
+harnest.Lifecycle.OnSessionCreated(fn)
+harnest.Lifecycle.ConfigureFeedback(fn)
+harnest.Lifecycle.BeforeFeedback(fn)              // *FeedbackHookContext
+harnest.Lifecycle.AfterFeedback(fn)
+harnest.Lifecycle.OnFeedbackError(fn)
+harnest.Lifecycle.OnlineEval(fn)                  // *OnlineEvalContext
+```
+
+### Background features and runtime policies
+
+Configure background models, long-term memory, compaction, online evaluation, skill learning, and runtime policies.
+
+```go title="6 lifecycle features & runtime policies — all config fields" expandable
+// Background models (small for memory/compaction/drafts; decision for evals/decisions):
+harnest.Lifecycle.SmallModel(harnest.NewModel(harnest.ModelConfig{ID: "small", ModelEnv: "SMALL_MODEL", BaseURLEnv: "SMALL_MODEL_BASE_URL"}))
+harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{ID: "decision", ModelEnv: "DECISION_MODEL", BaseURLEnv: "DECISION_MODEL_BASE_URL"}))
+
+// Long-term memory:
+harnest.Lifecycle.Memory(harnest.MemoryConfig{
+	Capture:     map[string]string{"preferences": "Lasting user preferences"}, // required with Save unless custom Extract
+	IdleMinutes: 30,                         // optional — idle window before reading remaining turns (default: 30)
+	MaxBytes:    4000,                       // optional — max bytes injected by Load (default: 4000)
+	When:        harnest.EveryTurns(10),     // optional — default: EveryTurns(10)
+	Extract:     harnest.ExtractMemory,      // optional — default: ExtractMemory (small model)
+	Save:        mySaveFn,                   // optional — persist snapshot to your store (off without Save)
+	Load:        myLoadFn,                   // optional — load user facts before answering
+	Units:       map[string]string{},        // optional — delegate any step to a polyglot hook unit by name
+})
+
+// History compaction:
+harnest.Lifecycle.Compaction(harnest.CompactionFeature{
+	KeepMessages: 4,                             // optional — recent messages kept verbatim (default: 4)
+	When:         harnest.NearContextLimit(0.8), // optional — trigger condition
+	Summarize:    harnest.SummarizeHistory,      // optional — default: SummarizeHistory (small model)
+	Units:        map[string]string{},           // optional — polyglot step overrides
+})
+
+// Online evaluation & improvement:
+harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+	Checks:     map[string]string{"helpful": "Did the agent answer the user clearly?"}, // yes/no checks
+	PassScore:  0.5,                     // optional — pass threshold for `harnest test --evals` (default: 0.5)
+	DailyLimit: 0,                       // optional — max live evaluator calls/day UTC (0 = unlimited)
+	Version:    "",                      // optional — bump when custom evaluator logic changes
+	Select:     harnest.SampleRuns(0.2), // optional — sampling filter
+	Judge:      harnest.JudgeRun,        // optional — default: JudgeRun (decision model)
+	OnResult:   harnest.RecordScores,    // optional — default: RecordScores
+	Units:      map[string]string{},     // optional — polyglot step overrides
+})
+
+// Learned skills from repeated workflows:
+harnest.Lifecycle.SkillsImprovement(harnest.SkillsImprovementConfig{
+	Scope:      harnest.ScopeAgent,       // optional — ScopeAgent (default) or ScopeUser
+	Capture:    harnest.CaptureWorkflow,  // optional — extract workflow from finished run
+	Decide:     harnest.DecideSkill(5),   // optional — or harnest.SameToolSequence(5) (no decision model)
+	Draft:      harnest.DraftSkill,       // optional — draft skill markdown (small model)
+	OnProposal: harnest.SaveProposal,     // optional — SaveProposal (human review) or ReleaseSkill (auto-publish)
+	Units:      map[string]string{},      // optional — polyglot step overrides
+})
+
+// Runtime policies & resources:
+harnest.Lifecycle.OutputPolicy(harnest.DefaultOutputPolicy())
+harnest.Lifecycle.ProtectedStateKeys("_internal", "_auth")
+harnest.Lifecycle.ServerConfig(harnest.ServerConfig{})
+harnest.Lifecycle.Sandbox(harnest.SandboxConfig{})
+harnest.Lifecycle.Extension(ext)
+```
+
+### Portable runtime providers
+
+Plug in custom models, stores, token policies, credentials, routes, sandboxes, telemetry, and evaluators through typed `harnest.Lifecycle` registrations.
+
+```go title="22 typed portable providers on harnest.Lifecycle" expandable
+// Models (2):
+harnest.Lifecycle.ModelProvider("company", func(ctx *harnest.Ctx, req harnest.ModelProviderRequest) (harnest.ModelStreamResult, error) { ... })
+harnest.Lifecycle.ModelLifecycle("default", harnest.ModelLifecycleHooks{Before: ..., After: ..., OnError: ..., Close: ...})
+
+// Storage & durability (6):
+harnest.Lifecycle.SessionStore(harnest.SessionStoreHooks{Get: ..., Put: ..., List: ..., Delete: ..., GetJournal: ..., PutJournal: ...})
+harnest.Lifecycle.AssetStore(harnest.AssetStoreHooks{Get: ..., Put: ..., Delete: ...})
+harnest.Lifecycle.MemoryStore(harnest.MemoryStoreHooks{Get: ..., Put: ..., Search: ..., Delete: ...})
+harnest.Lifecycle.DurabilityStore(harnest.DurabilityStoreHooks{SaveRunStatus: ..., GetRunStatus: ..., ListRunStatuses: ..., SaveWait: ..., GetWait: ..., ListWaits: ..., DeleteWait: ..., AcquireLease: ..., ReleaseLease: ..., SaveA2ATask: ..., GetA2ATask: ..., ListA2ATasks: ...})
+harnest.Lifecycle.DurabilityCodec(harnest.DurabilityCodecHooks{Encode: ..., Decode: ...}) // both required
+harnest.Lifecycle.CustomStore("orders", func(ctx *harnest.Ctx, req harnest.CustomStoreRequest) (any, error) { ... })
+
+// Token & request policy (5):
+harnest.Lifecycle.TokenCounter("default", func(ctx *harnest.Ctx, msgs []harnest.ModelMessage, tools []harnest.ModelToolSchema) (harnest.TokenCount, error) { ... })
+harnest.Lifecycle.TokenObserver("default", func(ctx *harnest.Ctx, rep harnest.TokenReport) error { ... })
+harnest.Lifecycle.ToolSelector("default", func(ctx *harnest.Ctx, msgs []harnest.ModelMessage, tools []harnest.ModelToolSchema) ([]harnest.ModelToolSchema, error) { ... })
+harnest.Lifecycle.RequestTransform("default", func(ctx *harnest.Ctx, msgs []harnest.ModelMessage, tools []harnest.ModelToolSchema) ([]harnest.ModelMessage, []harnest.ModelToolSchema, error) { ... })
+harnest.Lifecycle.TokenScope("default", func(ctx *harnest.Ctx, req harnest.TokenScopeRequest) (harnest.TokenPolicy, error) { ... })
+
+// Capabilities & runtime infra (5):
+harnest.Lifecycle.Credentials(func(ctx *harnest.Ctx, req harnest.CredentialRequest) (string, error) { ... })
+harnest.Lifecycle.SkillSource("internal", harnest.SkillSourceHooks{List: ..., Load: ..., Resource: ...})
+harnest.Lifecycle.SandboxProvider("docker", func(ctx *harnest.Ctx, req harnest.SandboxRequest) (harnest.SandboxResult, error) { ... })
+harnest.Lifecycle.HTTPRoute("/custom/health", func(ctx *harnest.Ctx, req harnest.HTTPRouteRequest) (harnest.HTTPRouteResponse, error) { ... })
+harnest.Lifecycle.Resource("db", harnest.ResourceHooks{Start: ..., Close: ..., Get: ...})
+
+// Telemetry, interaction & evals (4):
+harnest.Lifecycle.Telemetry(harnest.TelemetryHooks{Export: ..., Shutdown: ...})
+harnest.Lifecycle.Interaction(harnest.InteractionHooks{Approve: ..., ClientTool: ...})
+harnest.Lifecycle.OnlineEvaluator(func(ctx *harnest.Ctx, lease map[string]any) (map[string]any, error) { ... })
+harnest.Lifecycle.EvalExporter(func(ctx *harnest.Ctx, event map[string]any) error { ... })
+```
+
+### Built-in feature steps and typed decisions
+
+Ask the configured decision model structured predicates, choices, or scores, or wrap built-in feature steps in custom logic.
+
+```go title="Decide, Judge, Policies & built-in step helpers" expandable
+// Ask the connected decision model multiple questions in one call:
+answers, err := harnest.Decide(ctx, payload,
+	harnest.Predicate("safe", "Is this action read-only?"),
+	harnest.Choice("route", "Which team should handle this?", []string{"billing", "support"}),
+	harnest.Score("quality", "Rate helpfulness from 0 to 1"),
+)
+// Reusable judges & policies: harnest.Judge, harnest.BoundJudge, harnest.ThresholdPolicy, harnest.ChoicePolicy, harnest.DailyBudget
+
+// Built-in step functions (usable directly or wrapped in your own step):
+// Memory:     EveryTurns(n), ExtractMemory(ctx, in)
+// Compaction: NearContextLimit(ratio), SummarizeHistory(ctx, h)
+// Evals:      SampleRuns(rate), JudgeRun(ctx, run), RecordScores(ctx, res)
+// Skills:     CaptureWorkflow(ctx, run), DecideSkill(n), SameToolSequence(n), DraftSkill(ctx, in), SaveProposal(ctx, p), ReleaseSkill(ctx, p)
+```
+
+---
+
+## Policies and security
+
+Control what execution details clients see and enforce runtime agent permissions.
+
+### OutputPolicy
+
+Controls which internal execution details clients receive (`DefaultOutputPolicy()` hides thinking, subagent messages, decision results, and metadata).
+
+```go title="OutputPolicy — all fields"
+policy := harnest.OutputPolicy{
+	ToolActivity:            true,  // optional — expose tool calls and results to clients
+	SubagentMessages:        false, // optional — expose intermediate subagent messages (default: false)
+	Thinking:                false, // optional — expose model reasoning traces (default: false)
+	DecisionResults:         false, // optional — expose internal decision-model answers (default: false)
+	AgentMetadata:           false, // optional — expose response metadata (default: false)
+	AgentMetadataMode:       "",    // optional — metadata emission mode
+	PersistRawAgentMetadata: false, // optional — persist raw metadata in storage (default: false)
+}
+harnest.Lifecycle.OutputPolicy(policy)
+```
+
+### AgentRuntimePrincipal
+
+Runtime agent identity carrying `Subject`, `Permissions`, `Scopes`, and `Claims` with exact-match `HasPermission(perm)`. `AuthenticationError` returns sanitized 401/403 responses carrying `Code`, `Message`, and unwrapped `Cause`.
+
+---
 
 ## Provider interfaces and durability
 
-| Interface / type | Methods / purpose |
-| --- | --- |
-| `SessionStore` | `GetSession`, `PutSession`, `DeleteSession`, `ListSessions`, `GetJournal`, `PutJournal`. |
-| `AssetStore` | `Put`, `Get`, `Delete` (`AssetRecord`, `AssetPutRequest`). |
-| `MemoryStore` | `Put`, `Get`, `Search`, `Delete`. |
-| `DurabilityStore` | `SaveRunStatus`, `GetRunStatus`, `ListRunStatuses`, `SaveWait`, `GetWait`, `ListWaits`, `DeleteWait`, `AcquireLease`, `ReleaseLease`, `SaveA2ATask`, `GetA2ATask`, `ListA2ATasks`. |
-| `LeasedDurabilityStore` | Extends `DurabilityStore` with `RenewLease`, `GetLeaseOwner`, `SaveSignal`, `ConsumeSignal`. |
-| `DurabilityCodec` | `Encode(v any) ([]byte, error)`, `Decode(data []byte, target any) error`. |
-| `CustomStore` / `CustomStoreFunc` | `Call(ctx, method string, args map[string]any) (any, error)`. |
-| `Credential` | Opaque secret wrapper (`NewCredential`, `Reveal()`); `String()`, `GoString()`, and `MarshalJSON()` emit `RedactedCredentialValue` (`"[REDACTED]"`). |
-| `SkillSource` | `ListSkills`, `LoadSkill`, `LoadSkillResource`. |
-| `DurableFeedbackStore` / `FeedbackOutbox` | Durable feedback persistence (`Save`, `Query`) and outbox (`Enqueue`, `Drain`). |
-| `SpanExporter` | `ExportSpans(ctx, spans []ExportedSpan) error`, `Shutdown(ctx) error`. |
-| `ManagedResource` | `Start(ctx) error`, `Close(ctx) error` (started in registration order, closed in reverse). |
-| `DecisionProvider` / `Judge` / `BoundJudge` | `Predicate`, `Choice`, `Score`, `ThresholdPolicy`, `ChoicePolicy`, `DailyBudget`. |
-| `SandboxConfig` / `SandboxNetworkPolicy` | `SandboxNetworkNone`, `SandboxNetworkUnrestricted`, `SandboxNetworkAllowlist`, `SandboxBudget`, `Validate()`. |
-| `OutputPolicy` | `DefaultOutputPolicy()` (suppresses thinking, subagent messages, decision results, and metadata by default) and `EffectiveAgentMetadataMode()`. |
-| `ServerConfig` | Mirrors `ServerRuntimeSpec` (`ServerTLSConfig`, `ServerCORSConfig`). |
-| `DurableStep[T]` / `DurableSleep` / `SendSignal` / `WaitForSignal` | Durable replay helpers and signal coordination; `NewDurableAgent` / `NewDurableGraph` wrap definitions with `DurableConfig` (default `LeaseTTL: 30s`). |
-| `AgentRuntimePrincipal` | Runtime agent identity (`Subject`, `Permissions`, `Scopes`, `Claims`) with exact-match `HasPermission(perm)`. |
-| `AuthenticationError` | Sanitized 401/403 error carrying `Code`, `Message`, and unwrapped `Cause`. |
+Native Go interfaces, durable step/signal helpers, redacted credentials, and sandbox policies for direct Go implementations.
 
-## Go Unit SDK (`sdk/go/unit`)
+```go title="Go interfaces, durability helpers & credentials" expandable
+// Native Go store & provider interfaces:
+// SessionStore:          GetSession, PutSession, DeleteSession, ListSessions, GetJournal, PutJournal
+// AssetStore:            Put, Get, Delete (AssetRecord, AssetPutRequest)
+// MemoryStore:           Put, Get, Search, Delete
+// DurabilityStore:       SaveRunStatus, GetRunStatus, ListRunStatuses, SaveWait, GetWait, ListWaits, DeleteWait, AcquireLease, ReleaseLease, SaveA2ATask, GetA2ATask, ListA2ATasks
+// LeasedDurabilityStore: embeds DurabilityStore + RenewLease, GetLeaseOwner, SaveSignal, ConsumeSignal
+// DurabilityCodec:       Encode(v any) ([]byte, error), Decode(data []byte, target any) error
+// CustomStore:           Call(ctx, method string, args map[string]any) (any, error) (or CustomStoreFunc)
+// SkillSource:           ListSkills, LoadSkill, LoadSkillResource
+// DurableFeedbackStore:  Save, Query  |  FeedbackOutbox: Enqueue, Drain
+// SpanExporter:          ExportSpans(ctx, spans []ExportedSpan) error, Shutdown(ctx) error
+// ManagedResource:       Start(ctx) error, Close(ctx) error (started in order, closed in reverse)
 
-Each unit file in `tools/`, `tasks/`, `cron/`, or `hooks/` declares a package-level variable with `unit.Tool`, `unit.WithClientTool`, `unit.Task`, `unit.Cron`, `unit.Hook`, or `unit.HookFunc`. Harnest generates `main` calling `unit.Run(units...)` (or `unit.RunWith` / `unit.Serve` for tests and `describe.app`).
+// Durability helpers:
+val, err := harnest.DurableStep(ctx, store, sessionID, "charge-step", func() (Receipt, error) { ... })
+err       = harnest.DurableSleep(ctx, 5*time.Minute)
+err       = harnest.SendSignal(ctx, leasedStore, runID, "approved", payload)
+sig, err := harnest.WaitForSignal(ctx, leasedStore, runID, "approved", time.Second)
+durable  := harnest.NewDurableAgent(root, harnest.DurableConfig{
+	Enabled:         true,             // required to activate durable checkpointing
+	LeaseTTL:        30 * time.Second, // optional — distributed run lease TTL
+	CheckpointEvery: 1,                // optional — checkpoint frequency in steps
+})
+// Also: harnest.NewDurableGraph(graph, durableCfg)
 
-| Method on `*unit.Ctx` | Purpose |
-| --- | --- |
-| `InvocationID()`, `CallID()`, `SessionID()`, `IdempotencyKey()` | Run, call, session, and replay-stable correlation IDs. |
-| `Framework()`, `AgentName()`, `ParentAgentName()`, `Depth()`, `IsRoot()`, `Principal()`, `Metadata()` | Execution identity and metadata (embeds `context.Context` for deadline cancellation). |
-| `Log(level, message)` | Writes a structured line to `stderr` so `stdout` remains protocol-only. |
-| `CallTool(name, input, out)` | Calls another tool through the host (approvals still apply). |
-| `RequestApproval(message, state)` / `RequestApprovalLive(ctx, message, input, state)` | Suspends for human approval (handled by `OnResume` receiving `Resumption`) or requests an inline decision. |
-| `RequestClientTool(ctx, name, args)` | Invokes a client-hosted tool and awaits output. |
-| `DeferTask(task, input)` / `TaskDefer(ctx, task, input, queue, delayMS)` | Defers a background task after `done` or enqueues immediately. |
-| `EmitUI(ctx, event)` | Emits a bounded custom UI event (`<= MaxUIEventBytes`, 64 KiB). |
-| `Session()` | Public & server-private state (`Get`, `Set`, `Update`, `Delete`, `GetServer`, `SetServer`, `DeleteServer`, `ServerSnapshot`, `Namespace`). |
-| `Journal()` | Durable journal `Get`/`Put`. |
-| `Credentials()` | `Resolve(ctx, name)` and `ResolveWithScopes(ctx, name, scopes)` returning redacted `Credential`. |
-| `Assets()` | `Put`, `Get`, `Stat`, `Delete`, `URL`. |
-| `Memory()` | Scoped memory `Search`/`Store`. |
-| `Skills()` | `List`, `Load`, `LoadResource`, `RecordOutcome`, `Propose`. |
-| `MCP(server)` / `Sandbox(name)` / `Storage(name)` / `Resource(name)` | Reverse calls into MCP servers, sandboxes, custom stores, and invocation resources. |
+// Redacted secrets & sandbox config:
+cred := harnest.NewCredential(secret) // cred.Reveal() returns raw value; String()/MarshalJSON() emit "[REDACTED]"
+// SandboxConfig / SandboxNetworkPolicy: SandboxNetworkNone, SandboxNetworkUnrestricted, SandboxNetworkAllowlist, SandboxBudget
+```
 
-## Store adapters (`sdk/go/stores/*`)
+---
 
-Both store modules implement `harnest.SessionStore` (including durable journals) and are registered via `harnest.RegisterSessionStore(store)`.
+## Store adapters (sdk/go/stores/*)
 
-<CodeGroup>
+Both store modules implement `harnest.SessionStore` (including durable journals) and register via `harnest.RegisterSessionStore(store)` (or `reg.RegisterSessionStore(store)`).
 
-```go PostgreSQL (sdk/go/stores/postgres)
+<CodeGroup dropdown>
+
+```go PostgreSQL icon="golang"
 import "github.com/usefused/harnest/sdk/go/stores/postgres"
 
 store, err := postgres.New(ctx, postgres.Config{
-    DSN:          os.Getenv("DATABASE_URL"),
-    TablePrefix:  "harnest_",
-    CreateSchema: true,
+	DSN:          os.Getenv("DATABASE_URL"), // required
+	TablePrefix:  "harnest_",                // optional
+	CreateSchema: true,                      // optional — auto-create tables on startup
 })
-// Implements GetSession, PutSession, DeleteSession, ListSessions, GetJournal, PutJournal, Close(ctx).
 ```
 
-```go Redis (sdk/go/stores/redis)
+```go Redis icon="golang"
 import "github.com/usefused/harnest/sdk/go/stores/redis"
 
 store, err := redis.New(os.Getenv("REDIS_URL"), "harnest:")
 // Or wrap an existing *goredis.Client:
 // store := redis.NewWithClient(client, "harnest:")
-// Implements GetSession, PutSession, DeleteSession, ListSessions, GetJournal, PutJournal, Close().
 ```
 
 </CodeGroup>
+
+---
+
+## Standalone entrypoints and helpers
+
+Entrypoints for compiled binaries and standalone stdio unit hosts, plus registry, schema, and pointer utilities.
+
+```go title="RunApp, RunUnits, Registry, SchemaFor & pointer helpers"
+// Entrypoints:
+_ = harnest.RunApp(root, os.Args[1:]) // entrypoint for compiled Go agent binaries (agent.go)
+harnest.RunUnits(RefundOrder)         // serve named *ToolDef/*TaskDef/*CronDef/*HookUnitDef over standalone stdio protocol
+
+// Registries & utilities:
+reg := harnest.NewRegistry()          // isolated registry (or harnest.DefaultRegistry() / harnest.ResetDefaultRegistry())
+_    = harnest.IsCompiling()          // true during offline compilation (HARNEST_COMPILING=1)
+_    = harnest.SchemaFor[MyInput]()   // reflect JSON Schema from a Go struct (or SchemaFromType(t))
+// Pointer helpers for optional fields: harnest.Bool(v), harnest.Int(v), harnest.Float64(v), harnest.String(v)
+```

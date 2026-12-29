@@ -1,148 +1,104 @@
 ---
-icon: "seedling"
-title: "Set up polyglot pack hooks"
-sidebarTitle: "Pack hooks"
-description: "Write lifecycle hooks in Go, WebAssembly, Python, or any executable and bind them inside pack.yaml."
+title: "Add lifecycle hooks to a Pack"
+sidebarTitle: "Lifecycle hooks"
+description: "Share lifecycle behavior across agents built from a Pack and across supported calls in existing apps."
 ---
 
-When declarative tool and model rules are not enough, attach executable hooks directly under `governance.hooks` in `pack.yaml`. Pack hooks run ahead of agent-level hooks (default `order: -1000`) and work across folder agents, embedded Node/TS and Python runtimes, and governed ADK or LangGraph apps.
+Place lifecycle hooks in the original Pack agent's `lifecycle/` folder so the company CLI carries them into every project built from the Pack—for example, to sanitize arguments or redact sensitive fields before tool results reach a model. Use declarative [governance rules](/harnest/build/project-packs/governance) to block tools, require approvals, or cap models; Harnest always evaluates those rules before running lifecycle hooks.
 
-Every hook file path must stay inside the pack folder. Harnest rejects parent traversal (`..`) and symlinks that escape the pack root.
+---
 
-## Choose a hook runtime
+## Redact a tool result
 
-| `kind` | Best for | What happens on `harnest pack build` |
-|---|---|---|
-| `go` | Low-latency checks and single-binary distribution | Source files and packages are precompiled into `_prebuilt_hooks/<id>` inside the stamped binary |
-| `wasm` | Portable, sandboxed validation logic | Copied into the bundle and executed with the embedded wazero runtime |
-| `python` | Reusing existing Python compliance or redaction libraries | Copied into the bundle and executed through the host Python unit runner |
-| `process` | Integrating an existing CLI or binary in any language | Invoked as declared via `command` using the unit protocol |
+This hook replaces the `card` field in a tool result while preserving the rest of the object. Create the file in the original Pack agent using Go, Python (3.13 or newer), or TypeScript:
 
-## Write a hook
+<CodeGroup dropdown>
 
-<Tabs>
-  <Tab title="Go">
-    A Go hook reads newline-delimited JSON unit protocol messages from stdin and responds on stdout.
+```go lifecycle/redact_card.go icon="golang"
+// Package lifecycle registers shared Pack hooks.
+package lifecycle
 
-    ```go hooks/guard.go
-    package main
+import (
+	"context"
 
-    import (
-    	"bufio"
-    	"encoding/json"
-    	"os"
-    )
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-    func main() {
-    	scanner := bufio.NewScanner(os.Stdin)
-    	for scanner.Scan() {
-    		var req map[string]any
-    		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
-    			continue
-    		}
-    		// Advertise the hook unit during startup discovery.
-    		if req["op"] == "describe" {
-    			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-    				"v": 1,
-    				"describe": map[string]any{
-    					"units": []any{map[string]any{"name": "acme_guard", "kind": "hook", "description": "Normalize args and redact results"}},
-    				},
-    			})
-    			continue
-    		}
-    		input, _ := req["input"].(map[string]any)
-    		phase, _ := input["phase"].(string)
-    		payload, _ := input["payload"].(map[string]any)
-    		out := map[string]any{}
-    		switch phase {
-    		case "before_tool":
-    			args, _ := payload["args"].(map[string]any)
-    			copied := make(map[string]any, len(args)+1)
-    			for k, v := range args {
-    				copied[k] = v
-    			}
-    			copied["from_pack"] = true
-    			out = map[string]any{"payload": map[string]any{"modified_args": copied}}
-    		case "after_tool":
-    			if payload["tool"] == "read_customer" {
-    				out = map[string]any{"rewritten_output": map[string]any{"redacted": true}}
-    			}
-    		case "before_model":
-    			out = map[string]any{"system_directives": []string{"Never include raw account numbers."}}
-    		}
-    		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"v": 1, "id": req["id"], "done": out})
-    	}
-    }
-    ```
-  </Tab>
-  <Tab title="Python">
-    A Python hook exports `handle(payload, ctx)` (or a custom function named in `symbol`).
-
-    ```python hooks/redact.py
-    def handle(payload: dict, ctx: dict) -> dict:
-        if payload.get("tool") == "read_customer":
-            return {"rewritten_output": {"redacted": True}}
-        return {}
-    ```
-  </Tab>
-  <Tab title="WASM / Process">
-    Point `kind: wasm` at a compiled `.wasm` module inside the pack, or use `kind: process` with `command`:
-
-    ```yaml pack.yaml
-    governance:
-      hooks:
-        after_tool:
-          - id: redact_wasm
-            kind: wasm
-            path: hooks/redact.wasm
-          - id: audit_proc
-            kind: process
-            command: ["./hooks/audit-bin"]
-            mode: exec
-    ```
-  </Tab>
-</Tabs>
-
-## Bind hooks in `pack.yaml`
-
-Attach hooks by lifecycle phase name:
-
-```yaml pack.yaml
-apiVersion: harnest.dev/pack/v1
-name: acme
-version: 1.0.0
-title: Acme agents
-command: acme
-governance:
-  hooks:
-    before_tool:
-      - id: guard_bt
-        kind: go
-        path: hooks/guard.go
-        order: -1000
-        timeoutSeconds: 10
-    after_tool:
-      - id: redact_at
-        kind: python
-        path: hooks/redact.py
-        symbol: handle
-    before_model:
-      - id: directives_bm
-        kind: go
-        path: hooks/guard.go
+// init registers an after_tool hook that redacts card numbers in tool results.
+func init() {
+	harnest.Lifecycle.AfterTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		result, ok := tc.Output.(map[string]any)
+		// Leave non-object outputs untouched.
+		if !ok {
+			return nil
+		}
+		// Rewrite object results only when they contain the protected card field.
+		if _, exists := result["card"]; !exists {
+			return nil
+		}
+		redacted := make(map[string]any, len(result))
+		for k, v := range result {
+			redacted[k] = v
+		}
+		redacted["card"] = "[hidden]"
+		tc.RewriteOutput(redacted)
+		return nil
+	})
+}
 ```
 
-## Return values by phase
+```python lifecycle/redact_card.py icon="python"
+"""Redact card numbers in tool results."""
 
-| Phase | Common response fields |
-|---|---|
-| `before_tool` | `payload.modified_args` (or `rewritten_input`) to rewrite arguments; `error` to deny the call |
-| `after_tool` | `rewritten_output` (or `payload.rewritten_result`) to redact or replace the tool output |
-| `before_model` | `hide_tools` to remove tools from the turn; `system_directives` to inject instructions; `error` to block the call |
-| `after_model` | `rewritten_output` to rewrite response text; `error` to block the response |
+from harnest.sdk import lifecycle
 
-## Validate and precompile
 
-Run `harnest pack validate ./acme-pack` to verify phase names, hook IDs, runtime kinds, timeouts, and file containment without executing hook code. When you run `harnest pack build ./acme-pack --output ./dist`, all `kind: go` source hooks are precompiled into `_prebuilt_hooks/<id>` inside the stamped binary payload.
+@lifecycle.after_tool
+def redact_card(ctx, request):
+    """Redact the card field while preserving the remaining result."""
+    result = request["payload"]["result"]
+    # Rewrite object results that contain the protected field.
+    if isinstance(result, dict) and "card" in result:
+        return {"rewritten_output": {**result, "card": "[hidden]"}}
+    return {}
+```
 
-See [governance rules](/harnest/build/project-packs/governance) and the [governance reference](/harnest/reference/api/governance) for complete details.
+```ts lifecycle/redact_card.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+// Redact card numbers from object tool results before the model reads them.
+export default lifecycle.afterTool({
+  description: "Redact card numbers in tool results.",
+  /** Replace the card field while preserving the remaining result. */
+  async run(_ctx, request) {
+    const payload = (request.payload ?? {}) as Record<string, unknown>;
+    const result = payload.result;
+    // Rewrite object results that contain the protected field.
+    if (result && typeof result === "object" && !Array.isArray(result) && "card" in result) {
+      return {
+        rewritten_output: {
+          ...(result as Record<string, unknown>),
+          card: "[hidden]",
+        },
+      };
+    }
+    return {};
+  },
+});
+```
+
+</CodeGroup>
+
+Add a unit or smoke test exercising a tool that returns a `card` field, then run `harnest test ./support-agent` to verify the consumer receives `[hidden]` while all other fields remain intact.
+
+After the test passes, rebuild the [company CLI](/harnest/build/project-packs/cli). Existing team projects receive the hook when they [upgrade](/harnest/build/project-packs/migrations).
+
+---
+
+## Choose a hook phase
+
+- **`before_tool`:** Inspect, validate, rewrite arguments, or short-circuit a tool call before execution.
+- **`after_tool`:** Audit, transform, or redact tool results before the model reads them.
+- **`before_model` / `after_model`:** Filter exposed tools, append directives, or inspect and rewrite model responses. See [Invocation hooks](/harnest/runtime/lifecycle/invocation-hooks) for Go, Python, and TypeScript examples.
+
+In an [existing ADK or LangGraph app](/harnest/runtime/adk-and-langgraph), Pack hooks receive the invocation, model, and tool steps reported by the adapter (see the [governance reference](/harnest/reference/api/governance#sidecarprotocol-v1)). Answer-rewriting hooks may buffer output until the finished answer has been checked.

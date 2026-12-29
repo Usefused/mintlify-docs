@@ -1,59 +1,80 @@
 ---
-icon: "display"
 title: "Run tools in the client"
 sidebarTitle: "Client tools"
 description: "Let the user's browser, desktop, or phone execute a tool on the client side."
 ---
 
-Your server cannot open a tab in the user's browser, read a local file, or access a phone camera. A client tool lets the agent pause and ask the connected client application to execute that step and return the result.
+Use a client tool when an action can only run in the user's browser, desktop app, or mobile device—such as opening a tab, reading local state, or accessing a camera. Harnest pauses the turn with a `client_tool` action, waits for your app to run the step and post back the result, and then resumes the agent.
 
-You declare the tool's name, description, and input schema in your agent. When the model calls it, Harnest pauses the turn and emits a `client_tool` action. Your client performs the work, submits the output, and the agent continues.
+---
 
-## Declare and handle a client tool
+## Declare a client tool
 
-<CodeGroup>
+Declare the tool in `tools/` using Go, Python, or TypeScript. For inline Go declarations inside `agent.go`, use `harnest.ClientTool[BrowserOpenInput](name, description).ClientToolTimeout(120)`.
 
-```go agent.go
-type BrowserOpenInput struct {
-	URL string `json:"url" desc:"Absolute HTTPS URL to open in the user's browser."`
-}
+<CodeGroup dropdown>
 
-browserOpen := harnest.ClientTool[BrowserOpenInput](
-	"browser_open",
-	"Open a page in the user's browser and return its title and visible text.",
-).ClientToolTimeout(120)
-```
-
-```go tools/browser_open.go
+```go tools/browser_open.go icon="golang"
 package tools
 
-import "github.com/usefused/harnest/sdk/go/unit"
+import "github.com/usefused/harnest/sdk/go/harnest"
 
+// BrowserOpenInput specifies the URL that the client application should open.
 type BrowserOpenInput struct {
 	URL string `json:"url" desc:"Absolute HTTPS URL to open in the user's browser."`
 }
 
-// Open a page in the user's browser and return its title and visible text.
-var BrowserOpen = unit.ClientTool[BrowserOpenInput]().ClientToolTimeout(120)
+// BrowserOpen opens a page in the user's browser and returns its title and visible text.
+var BrowserOpen = harnest.NewClientTool[BrowserOpenInput]().
+	ClientToolTimeout(120) // optional — wait timeout in seconds (default: 300)
 ```
 
-```typescript tools/browser_open.ts
-import { tool, s } from "@harnest/sdk";
+```python tools/browser_open.py icon="python"
+from harnest.sdk import tool
+
+
+@tool(
+    description="Open a page in the user's browser and return its title and visible text.",
+    client_tool=True,                # delegates execution to the connected client app
+    client_tool_timeout_seconds=120, # optional — wait timeout in seconds (default: 300)
+)
+def browser_open(url: str) -> dict[str, str]:
+    """Schema stub for the client-executed browser_open tool."""
+    # Execution happens on the connected client; this stub satisfies tool registration.
+    return {}
+```
+
+```ts tools/browser_open.ts icon="js"
+import { s, tool } from "@harnest/sdk";
 
 export default tool({
   description: "Open a page in the user's browser and return its title and visible text.",
-  clientTool: true,
+  clientTool: true,              // delegates execution to the connected client app
+  clientToolTimeoutSeconds: 120, // optional — wait timeout in seconds (default: 300)
   input: {
-    url: s.string().describe("Absolute HTTPS URL to open in the user's browser."),
+    url: s.string("Absolute HTTPS URL to open in the user's browser."),
   },
-  timeoutSeconds: 120,
 });
 ```
 
+</CodeGroup>
+
+For languages without a built-in SDK (Ruby, Rust, Java, etc.), include `"options": { "client_tool": true }` in the tool's `describe.units[]` entry — see the [Unit protocol reference](/harnest/reference/unit-protocol#unit-descriptors-describeunits). You can also invoke a client tool dynamically from inside any server tool via `ctx.RequestClientTool(...)` (Go), `await ctx.client_tool(...)` (Python), `await ctx.clientTool(...)` (TypeScript), or the `client_tool.request` Unit protocol callback.
+
+---
+
+## Handle the action in your app
+
+When the agent pauses with `status: "requires_action"`, inspect `requiredAction`, run the tool locally, and post the output back to resume the turn:
+
+<CodeGroup>
+
 ```js Your app
+// Submit user input and resume any client-tool actions until the turn completes.
 async function ask(input, sessionId) {
   let response = await post("/responses", { input, sessionId });
 
+  // Continue handling client actions until the agent returns a final reply.
   while (response.status === "requires_action") {
     const action = response.requiredAction;
     const output = await runLocally(action);
@@ -62,7 +83,9 @@ async function ask(input, sessionId) {
   return response.outputText;
 }
 
+// Dispatch an allowlisted client action and reject unknown tool names.
 async function runLocally(action) {
+  // Only execute explicitly supported client tools.
   if (action.name === "browser_open") {
     const page = await openPage(action.arguments.url);
     return { title: page.title, text: page.text };
@@ -70,12 +93,14 @@ async function runLocally(action) {
   throw new Error(`Unknown tool: ${action.name}`);
 }
 
+// Send a JSON POST request to the Harnest HTTP API.
 async function post(path, body) {
   const reply = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  // Surface non-2xx API responses directly to the caller.
   if (!reply.ok) throw new Error(await reply.text());
   return reply.json();
 }
@@ -98,13 +123,17 @@ async function post(path, body) {
 
 </CodeGroup>
 
-Use `.WithOutputSchema(schema)` in Go if you want Harnest to validate the client's submitted payload before handing it back to the model. By default, clients have five minutes to respond unless you override `ClientToolTimeout(seconds)` or `timeoutSeconds`.
+Attach an output schema to validate the client's submitted payload before handing it back to the model: `.WithOutputSchema(schema)` in Go, `output_schema=...` in Python, or `outputSchema` in TypeScript.
+
+---
 
 ## Keep the client safe
 
 Arguments come from a model, so treat them as untrusted input in your client application. Validate URLs, file paths, and commands before acting on them.
 
-Chain `.Permission("browser.open")` when only authorized [Agent Runtime Principals](/harnest/runtime/agent-runtime-principals) should invoke the client tool. Chain `.Approval("Open {url}?")` when the user should confirm before their client runs the action.
+Require an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals) grant with `.Permission("browser.open")` (Go), `permission="browser.open"` (Python), or `permission: "browser.open"` (TypeScript). Add human confirmation before the client runs the action with `.Approval("Open {url}?")` (Go), `approval="Open {url}?"` (Python), or `approval: "Open {url}?"` (TypeScript).
+
+---
 
 ## Transport mapping
 

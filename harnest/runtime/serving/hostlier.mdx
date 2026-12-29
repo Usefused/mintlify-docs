@@ -1,11 +1,12 @@
 ---
-icon: "cloud-arrow-up"
 title: "Deploy with Hostlier"
 sidebarTitle: "Deploy with Hostlier"
 description: "Put your agent on a server of your own, with a database and HTTPS."
 ---
 
 Hostlier deploys applications to servers that you control. It compiles your agent into a single native binary, ships it to your server, and wires managed services such as Redis.
+
+---
 
 ## Set it up once
 
@@ -19,6 +20,8 @@ hostlier package add harnest
 ```
 
 Use the version shown for `harnest` by the first command.
+
+---
 
 ## Describe the deployment
 
@@ -46,9 +49,9 @@ bindings:
 - `requiredBindings` fails deployment early if a required variable is missing.
 - `endpoint` exposes the agent on your domain over port `1907`.
 
-Wire the opt-in Go Redis store module (`sdk/go/stores/redis`) so sessions and durable tool journals persist in Redis:
+For Go projects, wire the opt-in Go Redis store module (`sdk/go/stores/redis`) inside `init()` so sessions and durable tool journals persist in Redis:
 
-```go lifecycle/storage.go
+```go lifecycle/storage.go icon="golang"
 package lifecycle
 
 import (
@@ -58,17 +61,26 @@ import (
 	"github.com/usefused/harnest/sdk/go/stores/redis"
 )
 
-func RegisterRedis(reg *harnest.Registry) (*redis.Store, error) {
-	store, err := redis.New(os.Getenv("REDIS_URL"), "support")
-	if err != nil {
-		return nil, err
+// init connects the Redis session store at runtime while skipping offline IR compilation.
+func init() {
+	// Avoid dialing Redis when compiling offline or when REDIS_URL is not configured yet.
+	if harnest.IsCompiling() || os.Getenv("REDIS_URL") == "" {
+		return
 	}
-	reg.RegisterSessionStore(store)
-	return store, nil
+	store, err := redis.New(os.Getenv("REDIS_URL"), "support")
+	// Fail startup immediately if the configured Redis DSN is malformed.
+	if err != nil {
+		panic(err)
+	}
+	harnest.RegisterSessionStore(store)
 }
 ```
 
+For portable custom session stores in Go, Python, or TypeScript without the Go-only `sdk/go/stores/redis` module, register callbacks with `harnest.Lifecycle.SessionStore`, `lifecycle.session_store`, or `lifecycle.sessionStore` (see [session storage](/harnest/runtime/session-storage)).
+
 Keep model API keys in Hostlier's secret store and configure [authentication](/harnest/runtime/authentication-and-credentials) before exposing the endpoint publicly.
+
+---
 
 ## Deploy
 
@@ -95,9 +107,89 @@ packages:
     artifact: ./dist/support-agent
 ```
 
+---
+
 ## Use Redis for application caching
 
-To store custom cached values alongside session data, register a named `harnest.CustomStore` wrapping your `go-redis/v9` client and call it from tools in any language via `ctx.storage("cache")`. See [custom stores](/harnest/runtime/session-storage#register-a-domain-repository).
+To expose custom cached values alongside session data, register a named custom store (`harnest.Lifecycle.CustomStore`, `lifecycle.custom_store`, or `lifecycle.customStore`) and call it from tools in any language via `ctx.Storage("cache")` / `ctx.storage("cache")`:
+
+<CodeGroup dropdown>
+
+```go lifecycle/cache.go icon="golang"
+package lifecycle
+
+import (
+	"fmt"
+	"sync"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+var cacheValues sync.Map
+
+// init registers a named custom store callable from tools via ctx.Storage("cache").
+func init() {
+	harnest.Lifecycle.CustomStore("cache", func(_ *harnest.Ctx, req harnest.CustomStoreRequest) (any, error) {
+		key, _ := req.Args["key"].(string)
+		// Dispatch get and set operations against the backing cache client.
+		switch req.Method {
+		case "get":
+			val, _ := cacheValues.Load(key)
+			return val, nil
+		case "set":
+			cacheValues.Store(key, req.Args["value"])
+			return map[string]any{"ok": true}, nil
+		default:
+			return nil, fmt.Errorf("unsupported cache method %q", req.Method)
+		}
+	})
+}
+```
+
+```python lifecycle/cache.py icon="python"
+from harnest.sdk import lifecycle
+
+_cache: dict[str, object] = {}
+
+
+@lifecycle.custom_store("cache")
+async def cache_store(ctx, request: dict) -> object:
+    """Handle get and set calls from tools using ctx.storage('cache')."""
+    method = request.get("method")
+    args = request.get("args") or {}
+    key = str(args.get("key") or "")
+    # Dispatch supported cache operations against your Redis client or backing store.
+    if method == "get":
+        return _cache.get(key)
+    if method == "set":
+        _cache[key] = args.get("value")
+        return {"ok": True}
+    raise ValueError(f"unsupported cache method {method!r}")
+```
+
+```ts lifecycle/cache.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+const cache = new Map<string, unknown>();
+
+lifecycle.customStore("cache", {
+  /** Read a cached value by key from your Redis client or backing store. */
+  async get(_ctx, args) {
+    return cache.get(String(args.key ?? "")) ?? null;
+  },
+  /** Write a cached value by key to your Redis client or backing store. */
+  async set(_ctx, args) {
+    cache.set(String(args.key ?? ""), args.value);
+    return { ok: true };
+  },
+});
+```
+
+</CodeGroup>
+
+See [custom stores](/harnest/runtime/session-storage#register-a-domain-repository) for full store patterns.
+
+---
 
 ## Run generated code in an isolated sandbox
 

@@ -1,29 +1,18 @@
 ---
-icon: "arrow-right-arrow-left"
 title: "Agent2Agent (A2A)"
 sidebarTitle: "Overview"
 description: "Let agents on different servers, from different teams or companies, work together."
 ---
 
-Your support agent gets a question about stock. Another team already has an inventory agent that knows the answer. It runs on their server, and perhaps they did not build it with Harnest. You want to ask it, not copy it.
+Use [Agent2Agent (A2A)](https://a2a-protocol.org) when your agent needs to collaborate with an agent on another server, team, or stack—without sharing code, prompts, or sessions. Each agent publishes an Agent Card describing its URL and skills, and Harnest supports both serving A2A requests and calling remote agents out of the box.
 
-[A2A](https://a2a-protocol.org) is an open standard for this. An agent publishes a small description of itself, called an Agent Card. Other agents read the card, see what it can do and where it is, and send it messages.
-
-Harnest does both sides. Your agent can answer other agents, and your agent can ask them.
-
-## When to use it
-
-| The other agent | Use |
-|---|---|
-| Is on another server, or belongs to another team | **A2A** |
-| Is part of your own project | A [SubAgent](/harnest/build/subagents), which is faster and shares the user and session |
-| Is not an agent but a set of functions | An [MCP server](/harnest/build/mcp-client) |
+---
 
 ## Example
 
-One agent answers questions about stock. Another asks it. They are two separate projects.
+One agent answers questions about stock, and another asks it from a separate project.
 
-<CodeGroup>
+First, open the inventory agent by adding `supportedInterfaces` to its `agent-card.yaml`:
 
 ```yaml Inventory: agent-card.yaml
 name: Inventory agent
@@ -47,31 +36,95 @@ skills:
     tags: [stock]
 ```
 
-```go lifecycle/remote_agents.go
-package lifecycle
+Then connect the inventory agent from your support agent—in Go, drop a `.AsTool()` unit into `tools/` (it attaches automatically to your root agent); in Python and TypeScript, declare `remote_agents` / `remoteAgents` in `agent.py` or `agent.ts`:
+
+<CodeGroup dropdown>
+
+```go tools/inventory.go icon="golang"
+// Package tools exposes the remote inventory A2A agent as a model-callable tool.
+package tools
 
 import "github.com/usefused/harnest/sdk/go/harnest"
 
-var InventoryRemoteAgent = harnest.RemoteAgentConfig{
+// Inventory delegates stock lookups to the remote inventory agent over A2A.
+var Inventory = harnest.NewRemoteAgent(harnest.RemoteAgentConfig{
 	Name:        "inventory",
 	Description: "Ask how many of a product are in stock.",
-	URL:         "https://inventory.example.com/.well-known/agent-card.json",
-}
+	URL:         "https://inventory.example.com/a2a",
+}).AsTool()
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, configure_app
+
+configure_app(
+    remote_agents={
+        "inventory": {
+            "name": "inventory",
+            "description": "Ask how many of a product are in stock.",
+            "url": "https://inventory.example.com/a2a",
+            "agentCardUrl": "https://inventory.example.com/.well-known/agent-card.json",
+        }
+    }
+)
+
+root_agent = Agent(
+    "support",
+    instructions="Help customers with product availability and orders.",
+    subagents=["inventory"],
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, configureApp } from "@harnest/sdk";
+
+configureApp({
+  remoteAgents: {
+    inventory: {
+      name: "inventory",
+      description: "Ask how many of a product are in stock.",
+      url: "https://inventory.example.com/a2a",
+      agentCardUrl: "https://inventory.example.com/.well-known/agent-card.json",
+    },
+  },
+});
+
+export default agent({
+  name: "support",
+  instructions: "Help customers with product availability and orders.",
+  subagents: ["inventory"],
+});
 ```
 
 </CodeGroup>
 
-`supportedInterfaces` in the card is what opens the inventory agent to others. You do not need to write extra server code on that side.
+`supportedInterfaces` in the card is what opens the inventory agent to others—no extra server code is required on that side.
 
-In the support agent, the other agent looks like any tool. The model reads the `description`, decides to ask, and gets the answer as text. Each question goes over the network, so it takes as long as the other agent needs.
+In a folder-based Go project, you can also export `var Inventory = harnest.NewRemoteAgent(...).AsTool()` in `tools/inventory.go`, or register `remoteAgents` inside `func init()` in `lifecycle/remote_agents.go` with `harnest.ConfigureApp(harnest.AppConfig{RemoteAgents: ...})`.
+
+In the support agent, the remote agent looks like any tool or SubAgent. The model reads the `description`, decides to ask, and receives the text reply over the network.
+
+---
+
+## When to use it
+
+| The other agent | Use |
+|---|---|
+| Is on another server, or belongs to another team | **A2A** |
+| Is part of your own project | A [SubAgent](/harnest/build/subagents), which is faster and shares the user and session |
+| Is not an agent but a set of functions | An [MCP server](/harnest/build/mcp-client) |
+
+---
 
 ## What crosses the border
 
 Only the question goes out, and only the answer comes back. The other agent does not see your conversation, your tools, or your user's details. You do not see its tool calls.
 
-This also means that the other agent does not know *who* is asking, unless you [send a credential](/harnest/runtime/a2a/client#sign-in-to-the-other-agent).
+This also means that the other agent does not know *who* is asking, unless you [send a credential](/harnest/runtime/a2a/client#authenticate-outbound-calls).
 
 Treat the answer as something a stranger said. It may be wrong, and it may contain text that tries to give your agent orders. Do not let it start anything important without a [check](/harnest/build/human-in-the-loop).
+
+---
 
 ## Next steps
 

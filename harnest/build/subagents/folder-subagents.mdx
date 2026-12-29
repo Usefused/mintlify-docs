@@ -1,24 +1,18 @@
 ---
-icon: "folder"
 title: "A SubAgent with its own tools"
 sidebarTitle: "SubAgents with tools"
 description: "Give a specialist tools, skills, and servers that no other agent can use."
 ---
 
-A billing specialist needs a tool for refunds. The main agent should not have it, because everyone talks to the main agent, and you want refunds to go through one careful specialist. Give the SubAgent a folder, and put the tool inside.
+Isolate sensitive tools—such as issuing refunds—inside a dedicated specialist folder under `subagents/` so the main agent can never call them directly. Put the specialist's `instructions.md` and scoped `tools/` inside its folder, and Harnest discovers and attaches them automatically.
+
+---
+
+## Zero-code specialist folder
+
+Start with `harnest add subagent billing`, then add `instructions.md` and a scoped tool under `subagents/billing/tools/`:
 
 <CodeGroup>
-
-```python subagents/billing/agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-billing = Agent(
-    name="billing",
-    model=LiteLLMModel.from_openai_environment(),
-    description="Answers questions about invoices and makes refunds.",
-)
-```
 
 ```markdown subagents/billing/instructions.md
 You handle questions about money.
@@ -27,50 +21,154 @@ Look up the order before you make a refund.
 Always say the amount and the currency.
 ```
 
-```python subagents/billing/tools/refund_order.py
-from harnest.agent import tool
-from harnest.agent.approval import require_human_approval
-
-
-@tool
-@require_human_approval(message="Refund this order?")
-def refund_order(order_id: str) -> str:
-    """Refund an order."""
-    return f"Refunded {order_id}"
-```
-
-```text Folder
+```text Folder layout
 subagents/
   billing/
-    agent.py
     instructions.md
     tools/
-      refund_order.py
+      refund_order.go   # or refund_order.py / refund_order.ts
 ```
 
 </CodeGroup>
 
-The folder, the variable in `agent.py`, and `name` must be the same: `billing`.
+Write the specialist's tool in Go, Python, or TypeScript:
 
-Only the billing agent has `refund_order`. The main agent cannot call it, even if a user asks it to. It can only hand the question over.
+<CodeGroup dropdown>
+
+```go subagents/billing/tools/refund_order.go icon="golang"
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// RefundOrderInput identifies the order that the billing specialist will refund.
+type RefundOrderInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier to refund."`
+}
+
+// RefundOrder refunds an order after human approval.
+var RefundOrder = harnest.NewTool(func(_ *harnest.Ctx, in RefundOrderInput) (any, error) {
+	return map[string]string{"status": "refunded", "order_id": in.OrderID}, nil
+}).Approval("Refund order {order_id}?")
+```
+
+```python subagents/billing/tools/refund_order.py icon="python"
+from harnest.sdk import tool
+
+
+@tool(
+    description="Refund an order.",
+    approval="Refund order {order_id}?",
+)
+def refund_order(order_id: str) -> dict[str, str]:
+    """Refund the specified order after human approval."""
+    return {"status": "refunded", "order_id": order_id}
+```
+
+```ts subagents/billing/tools/refund_order.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Refund an order.",
+  input: { order_id: s.string("Order identifier to refund.") },
+  approval: "Refund order {order_id}?",
+  // Return confirmation after a reviewer approves the refund.
+  async run(_ctx, { order_id }) {
+    return { status: "refunded", order_id };
+  },
+});
+```
+
+</CodeGroup>
+
+Only the `billing` SubAgent has `refund_order`. The main agent cannot call it directly, even if a user asks it to; it can only delegate the request to `billing`.
+
+---
+
+## Customize model or options in code
+
+Folder specialists under `subagents/<name>/` inherit the root agent's model automatically and discover their own `instructions.md`, `tools/`, `skills/`, `mcp/`, and `sandbox/`. When a specialist needs a different model, custom description, output schema, or loop limits, declare an agent with the same name (`"billing"`) in your root `agent.go`, `agent.py`, or `agent.ts` referencing `subagents/billing/instructions.md` — Harnest still attaches any private `subagents/billing/tools/` units to that agent:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+var billing = harnest.NewAgent(harnest.AgentConfig{
+	Name:            "billing",
+	Model:           harnest.FromOpenAIEnvironment(),
+	Description:     "Answers questions about invoices and makes refunds.",
+	InstructionFile: "subagents/billing/instructions.md",
+	MaxSteps:        6,
+})
+
+// RootAgent delegates billing questions to the customized billing specialist.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:            "support",
+	Model:           harnest.FromOpenAIEnvironment(),
+	InstructionFile: "instructions.md",
+	Subagents:       []*harnest.Agent{billing},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent
+
+billing = Agent(
+    "billing",
+    description="Answers questions about invoices and makes refunds.",
+    instruction_file="subagents/billing/instructions.md",
+    max_steps=6,
+)
+
+root_agent = Agent(
+    "support",
+    instruction_file="instructions.md",
+    subagents=[billing],
+)
+```
+
+```ts agent.ts icon="js"
+import { agent } from "@harnest/sdk";
+
+const billing = agent({
+  name: "billing",
+  description: "Answers questions about invoices and makes refunds.",
+  instructionFile: "subagents/billing/instructions.md",
+  maxSteps: 6,
+});
+
+export default agent({
+  name: "support",
+  instructionFile: "instructions.md",
+  subagents: [billing],
+});
+```
+
+</CodeGroup>
+
+Keep the folder name and the agent `Name` / `name` identical (`billing`) so private tools inside `subagents/billing/tools/` attach to that agent.
+
+---
 
 ## What can be in the folder
 
 | In the folder | Who has it |
 |---|---|
 | `instructions.md`, `tools/`, `mcp/`, `skills/` | Only this SubAgent |
-| `sandbox/` | This SubAgent. It may also use sandboxes of the agents above it, if it lists them in `sandboxes=[...]` |
-| `subagents/` | More specialists under this one. Only on ADK |
+| `sandbox/` | This SubAgent. It may also use parent sandboxes listed in `Sandboxes` / `sandboxes` |
+| `subagents/` | Nested specialists under this SubAgent (up to 3 levels deep) |
 
-Some things exist only once, in the root of the project, for all agents: `lifecycle/`, `models/`, `lib/`, `extensions/`, and `agent-plugins/`. If you put one of them in a SubAgent's folder, compiling fails. Import shared code as `harnest.lib` from anywhere.
+Project-wide folders belong at the root of the project for all agents: `lifecycle/`, `extensions/`, and `agent-plugins/`. Place shared helper code and types in `lib/`, standard Go packages (`internal/`), underscore-prefixed Python helper modules, or TypeScript helper modules (`tools/_lib/`).
 
-Your [hooks](/harnest/runtime/lifecycle) apply to SubAgents too. A rule such as "no tool may delete data" covers `refund_order` without any extra work.
+Your [lifecycle hooks](/harnest/runtime/lifecycle) apply to SubAgents too. A rule registered via `harnest.Lifecycle.BeforeTool` (Go), `@lifecycle.before_tool` (Python), or `lifecycle.beforeTool` (TypeScript) covers `refund_order` without extra wiring.
 
 <CardGroup cols={2}>
-  <Card title="Framework behavior" icon="code-branch" href="/harnest/build/subagents/framework-behavior">
-    How ADK and LangGraph connect SubAgents.
+  <Card title="Routing behavior" icon="code-branch" href="/harnest/build/subagents/framework-behavior">
+    Choose between model-led delegation and deterministic graph routing.
   </Card>
   <Card title="Start one from code" icon="bolt" href="/harnest/build/subagents/runtime-subagents">
-    For specialists that you only know during a request.
+    Invoke a declared specialist imperatively from inside a tool.
   </Card>
 </CardGroup>

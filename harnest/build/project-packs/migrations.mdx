@@ -1,92 +1,77 @@
 ---
-icon: "arrow-up"
-title: "Update packs and roll out changes"
-sidebarTitle: "Updates and rollouts"
-description: "Version pack.yaml safely, distribute updated stamped binaries, and roll out governance changes without editing every agent repository."
+title: "Use and update a Pack"
+sidebarTitle: "Use and update"
+description: "Create a team agent, inspect what it inherits, and upgrade or restore its Pack release."
 ---
 
-When a company rule changes—such as adding a newly deprecated tool to `governance.tools.deny` or tightening `maxTotalTokens`—you do not need to open pull requests across dozens of agent repositories. Update the pack once, bump its version, and ship the new pack or stamped binary.
+Use your team's company CLI to initialize a project from the Pack, inspect inherited files, and safely upgrade or roll back Pack releases. The examples below use `./dist/acme` from the [company CLI build guide](/harnest/build/project-packs/cli), run from the workspace containing `dist/`.
 
-## Release a new pack version
+---
 
-<Steps>
-  <Step title="Edit pack.yaml or hooks">
-    Make the policy change and increment `version` in `pack.yaml` (for example from `1.0.0` to `1.1.0`):
+## Create a team project
 
-    ```yaml pack.yaml
-    apiVersion: harnest.dev/pack/v1
-    name: acme
-    version: 1.1.0
-    title: Acme agents
-    command: acme
-    governance:
-      enforcement: strict
-      tools:
-        deny:
-          - delete_*
-          - drop_table
-          - legacy_export
-    ```
-  </Step>
-
-  <Step title="Validate without executing code">
-    ```bash
-    harnest pack validate ./acme-pack
-    ```
-
-    ```text
-    [ok] ./acme-pack (acme 1.1.0)
-    ```
-  </Step>
-
-  <Step title="Preview impact with warn mode (optional)">
-    When rolling out stricter checks to external loops (ADK or LangGraph apps), you can publish a staging pack with `governance.enforcement: warn` first so teams can verify hook coverage before switching back to `strict`.
-  </Step>
-
-  <Step title="Rebuild and distribute">
-    ```bash
-    harnest pack build ./acme-pack --output ./dist
-    ```
-
-    Note the printed SHA-256 `Digest`. Publish `dist/acme` to your internal artifact registry or container base image.
-  </Step>
-
-  <Step title="Verify active version and digest">
-    Check the binary version with `./dist/acme --version`, and inspect the active pack name, version, and SHA-256 digest in the compiled governance summary returned on `/agent` or shown in Harnest Studio.
-  </Step>
-</Steps>
-
-## Non-breaking composition during transitions
-
-During a migration from an older pack to a newer one, teams can attach both packs simultaneously (`--pack ./acme-v1 --pack ./acme-v2`). Harnest merges them so:
-
-- Denylists and `protectedStatePrefixes` are combined.
-- Allowlists (`tools.allow`, `models.allowedModels`, `models.allowedProviders`, and `data.permissions.*`) are intersected.
-- `strict` overrides `warn`.
-- All approval rules and pack hooks remain active.
-
-Once every agent passes validation under the combined rules, remove the older pack.
-
-## Upgrade agent repositories with `pack.go` and `harnest upgrade`
-
-When a pack ships a pure-Go `pack.go` with `Migration(from, to, fn)` hooks, teams upgrade existing agent repositories without clobbering local edits:
+Initialize the project, inspect what it inherits, and run the test suite:
 
 ```bash
-harnest upgrade ./sales --pack ./acme-pack --dry-run
-harnest upgrade ./sales --pack ./acme-pack --option team=payments
-# Or using a stamped branded binary:
-./dist/acme upgrade ./sales
+./dist/acme init sales-agent
+./dist/acme show sales-agent
+./dist/acme show sales-agent instructions.md
+./dist/acme test sales-agent
 ```
 
-Harnest tracks each pack's `schemaVersion` and SHA-256 digests for created files and YAML keys in `harnest-packs.lock`:
+`init` writes the project's configuration, agent card, inherited package lists, and `harnest-pack.lock` (commit the lock file so everyone loads the exact same Pack release). `show` lists every file and its owner, and passing a filename prints the combined version.
 
-- **`IfMissing` (default):** skips any file or YAML key that already exists.
-- **`Managed`:** updates or deletes a file or YAML key only if this pack owns it and its SHA-256 digest still matches.
-- **User edits are protected:** when a file or YAML key was edited by a developer, Harnest leaves it untouched and prints a `REVIEW` notice instead of overwriting it.
-- **Chained migrations:** Harnest finds the shortest registered path from the locked `schemaVersion` to the pack's current `SchemaVersion`.
+Use the company CLI for `add`, `run`, `test`, `serve`, and `compile` when developing the source project—for example, adding and testing a team tool:
 
-## What to know
+```bash
+./dist/acme add tool sales-summary --project sales-agent
+./dist/acme test sales-agent
+```
 
-- **Governance changes apply on the next compile, serve, or sidecar start.** Running servers keep the pack digest they loaded at startup.
-- **No agent repository edits are required** for declarative `governance:` changes or pack-owned hook updates.
-- **Deterministic digests help auditing.** Two identical pack folders produce the exact same SHA-256 digest regardless of directory timestamps.
+- **Ownership boundaries:** Teams can add tools, tasks, schedules, skills, SubAgents, MCP connections, and tests under new names and fill in settings left open by the Pack. The Pack owns the root instructions, entrypoint, lifecycle hooks, extensions, and populated settings.
+- **Cross-language naming:** Resource names are shared across languages, so a team Python tool named `order_status` conflicts with an inherited Go tool of the same name.
+- **Toolchains:** Go code precompiled into the company CLI works without installing Go unless your team adds new Go code. Python and TypeScript units require their respective runtimes and dependencies (see [Multi-language units](/harnest/build/agent-tools/multi-language)).
+
+---
+
+## Compile for deployment
+
+Package the combined agent into a deployable directory:
+
+```bash
+./dist/acme compile sales-agent --output ./dist/sales-agent
+```
+
+The output directory contains the complete agent. On the build platform, a standard Harnest CLI can run that directory while reusing the compiled Go binary; standard prerequisites for Python and JavaScript units still apply (see [Compile and package](/harnest/build/compile)).
+
+---
+
+## Upgrade to a new version
+
+When Pack authors bump the version in `agent-card.yaml` and distribute a new company CLI (for example, `1.1.0` at `./dist/v1.1.0/acme`), preview the merge before applying it:
+
+```bash
+./dist/v1.1.0/acme upgrade sales-agent --dry-run
+./dist/v1.1.0/acme upgrade sales-agent
+./dist/v1.1.0/acme test sales-agent
+```
+
+`--dry-run` checks whether the updated Pack combines cleanly with your team files. Applying the upgrade updates `harnest-pack.lock` without overwriting team-authored files—commit the updated lock after tests pass and rebuild deployment artifacts with the new CLI.
+
+---
+
+## Resolve conflicts or restore a release
+
+| What the CLI reports | What to do |
+| --- | --- |
+| The project uses another Pack version | Run the company CLI that matches the project's lock, or preview an upgrade with the intended release |
+| A file or resource conflicts with the original | Use the reported path or name to resolve the conflict before upgrading or rebuilding (for example, rename a team tool and update its callers) |
+| The original now sets a value that the team already sets | Coordinate the setting with the Pack author or remove the team's conflicting setting |
+
+To restore an earlier Pack release, run the same preview and upgrade flow with that release's CLI:
+
+```bash
+./dist/acme upgrade sales-agent --dry-run
+./dist/acme upgrade sales-agent
+./dist/acme test sales-agent
+```

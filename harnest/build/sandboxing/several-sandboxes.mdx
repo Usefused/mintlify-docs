@@ -1,80 +1,209 @@
 ---
-icon: "boxes-stacked"
 title: "Use more than one sandbox"
 sidebarTitle: "Several sandboxes"
-description: "Give each job its own limits, and each agent only the sandboxes it needs."
+description: "Give each job its own limits, and grant each agent only the sandboxes it needs."
 ---
 
-A calculation needs no network. A program that collects data from one website does. If both run in the same sandbox, the calculation gets a network that it should not have. Make two, each with only what it needs.
+A simple calculation needs no network and only a few seconds. A report job may need chart libraries, larger memory limits, or an allowlisted endpoint. If both share one sandbox, the calculation inherits permissions and resources it should not have. Declare separate sandbox profiles and grant each agent only what it needs.
 
-## Example
+---
 
-<CodeGroup>
+## Declare separate profiles
 
-```python sandbox/calculations.py
-from harnest.extensions.docker import docker
-from harnest.sandbox import SandboxNetworkPolicy
+Define two Docker sandbox profiles: `calculations` with a 10-second limit for the root agent, and `reports` with a custom chart image and a 300-second limit scoped to the `analyst` SubAgent.
 
-calculations = docker.sandbox(
-    image="python:3.12-slim",
-    network_policy=SandboxNetworkPolicy.none(),
-    timeout_seconds=10,
+In **Go**, place each profile in `sandbox/<name>.go` under the agent that owns it (`sandbox/calculations.go` at the root and `subagents/analyst/sandbox/reports.go` inside the specialist folder) — Harnest discovers and attaches each file automatically. In **Python** and **TypeScript**, declare named profiles under `lifecycle/sandboxes.*`:
+
+<CodeGroup dropdown>
+
+```go sandbox/calculations.go icon="golang"
+// Package sandbox declares isolated container profiles discovered for the root agent.
+package sandbox
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Calculations runs fast offline Python calculations for the root agent.
+var Calculations = harnest.DockerSandbox("python:3.13-slim").
+	Language("python").
+	NetworkNone().
+	TimeoutSeconds(10)
+```
+
+```python lifecycle/sandboxes.py icon="python"
+"""Declare separate Docker sandbox profiles for calculations and reports."""
+
+from harnest.sdk import configure_app
+
+configure_app(
+    sandboxes={
+        "calculations": {
+            "name": "calculations",
+            "provider": "docker",
+            "image": "python:3.13-slim",
+            "language": "python",
+            "network": {"mode": "none"},
+            "timeoutSeconds": 10,
+        },
+        "reports": {
+            "name": "reports",
+            "provider": "docker",
+            "image": "registry.example.com/report-tools:1.4",
+            "language": "python",
+            "network": {"mode": "none"},
+            "timeoutSeconds": 300,
+        },
+    }
 )
 ```
 
-```python sandbox/reports.py
-from harnest.extensions.docker import docker
-from harnest.sandbox import SandboxNetworkPolicy
+```ts lifecycle/sandboxes.ts icon="js"
+// Declare separate Docker sandbox profiles for calculations and reports.
+import { configureApp } from "@harnest/sdk";
 
-reports = docker.sandbox(
-    image="registry.example.com/report-tools:1.4",
-    network_policy=SandboxNetworkPolicy.none(),
-    timeout_seconds=300,
-)
-```
-
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
-    sandboxes=["calculations"],
-)
-```
-
-```python subagents/analyst.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
-
-analyst = Agent(
-    name="analyst",
-    model=LiteLLMModel.from_openai_environment(),
-    description="Builds reports with charts.",
-    instruction="You build reports from the data that you are given.",
-    sandboxes=["calculations", "reports"],
-)
+configureApp({
+  sandboxes: {
+    calculations: {
+      name: "calculations",
+      provider: "docker",
+      image: "python:3.13-slim",
+      language: "python",
+      network: { mode: "none" },
+      timeoutSeconds: 10,
+    },
+    reports: {
+      name: "reports",
+      provider: "docker",
+      image: "registry.example.com/report-tools:1.4",
+      language: "python",
+      network: { mode: "none" },
+      timeoutSeconds: 300,
+    },
+  },
+});
 ```
 
 </CodeGroup>
 
-The main agent can only calculate. The analyst can also build reports, with an image that has the chart libraries and more time.
+For a Go specialist folder under `subagents/analyst/`, drop its private sandbox profile right inside `subagents/analyst/sandbox/`:
 
-In a tool, you choose one by its name:
+```go subagents/analyst/sandbox/reports.go icon="golang"
+// Package sandbox declares container profiles private to subagents/analyst/.
+package sandbox
 
-```python
-result = await context.sandboxes["reports"].aexecute(code)
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Reports runs heavier chart-generation jobs scoped only to the analyst subagent.
+var Reports = harnest.DockerSandbox("registry.example.com/report-tools:1.4").
+	Language("python").
+	NetworkNone().
+	TimeoutSeconds(300)
 ```
+
+---
+
+## Grant sandboxes per agent
+
+In Go folder projects, `sandbox/calculations.go` attaches to the root agent and `subagents/analyst/sandbox/reports.go` attaches to `subagents/analyst/` automatically. To grant a child specialist access to a root profile as well (or to assign profiles in Python and TypeScript), list only the allowed profile names on each agent referencing `subagents/analyst/instructions.md`:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+// Package agent grants the root calculations sandbox to both root and subagents/analyst/.
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// analyst customizes subagents/analyst/ with access to both calculations and reports.
+var analyst = harnest.NewAgent(harnest.AgentConfig{
+	Name:            "analyst",
+	Description:     "Builds reports with charts.",
+	InstructionFile: "subagents/analyst/instructions.md",
+	Model:           harnest.FromOpenAIEnvironment(),
+	Sandboxes:       []string{"calculations", "reports"},
+})
+
+// RootAgent can run calculations and delegate reporting to analyst.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:            "support",
+	Model:           harnest.FromOpenAIEnvironment(),
+	InstructionFile: "instructions.md",
+	Sandboxes:       []string{"calculations"},
+	Subagents:       []*harnest.Agent{analyst},
+})
+```
+
+```python agent.py icon="python"
+"""Assign separate sandbox lists to the root agent and the analyst subagent."""
+
+from harnest.sdk import Agent, Model
+
+analyst = Agent(
+    "analyst",
+    description="Builds reports with charts.",
+    instruction_file="subagents/analyst/instructions.md",
+    model=Model(),
+    sandboxes=["calculations", "reports"],
+)
+
+root_agent = Agent(
+    "support",
+    model=Model(),
+    instruction_file="instructions.md",
+    sandboxes=["calculations"],
+    subagents=[analyst],
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, model } from "@harnest/sdk";
+
+const analyst = agent({
+  name: "analyst",
+  description: "Builds reports with charts.",
+  instructionFile: "subagents/analyst/instructions.md",
+  model: model(),
+  sandboxes: ["calculations", "reports"],
+});
+
+export default agent({
+  name: "support",
+  model: model(),
+  instructionFile: "instructions.md",
+  sandboxes: ["calculations"],
+  subagents: [analyst],
+});
+```
+
+</CodeGroup>
+
+Inside a tool, choose the profile by its registered name:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang"
+result, err := ctx.Sandbox("reports").Run(code)
+```
+
+```python Python icon="python"
+result = await ctx.sandboxes["reports"].run(code)
+```
+
+```ts TypeScript icon="js"
+const result = await ctx.sandboxes["reports"].run(code);
+```
+
+</CodeGroup>
+
+---
 
 ## Who may use which?
 
-**Each agent lists its own.** A SubAgent does not inherit the list from the main agent, also not if it is in a folder below it. Without a list, an agent has none. If a tool asks for one that its agent does not have, it gets a resource error (see the [API overview](/harnest/reference/api/overview)).
+- **Each agent lists its own grants.** A SubAgent does not inherit the parent agent's sandbox list. Without an explicit grant, an agent has access to no sandboxes, and calling one fails with a host error (`HostError` in Python and TypeScript, `error` in Go).
+- **Folder scoping in Go.** A Go file in root `sandbox/<name>.go` attaches to the root agent, while a file in `subagents/<name>/sandbox/<name>.go` scopes that sandbox to the child SubAgent. If you define shared profiles in Go code without auto-attaching them to the root agent, register them with `harnest.Lifecycle.Sandbox(...)` and list them explicitly in each agent's `AgentConfig.Sandboxes`.
+- **Let your tool choose the sandbox.** Never accept a sandbox profile name as a model tool argument; otherwise the model decides how much access its own generated code receives.
 
-**A SubAgent can bring its own.** Put it in `subagents/analyst/sandbox/`. Only this SubAgent, and the ones below it, can use it. Its name must not exist further up.
-
-**Let your tool choose.** Do not make the name of the sandbox an argument of the tool. Otherwise the model decides how much freedom its own code gets.
+---
 
 ## Names
 
-The file and the variable have the same name, such as `reports`. Use letters, digits, and `_`, at most 47 characters. Files that start with `_` are ignored.
+Use lowercase letters, digits, and `_` for sandbox names (for example, `reports` or `chart_builder`). In Go `sandbox/*.go` folders, the file stem sets the sandbox name and matches the PascalCase exported variable, and files starting with `_` or `.` are ignored.

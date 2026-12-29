@@ -1,272 +1,259 @@
 ---
-title: "Embed Harnest in Go, Node/TypeScript, and Python apps"
+title: "Embed Harnest in your app"
 sidebarTitle: "Embedded Agents"
-icon: "cube"
-description: "Run the native Go Harnest Loop Runtime directly inside your Go, Node/TypeScript, or Python application with live host closures, streaming, approvals, and optional Pack governance."
+description: "Run the Harnest runtime directly inside your Go, TypeScript, or Python application with live in-memory tools, streaming, and approvals."
 ---
 
-Standalone folder agents are great when Harnest owns the server. Sometimes your application already owns the HTTP server, database connections, and request lifecycle. Embedded Agents let you run the native Go Harnest Loop directly inside your Go, Node/TypeScript, or Python process while keeping your tools as live in-memory functions.
+When your application already owns the HTTP server, database pools, and request lifecycle, embed Harnest directly instead of running a separate folder server. Your tools stay as live functions inside your process while Harnest handles the agent loop, streaming, hooks, and approvals.
 
-Go apps embed the runtime in-process via `harnest.dev/harnest/embedded`. Node/TypeScript and Python SDKs launch your installed `harnest` binary as a local subprocess automatically.
+Go embeds the runtime in-process with zero subprocesses. Python and TypeScript launch your installed `harnest` binary as a local helper process automatically.
 
-## Install the SDK offline
+---
 
-Both SDKs ship inside the `harnest` binary and install completely offline. Installing writes the SDK source files and records the exact path to your `harnest` binary automatically.
+## 1. Install the SDK
 
-<Tabs>
-  <Tab title="Node / TypeScript">
-    Run inside your Node or TypeScript project directory (or pass `--project ./my-app`):
+Install the SDK for your app's language (Python and Node ship offline inside the `harnest` binary) and export your model key in the environment:
 
-    ```bash
-    harnest sdk install node
-    ```
+<CodeGroup dropdown>
 
-    This installs `@harnest/sdk` into `node_modules/@harnest/`.
+```bash Go icon="golang"
+go get github.com/usefused/harnest/sdk/go harnest.dev/harnest/embedded
+export OPENAI_API_KEY=your-key
+```
 
-    To vendor the pure-source SDK tree into your repository instead:
+```bash Python icon="python"
+harnest sdk install python
+export OPENAI_API_KEY=your-key
+```
 
-    ```bash
-    harnest sdk export node --output ./vendor/harnest-sdk
-    ```
-  </Tab>
-  <Tab title="Python">
-    Run inside your active virtualenv (or pass `--python /path/to/python` or `--target ./site-packages`):
+```bash TypeScript icon="js"
+harnest sdk install node
+export OPENAI_API_KEY=your-key
+```
 
-    ```bash
-    harnest sdk install python
-    ```
+</CodeGroup>
 
-    This installs the pure-source `harnest` package (`harnest.sdk`) with PEP 376 `.dist-info` metadata so `pip`, `uv`, and `importlib.metadata` recognize it.
+---
 
-    To vendor the pure-source SDK tree into your repository instead:
+## 2. Build, run, stream, and resume
 
-    ```bash
-    harnest sdk export python --output ./vendor/harnest-sdk
-    ```
-  </Tab>
-</Tabs>
+Define tools, lifecycle hooks, and the agent in code, then run turns, stream events, and resume approval waits through `Runtime`:
 
-<Tip>
-  Core `@harnest/sdk` and `harnest.sdk` have zero third-party runtime dependencies. Set your model credentials (`OPENAI_API_KEY` and optionally `OPENAI_BASE_URL` / `OPENAI_MODEL`) in the process environment.
-</Tip>
+<CodeGroup dropdown>
 
-## Embed directly in-process from Go
-
-Go applications can embed the Harnest Loop runtime in the same process with **zero subprocesses and zero TCP ports** using `harnest.dev/harnest/embedded`:
-
-```go main.go
+```go Go icon="golang"
+// main.go
 package main
 
 import (
 	"context"
+	"fmt"
+	"log"
+
 	"github.com/usefused/harnest/sdk/go/harnest"
 	"harnest.dev/harnest/embedded"
 )
 
-func startAgent(ctx context.Context, agent *harnest.Agent) (*embedded.Runtime, error) {
+// RefundInput carries the order ID requested for refund.
+type RefundInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier"`
+}
+
+// main starts an embedded Harnest runtime, runs a turn, and resumes any pending approval.
+func main() {
+	ctx := context.Background()
 	reg := harnest.NewRegistry()
-	return embedded.Start(ctx, agent, embedded.Options{
-		Registry: reg,
-		Name:     "support",
-		Packs:    []string{"./company-pack"}, // optional non-relaxable governance packs
+
+	// Optional lifecycle hook running around every model call.
+	reg.Lifecycle().BeforeModel(func(_ context.Context, _ harnest.ModelContext, req harnest.ModelCallRequest) (harnest.ModelCallRequest, error) {
+		return req, nil
 	})
+
+	// Live tool inside your Go process.
+	refund := harnest.Tool("refund_order", "Refund an order by ID.", func(_ *harnest.Ctx, in RefundInput) (any, error) {
+		return map[string]string{"order_id": in.OrderID, "status": "refunded"}, nil
+	}).Approval("Approve refund for order {order_id}?")
+
+	root := harnest.NewAgent(harnest.AgentConfig{
+		Name:        "order_assistant",
+		Instruction: "Help customers check and refund orders.",
+		Model:       harnest.FromOpenAIEnvironment(),
+		Tools:       []*harnest.ToolDef{refund},
+	})
+
+	rt, err := embedded.Start(ctx, root, embedded.Options{Registry: reg, Name: "support"})
+	// Abort startup if the embedded runtime cannot initialize.
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rt.Close()
+
+	// Run a turn and stream events via the callback (pass nil to skip streaming).
+	res, err := rt.Run(ctx, embedded.RunRequest{SessionID: "sess-1", UserID: "u-1", Input: "Refund order ORD-42"}, func(ev embedded.StreamEvent) {
+		fmt.Println(ev.Type, ev.Data)
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Resume when a tool pauses for approval.
+	if res.Status == "suspend" && res.Suspend != nil {
+		approved := true
+		done, _ := rt.Resume(ctx, embedded.ResumeRequest{
+			SessionID:      "sess-1",
+			UserID:         "u-1",
+			ContinuationID: res.Suspend.ContinuationID,
+			Approved:       &approved,
+		}, nil)
+		fmt.Println(done.Status, done.OutputText)
+	}
 }
 ```
 
-Use `rt.Run` / `rt.Resume` for direct in-process calls (returning `RunResult` with `Status`, `OutputText`, `Output`, `ErrorCode`, and `ErrorMessage`), or mount `rt.Handler()` / `rt.RoundTripper()` to serve the HTTP/SSE endpoints in memory without opening a socket. Call `rt.Close()` when shutting down.
-
-## Quickstart: run an embedded agent
-
-Define your tools, agent, and model in code, then start `Runtime`. Pass `pack` to enforce a [company Pack](/harnest/studio/packs) with declarative `governance:` rules, or omit `pack` for a raw embedded agent.
-
-<CodeGroup>
-
-```ts app.ts
-import { agent, model, tool, s, Runtime } from "@harnest/sdk";
-
-const lookupOrder = tool({
-  description: "Look up order status by ID.",
-  input: { orderId: s.string("Order identifier") },
-  async run(_ctx, { orderId }) {
-    return { orderId, status: "shipped" };
-  },
-});
-
-const support = agent({
-  name: "order_assistant",
-  instructions: "Help customers check their orders.",
-  model: model({
-    model: "gpt-5-mini",
-    baseUrlEnv: "OPENAI_BASE_URL",
-    apiKeyEnv: "OPENAI_API_KEY",
-  }),
-  tools: { lookup_order: lookupOrder },
-});
-
-// Omit `pack` for raw mode, or pass `pack: "./company-pack"` for governance.
-const rt = await Runtime.start(support, { pack: "./company-pack" });
-try {
-  const res = await rt.run("Where is order ORD-42?", { sessionId: "sess-1" });
-  console.log(res.status, res.text);
-} finally {
-  await rt.close();
-}
-```
-
-```python app.py
+```python Python icon="python"
+# app.py
 import asyncio
-from harnest.sdk import Agent, Model, Runtime, tool
+from harnest.sdk import Agent, Model, Runtime, lifecycle, tool
 
 
-@tool
-def lookup_order(order_id: str) -> dict:
-    """Look up order status by ID."""
-    return {"order_id": order_id, "status": "shipped"}
+# Live tool inside your app process (can use your DB pools and clients).
+@tool(approval="Approve refund for order {order_id}?")
+def refund_order(order_id: str) -> dict:
+    """Refund an order by ID."""
+    return {"order_id": order_id, "status": "refunded"}
+
+
+# Optional lifecycle hook running around every model call.
+@lifecycle.before_model
+def log_model_call(ctx, req):
+    """Log each outgoing model call before inference starts."""
+    ctx.log("info", f"Model call: {req.get('model', 'default')}")
+    return {}
 
 
 root = Agent(
     name="order_assistant",
-    instructions="Help customers check their orders.",
-    model=Model(
-        model="gpt-5-mini",
-        base_url_env="OPENAI_BASE_URL",
-        api_key_env="OPENAI_API_KEY",
-    ),
-    tools=[lookup_order],
+    instructions="Help customers check and refund orders.",
+    model=Model(model="gpt-5-mini", base_url_env="OPENAI_BASE_URL", api_key_env="OPENAI_API_KEY"),
+    tools=[refund_order],
 )
 
 
 async def main() -> None:
-    # Omit `pack` for raw mode, or pass `pack="./company-pack"` for governance.
-    async with Runtime(root, pack="./company-pack") as rt:
-        res = await rt.run("Where is order ORD-42?", session_id="sess-1")
-        print(res.status, res.text)
+    """Run an embedded turn, approve any pending tool pause, and stream a follow-up turn."""
+    async with Runtime(root) as rt:
+        # Run a turn (and resume if a tool pauses for approval).
+        res = await rt.run("Refund order ORD-42", session_id="sess-1")
+        if res.status == "suspend" and res.suspend and res.suspend.get("continuation_id"):
+            done = await rt.resume(res.suspend["continuation_id"], session_id="sess-1", approved=True)
+            print(done.status, done.text)
+
+        # Or stream live token and tool events as they arrive.
+        async for event in rt.stream("Summarize that refund.", session_id="sess-1"):
+            print(event["type"], event.get("data"))
 
 
 asyncio.run(main())
 ```
 
-```bash Run it
-export OPENAI_API_KEY=your-key
-export OPENAI_BASE_URL=https://api.openai.com/v1
-# Run with Node/tsx or Python:
-npx tsx app.ts
-python3 app.py
-```
+```ts TypeScript icon="js"
+// app.ts
+import { agent, lifecycle, model, tool, s, Runtime } from "@harnest/sdk";
 
-</CodeGroup>
+// Live tool inside your app process (can use your DB pools and clients).
+const refundOrder = tool({
+  description: "Refund an order by ID.",
+  approval: "Approve refund for order {orderId}?",
+  input: { orderId: s.string("Order identifier") },
+  // Process the refund after human approval completes.
+  async run(_ctx, { orderId }) {
+    return { orderId, status: "refunded" };
+  },
+});
 
-What happens at runtime:
-
-- `model(...)` / `Model(...)` stores environment variable names (`baseUrlEnv` / `base_url_env`, `apiKeyEnv` / `api_key_env`, `modelEnv` / `model_env`) rather than literal secrets.
-- Tool functions stay inside your Node/TypeScript or Python process, so they can reuse live database pools, SDK clients, and in-memory closures.
-- When `pack` is passed (a path string or an array/list of Pack paths), the Go runtime enforces `governance:` rules, Pack-owned `hooks/`, and Pack-contributed `tools/` and `skills/` on every turn.
-- Closing `Runtime` (via `rt.close()`, `await using rt = ...`, or `async with Runtime(...)`) shuts down the helper subprocess cleanly.
-
-## Stream events live
-
-Use `stream(...)` when you want token deltas, tool call notifications, and completion events as they arrive.
-
-<CodeGroup>
-
-```ts stream.ts
-for await (const frame of rt.stream("Check order ORD-42", { sessionId: "sess-1" })) {
-  console.log(frame.type, frame.data);
-}
-```
-
-```python stream.py
-async for event in rt.stream("Check order ORD-42", session_id="sess-1"):
-    print(event["type"], event.get("data"))
-```
-
-</CodeGroup>
-
-Both iterators yield event frames (`{ type, data }`) followed by a terminal `turn.done` frame containing `status`, `text`, and `output`. You can also pass an `onEvent` / `on_event` callback directly to `run(...)` if you prefer callbacks over async iteration.
-
-## Handle approvals and resume suspended turns
-
-When a tool requests human approval (using `ctx.requestApproval(...)` in TypeScript, returning `Suspension(...)` in Python, or triggering a Pack `require_approval` rule), `rt.run(...)` returns a result with `status === "suspend"` and `suspend` metadata containing the continuation ID.
-
-Resume the turn once a person approves or denies the action:
-
-<CodeGroup>
-
-```ts resume.ts
-const first = await rt.run("Refund order ORD-42", { sessionId: "sess-1" });
-if (first.status === "suspend" && first.suspend?.continuation_id) {
-  const final = await rt.resume(String(first.suspend.continuation_id), {
-    sessionId: "sess-1",
-    approved: true,
-    payload: { reviewer: "alice@example.com" },
-  });
-  console.log(final.status, final.text);
-}
-```
-
-```python resume.py
-first = await rt.run("Refund order ORD-42", session_id="sess-1")
-if first.status == "suspend" and first.suspend and first.suspend.get("continuation_id"):
-    final = await rt.resume(
-        first.suspend["continuation_id"],
-        session_id="sess-1",
-        approved=True,
-        payload={"reviewer": "alice@example.com"},
-    )
-    print(final.status, final.text)
-```
-
-</CodeGroup>
-
-## Add lifecycle hooks
-
-Register hooks to inspect or modify model calls and tool invocations on every turn, regardless of what the model decides.
-
-<CodeGroup>
-
-```ts hooks.ts
-import { lifecycle } from "@harnest/sdk";
-
+// Optional lifecycle hook running around every model call.
 lifecycle.beforeModel(async (ctx, req) => {
-  ctx.log("info", `Model call requested: ${String(req.model ?? "default")}`);
+  ctx.log("info", `Model call: ${String(req.model ?? "default")}`);
   return {};
 });
-```
 
-```python hooks.py
-from harnest.sdk import lifecycle
+const support = agent({
+  name: "order_assistant",
+  instructions: "Help customers check and refund orders.",
+  model: model({ model: "gpt-5-mini", baseUrlEnv: "OPENAI_BASE_URL", apiKeyEnv: "OPENAI_API_KEY" }),
+  tools: { refund_order: refundOrder },
+});
 
+const rt = await Runtime.start(support);
+try {
+  // Run a turn (and resume if a tool pauses for approval).
+  const res = await rt.run("Refund order ORD-42", { sessionId: "sess-1" });
+  if (res.status === "suspend" && res.suspend?.continuation_id) {
+    const done = await rt.resume(String(res.suspend.continuation_id), {
+      sessionId: "sess-1",
+      approved: true,
+    });
+    console.log(done.status, done.text);
+  }
 
-@lifecycle.before_model
-def log_model_call(ctx, req):
-    ctx.log("info", f"Model call requested: {req.get('model', 'default')}")
-    return {}
+  // Or stream live token and tool events as they arrive.
+  for await (const frame of rt.stream("Summarize that refund.", { sessionId: "sess-1" })) {
+    console.log(frame.type, frame.data);
+  }
+} finally {
+  await rt.close();
+}
 ```
 
 </CodeGroup>
 
-## Runtime options
+---
 
-| Option (Node / Python) | Purpose |
-|---|---|
-| `pack` | Optional path or list of paths to Packs enforcing `governance:` rules, hooks, tools, and skills |
-| `binary` | Override the path to the `harnest` binary (defaults to the path stamped by `harnest sdk install`) |
-| `cwd` | Working directory for the spawned `harnest` subprocess |
-| `env` | Extra environment variables forwarded to the subprocess |
+## 3. Embed a compiled bundle or Pack
+
+To run a pre-compiled agent directory (including one built from a company [Pack](/harnest/build/project-packs)) inside your app:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang"
+rt, err := embedded.StartBundle(ctx, "./dist/support-agent", embedded.Options{Name: "support"})
+```
+
+```python Python icon="python"
+async with Runtime.from_bundle("./dist/support-agent") as rt:
+    res = await rt.run("Hello", session_id="sess-1")
+```
+
+```ts TypeScript icon="js"
+const rt = Runtime.fromBundle("./dist/support-agent");
+await rt.start();
+```
+
+</CodeGroup>
+
+---
+
+## Key details
+
+- **Keep secrets in the environment:** `model(...)` / `Model(...)` stores environment variable names (`apiKeyEnv`, `baseUrlEnv`, `modelEnv`), never raw keys.
+- **Clean shutdown:** Always close `Runtime` (`defer rt.Close()`, `async with Runtime(...)`, or `rt.close()`) when your server exits.
+- **Custom binary or HTTP mounting:** In Python and Node, pass `{ binary, cwd, env }` to `Runtime` if you need to override the `harnest` binary path or environment. In Go, mount `rt.Handler()` on your existing `http.ServeMux` to expose the HTTP/SSE endpoints in memory with no extra port.
+
+---
 
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Node SDK reference" icon="js" href="/harnest/reference/api/node-sdk">
-    Full signatures for `agent`, `model`, `tool`, `s`, `lifecycle`, and `Runtime`.
+  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk#embeddedruntime">
+    `embedded.Runtime`, `RunRequest`, `ResumeRequest`, `RunResult`, and `Handler()`.
   </Card>
-  <Card title="Python SDK reference" icon="python" href="/harnest/reference/api/python-sdk">
-    Full signatures for `Agent`, `Model`, `tool`, `lifecycle`, and `Runtime`.
+  <Card title="Python SDK reference" icon="code" href="/harnest/reference/api/python-sdk#runtime">
+    `Runtime`, `RunResult`, `Agent`, `Model`, `tool`, and `lifecycle`.
   </Card>
-  <Card title="Governance reference" icon="shield-check" href="/harnest/reference/api/governance">
-    Declarative `pack.yaml` `governance:` rules, composition, and hook contracts.
+  <Card title="Node SDK reference" icon="code" href="/harnest/reference/api/node-sdk#runtime">
+    `Runtime`, `EmbeddedRunResult`, `agent`, `model`, `tool`, `s.*`, and `lifecycle`.
   </Card>
-  <Card title="ADK & LangGraph governance" icon="arrows-rotate" href="/harnest/runtime/adk-and-langgraph">
+  <Card title="ADK & LangGraph governance" icon="shield-check" href="/harnest/runtime/adk-and-langgraph">
     Attach Pack policies to existing Google ADK or LangGraph apps.
   </Card>
 </CardGroup>

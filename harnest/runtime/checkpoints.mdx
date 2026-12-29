@@ -1,43 +1,47 @@
 ---
-icon: "bookmark"
 title: "Checkpoints"
 sidebarTitle: "Checkpoints"
-description: "What Harnest saves while the agent works, and how runs resume after pauses or restarts."
+description: "Understand the state Harnest saves when a turn pauses."
 ---
 
-A checkpoint is a saved snapshot of a run that has not finished yet. With checkpoints, an agent can resume after a process crash or after waiting days for a human approval or client tool result.
+A checkpoint captures the unfinished part of a turn when it pauses for a human approval or client tool—retaining pending calls and any results already collected in that batch inside `SessionRecord.Checkpoint`. Harnest updates or clears the checkpoint automatically as the turn resumes and finishes.
 
-You usually do not manipulate checkpoints directly. Mark your agent, graph, or unit as [durable](/harnest/runtime/durable-execution#choose-what-to-recover), configure a [durability store](/harnest/runtime/task-storage#choose-a-provider), and Harnest persists and restores checkpoints automatically.
+---
 
-## What is saved
+## Enable persistent checkpoints
 
-| Field | Why Harnest saves it |
-|---|---|
-| Run status (`RunStatusRecord`) | Tracks whether the run is active, suspended, completed, failed, or canceled. |
-| Active waits (`WaitRecord`) | Records pending human approvals, client-tool calls, and `continuation_id` metadata. |
-| Durable step journal | Stores completed step results under `(session_id, key)` so retries replay cached results instead of repeating side effects. |
-| Session checkpoint (`SuspendInfo`) | Captures suspend reason, message, payload, and state inside `SessionRecord.Checkpoint`. |
-| Run leases | Prevents two server replicas from resuming the same run simultaneously. |
-| Final response | Lets any replica serve `GET /responses/{id}` after completion. |
+To keep paused turns resumable across a server restart, persist both the session store (which saves `SessionRecord.Checkpoint`) and the durability store (which saves the continuation record the HTTP server uses to locate the pending action):
 
-A checkpoint is separate from the conversation transcript. The [session](/harnest/runtime/session-storage) holds completed messages, while the checkpoint and journal hold in-flight execution state until the run finishes.
+```yaml config.yaml
+spec:
+  storage:
+    sessions:
+      kind: sqlite
+      path: .harnest/sessions.db
+    durability:
+      kind: sqlite
+      path: .harnest/durability.db
+```
 
-<Note>
-  Snapshots and journal values may contain tool outputs or model prompts. Wrap sensitive payloads with a [`DurabilityCodec`](/harnest/runtime/task-storage#protect-stored-values) to encrypt them before storage.
-</Note>
+For multi-replica deployments, register shared custom `SessionStore` and `DurabilityStore` providers instead of local SQLite files. Follow the [approval restart walkthrough](/harnest/runtime/durable-execution#recover-an-approval-after-a-restart) to test a full pause, restart, and resume cycle.
 
-## Checkpoints across multiple replicas
+---
 
-Point every replica at the same session and durability store. When one server stops mid-run, another replica acquires the run lease and continues from the last saved checkpoint or journal entry. Two replicas never execute the same run at the same time. See [recover and reconnect](/harnest/runtime/durable-execution/recover-and-reconnect#run-multiple-replicas).
+## How checkpoints differ from state and journals
 
-## Native checkpoints vs. external framework apps
+Session storage keeps three distinct kinds of records alongside the conversation transcript:
 
-The native Harnest Go runtime stores checkpoints through `harnest.SessionStore` (journal and `SessionRecord.Checkpoint`) and `harnest.DurabilityStore` (`RunStatusRecord`, `WaitRecord`, leases, and `A2ATaskRecord`).
+| Saved record | What it is for |
+| --- | --- |
+| Session state | Application values that tools can use throughout the conversation. |
+| Checkpoint | The saved execution state at a pause. |
+| Session journal | Completed steps and tool results that can be looked up by key. |
 
-If you run an existing ADK or LangGraph application and want Harnest governance around it, wrap your app in-process with `harnest.adk.govern` or `harnest.langgraph.govern` as described in [ADK and LangGraph](/harnest/runtime/adk-and-langgraph). Your ADK or LangGraph app keeps owning its own graph or session checkpointer while Harnest enforces policy, telemetry, and approvals.
+See the [storage overview](/harnest/runtime/checkpoints-and-storage#what-each-store-keeps) for how each record maps to a backend, and [Steps and signals](/harnest/runtime/durable-execution/steps-and-signals#record-completed-steps) for writing explicit journal entries.
 
-## Good to know
+---
 
-- Built-in in-memory and SQLite backends work out of the box with zero external dependencies.
-- The opt-in Go store modules (`sdk/go/stores/postgres` and `sdk/go/stores/redis`) persist `SessionRecord.Checkpoint` and durable journal entries via `GetJournal` / `PutJournal`.
-- See the [Go SDK reference](/harnest/reference/api/go-sdk) for `SessionRecord`, `SuspendInfo`, `WaitRecord`, `RunStatusRecord`, and `DurabilityStore`.
+## Security and external frameworks
+
+- **Encrypt sensitive payloads:** Session checkpoints and journal entries can contain prompts and tool results—apply your session backend's access and encryption controls, and see [Protect stored values](/harnest/runtime/task-storage#protect-stored-values) for durability codecs.
+- **ADK and LangGraph apps:** When applying [Harnest governance to ADK or LangGraph](/harnest/runtime/adk-and-langgraph), the existing application continues to own its checkpointer.

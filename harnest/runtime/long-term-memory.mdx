@@ -1,184 +1,236 @@
 ---
-icon: "brain"
 title: "Long-term memory"
 sidebarTitle: "Long-term memory"
-description: "Remember facts about a user in every later conversation."
+description: "Save and retrieve scoped facts across conversations."
 ---
 
-A conversation ends, but some facts are worth keeping: a customer prefers French replies or concise tables. Long-term memory stores scoped key-value facts about a user so your tools can read them in every later conversation.
+Use long-term memory to save scoped JSON facts—such as a user's preferred layout or language—and retrieve them across separate conversations. See the [storage walkthrough](/harnest/runtime/checkpoints-and-storage#keep-a-preference-across-conversations) for a full demo comparing session state with long-term memory.
 
-Harnest never saves a memory automatically. Your tool decides what to store, which keeps stored data transparent and easy to show or delete when a user asks.
-
-If a fact matters only in the current conversation, use [session data](/harnest/runtime/session-storage#store-session-scoped-data).
+---
 
 ## Store, search, and read memories
 
-Use `ctx.memory` inside any unit tool (`@harnest/sdk`, Python `harnest.sdk`, or Go `harnest.Ctx`) and register a `harnest.MemoryStore` backend in Go for persistence across restarts:
+Use the unit context inside any tool to save values by scope and key, or search keys by prefix within a scope (saving to the same scope and key overwrites the existing value, and a positive `limit` caps returned entries):
 
-<CodeGroup>
+<CodeGroup dropdown>
 
-```typescript tools/remember.ts
-import { s, tool } from "@harnest/sdk";
+```go Go icon="golang" expandable
+scope := "user:" + ctx.Principal() // derive scope from verified caller identity, never model args
 
-export default tool({
-  description: "Remember something about the user when they ask you to.",
-  input: {
-    topic: s.string().describe("Short key such as 'language' or 'report_style'."),
-    fact: s.string().describe("Fact to remember in one sentence."),
-  },
-  async run(ctx, { topic, fact }) {
-    const scope = `user:${ctx.principal ?? "anonymous"}`;
-    await ctx.memory.store(scope, topic, fact);
-    return "I will remember that.";
-  },
-});
+// Save (or overwrite) a JSON value under scope and key:
+err := ctx.Memory().Store(scope, "pref.theme", "dark")
+
+// Prefix-search within scope (limit > 0 bounds results; 0 returns all matches):
+matches, err := ctx.Memory().Search(scope, "pref.", 10) // returns map[string]any
 ```
 
-```typescript tools/recall.ts
-import { s, tool } from "@harnest/sdk";
+```python Python icon="python" expandable
+scope = f"user:{ctx.principal or ''}"  # derive scope from verified caller identity, never model args
 
-export default tool({
-  description: "Get facts saved for the user, optionally filtered by key prefix.",
-  input: {
-    prefix: s.string().optional().describe("Optional key prefix filter."),
-  },
-  async run(ctx, { prefix }) {
-    const scope = `user:${ctx.principal ?? "anonymous"}`;
-    const items = await ctx.memory.search<Record<string, unknown>>(scope, prefix ?? "", 50);
-    return Object.entries(items).map(([key, value]) => `${key}: ${String(value)}`);
-  },
-});
+# Save (or overwrite) a JSON value under scope and key:
+await ctx.memory.store(scope, "pref.theme", "dark")
+
+# Prefix-search within scope (limit > 0 bounds results; 0 returns all matches):
+matches = await ctx.memory.search(scope, "pref.", 10)  # returns dict[str, Any]
 ```
 
-```python tools/remember.py
-from harnest.sdk import UnitContext, tool
+```ts TypeScript icon="js" expandable
+const scope = `user:${ctx.principal ?? ""}`; // derive scope from verified caller identity, never model args
 
+// Save (or overwrite) a JSON value under scope and key:
+await ctx.memory.store(scope, "pref.theme", "dark");
 
-@tool(description="Remember something about the user when they ask you to.")
-async def remember(ctx: UnitContext, topic: str, fact: str) -> str:
-    scope = f"user:{ctx.principal or 'anonymous'}"
-    await ctx.memory.store(scope, topic, fact)
-    return "I will remember that."
+// Prefix-search within scope (limit > 0 bounds results; 0 returns all matches):
+const matches = await ctx.memory.search(scope, "pref.", 10); // returns Record<string, unknown>
 ```
 
-```go lifecycle/memory.go
+</CodeGroup>
+
+Your tool controls the scope. For per-user facts, derive it from verified user identity—including tenant or application when sharing a store—check authorization before accessing shared scopes, and never accept a scope from model-supplied arguments. [Authentication](/harnest/runtime/authentication-and-credentials)
+
+---
+
+## Choose how to persist facts
+
+On a single server, set `spec.storage.memory.kind: sqlite` in `config.yaml` (default path `.harnest/memory.db`) so entries survive restarts independently of session storage:
+
+```yaml config.yaml
+spec:
+  storage:
+    memory:
+      kind: sqlite
+      path: .harnest/memory.db
+```
+
+To use your own database or share memories across multiple replicas, register a custom memory store provider in `lifecycle/` (`harnest.Lifecycle.MemoryStore` in Go, `lifecycle.memory_store` in Python, or `lifecycle.memoryStore` in TypeScript) implementing `Put`/`put`, `Get`/`get`, `Search`/`search`, and `Delete`/`delete`. (For native Go interface implementations, `harnest.RegisterMemoryStore` is also available on `*harnest.Registry`.)
+
+<CodeGroup dropdown>
+
+```go lifecycle/memory_store.go icon="golang"
+// Package lifecycle registers a custom scoped long-term memory backend.
 package lifecycle
 
 import (
-	"context"
 	"strings"
 	"sync"
 
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-type MapMemoryStore struct {
-	mu   sync.RWMutex
-	data map[string]map[string]any
-}
+// init registers the custom MemoryStore provider on the default registry.
+func init() {
+	var mu sync.RWMutex
+	records := map[string]map[string]any{}
 
-func NewMapMemoryStore() *MapMemoryStore {
-	return &MapMemoryStore{data: map[string]map[string]any{}}
-}
-
-func (m *MapMemoryStore) Put(_ context.Context, scope, key string, value any) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.data[scope] == nil {
-		m.data[scope] = map[string]any{}
-	}
-	m.data[scope][key] = value
-	return nil
-}
-
-func (m *MapMemoryStore) Get(_ context.Context, scope, key string) (any, bool, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	val, ok := m.data[scope][key]
-	return val, ok, nil
-}
-
-func (m *MapMemoryStore) Search(_ context.Context, scope, prefix string, limit int) (map[string]any, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := map[string]any{}
-	for k, v := range m.data[scope] {
-		if strings.HasPrefix(k, prefix) {
-			out[k] = v
-			if limit > 0 && len(out) >= limit {
-				break
+	harnest.Lifecycle.MemoryStore(harnest.MemoryStoreHooks{
+		Put: func(_ *harnest.Ctx, scope, key string, value any) error {
+			mu.Lock()
+			defer mu.Unlock()
+			// Lazily allocate the scope map on first write.
+			if records[scope] == nil {
+				records[scope] = map[string]any{}
 			}
-		}
-	}
-	return out, nil
-}
-
-func (m *MapMemoryStore) Delete(_ context.Context, scope, key string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.data[scope], key)
-	return nil
-}
-
-func RegisterMemory(reg *harnest.Registry) {
-	reg.RegisterMemoryStore(NewMapMemoryStore())
-}
-```
-
-</CodeGroup>
-
-Writing to a key that already exists replaces the previous value. Saving `"language": "French"` today and `"language": "German"` tomorrow leaves only `"German"`.
-
-Always scope keys by the signed-in principal (for example `user:<principal>`). Without [sign-in](/harnest/runtime/authentication-and-credentials), all callers share the anonymous scope, so set up authentication before storing user-specific memories.
-
-## Inject memories before a model call
-
-In the example above, the model decides when to call `recall`. To make sure the model always sees a saved preference without an extra tool call, attach it with `AppendDirective` in a Go `BeforeModel` hook:
-
-```go lifecycle/preferences.go
-package lifecycle
-
-import (
-	"context"
-	"fmt"
-
-	"github.com/usefused/harnest/sdk/go/harnest"
-)
-
-func RegisterPreferenceHook(reg *harnest.Registry, mem harnest.MemoryStore) {
-	reg.BeforeModel(func(ctx context.Context, mc harnest.ModelContext, req harnest.ModelCallRequest) (harnest.ModelCallRequest, error) {
-		scope := "user:" + mc.UserID()
-		val, found, err := mem.Get(ctx, scope, "language")
-		if err != nil || !found {
-			return req, err
-		}
-		return req.AppendDirective(fmt.Sprintf("The user told us their preferred language is: %v", val)), nil
+			records[scope][key] = value
+			return nil
+		},
+		Get: func(_ *harnest.Ctx, scope, key string) (any, bool, error) {
+			mu.RLock()
+			defer mu.RUnlock()
+			val, ok := records[scope][key]
+			return val, ok, nil
+		},
+		Search: func(_ *harnest.Ctx, scope, prefix string, limit int) (map[string]any, error) {
+			mu.RLock()
+			defer mu.RUnlock()
+			matches := map[string]any{}
+			for k, v := range records[scope] {
+				// Skip keys outside the caller's requested prefix.
+				if !strings.HasPrefix(k, prefix) {
+					continue
+				}
+				matches[k] = v
+				// Stop collecting once a positive caller limit is reached.
+				if limit > 0 && len(matches) >= limit {
+					break
+				}
+			}
+			return matches, nil
+		},
+		Delete: func(_ *harnest.Ctx, scope, key string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			delete(records[scope], key)
+			return nil
+		},
 	})
 }
 ```
 
-`AppendDirective` adds the text for that single model call. It is not saved into conversation history, and your agent's base instructions remain unchanged. Because memories come from users, frame them as user preferences rather than system rules.
+```python lifecycle/memory_store.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
 
-## The `harnest.MemoryStore` interface
+_records: dict[str, dict[str, object]] = {}
 
-In Go, any backend implementing these four methods can be passed to `harnest.RegisterMemoryStore`:
 
-| Method | Behavior |
-|---|---|
-| `Put(ctx, scope, key, value)` | Inserts or overwrites one JSON-serializable memory entry under `scope` and `key`. |
-| `Get(ctx, scope, key)` | Returns `(value, found, err)` for a single entry. |
-| `Search(ctx, scope, prefix, limit)` | Returns matching entries in `scope` whose keys start with `prefix`, capped at `limit` when positive. |
-| `Delete(ctx, scope, key)` | Removes one entry from `scope`. |
+def _put(_ctx: UnitContext, req: dict) -> None:
+    """Persist a JSON value under scope and key."""
+    _records.setdefault(req["scope"], {})[req["key"]] = req["value"]
 
-For persistent production memory, back `harnest.MemoryStore` with your database (such as PostgreSQL, SQLite, or Redis) and register its connection pool with `harnest.RegisterResource` so Harnest starts and closes it cleanly.
 
-## Delete a user's memories
+def _get(_ctx: UnitContext, req: dict) -> dict:
+    """Fetch a single memory value and report whether it exists."""
+    bucket = _records.get(req["scope"], {})
+    # Distinguish missing keys from stored None or falsy values.
+    if req["key"] not in bucket:
+        return {"found": False}
+    return {"value": bucket[req["key"]], "found": True}
 
-Deleting a conversation does not delete long-term memories. When a user closes their account, delete their `user:<id>` keys directly in your memory backend (or iterate through keys returned by `Search` and call `Delete`). Block the account first so concurrent requests do not write new facts while deletion runs.
 
-## Good to know
+def _search(_ctx: UnitContext, req: dict) -> dict:
+    """Return entries matching the prefix within scope up to limit."""
+    prefix = req.get("prefix", "")
+    limit = int(req.get("limit") or 0)
+    matches: dict[str, object] = {}
+    for k, v in _records.get(req["scope"], {}).items():
+        # Skip keys outside the caller's requested prefix.
+        if not k.startswith(prefix):
+            continue
+        matches[k] = v
+        # Stop collecting once a positive caller limit is reached.
+        if limit > 0 and len(matches) >= limit:
+            break
+    return matches
 
-- Prefix search matches key strings (`"report"` matches `"report_style"`, not `"summary"`). Group related keys with prefixes such as `"prefs:language"` and `"prefs:timezone"`.
-- Keep evaluation runs on a separate database or in-memory store so tests do not mutate real user memories.
-- See the [Go SDK reference](/harnest/reference/api/go-sdk) for the full `MemoryStore` and `POST /store/memory/*` bridge contracts.
-- For session-scoped key-value data that expires with a conversation, see [sessions](/harnest/runtime/session-storage#store-session-scoped-data).
+
+def _delete(_ctx: UnitContext, req: dict) -> None:
+    """Remove a stored memory entry by scope and key."""
+    _records.get(req["scope"], {}).pop(req["key"], None)
+
+
+lifecycle.memory_store(put=_put, get=_get, search=_search, delete=_delete)
+```
+
+```ts lifecycle/memory_store.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+const records = new Map<string, Map<string, unknown>>();
+
+lifecycle.memoryStore({
+  /** Persist a JSON value under scope and key. */
+  put(_ctx, { scope, key, value }) {
+    let bucket = records.get(scope);
+    // Lazily allocate the scope map on first write.
+    if (!bucket) {
+      bucket = new Map();
+      records.set(scope, bucket);
+    }
+    bucket.set(key, value);
+  },
+  /** Fetch a single memory value and report whether it exists. */
+  get(_ctx, { scope, key }) {
+    const bucket = records.get(scope);
+    // Distinguish missing keys from stored null or falsy values.
+    if (!bucket || !bucket.has(key)) {
+      return { found: false };
+    }
+    return { value: bucket.get(key), found: true };
+  },
+  /** Return entries matching the prefix within scope up to limit. */
+  search(_ctx, { scope, prefix, limit }) {
+    const bucket = records.get(scope);
+    const matches: Record<string, unknown> = {};
+    // Return an empty result map when the scope has no entries.
+    if (!bucket) return matches;
+    for (const [k, v] of bucket.entries()) {
+      // Skip keys outside the caller's requested prefix.
+      if (!k.startsWith(prefix)) continue;
+      matches[k] = v;
+      // Stop collecting once a positive caller limit is reached.
+      if (limit > 0 && Object.keys(matches).length >= limit) break;
+    }
+    return matches;
+  },
+  /** Remove a stored memory entry by scope and key. */
+  delete(_ctx, { scope, key }) {
+    records.get(scope)?.delete(key);
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Load and capture memory automatically
+
+The optional Lifecycle Memory feature calls your application's load and save callbacks. Load can supply remembered context before a model call. Save receives facts selected by your capture settings and extractor, such as when a conversation goes idle. Lifecycle Memory runs for identifiable callers. Supply the repository in your callbacks. Default extraction uses the configured small model. Configuring the explicit tool key-value store alone leaves capture and loading up to your tools.
+
+Use `harnest.Lifecycle.Memory` in Go or `lifecycle.memory` in the Python and Node SDKs. [Lifecycle feature reference](/harnest/reference/lifecycle#typed-runtime-providers-and-lifecycle-features)
+
+---
+
+## Delete stored memories
+
+When a user removes a remembered preference or closes an account, use your backend to remove the relevant scope and keys. Custom memory store providers expose a delete hook across all three languages (`Delete` on `harnest.MemoryStoreHooks` in Go, `delete` on `lifecycle.memory_store` in Python, and `delete` on `lifecycle.memoryStore` in TypeScript). Apply your application's retention and deletion rules to memories independently of session expiry.
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for full memory store signatures.

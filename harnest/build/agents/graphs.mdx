@@ -1,85 +1,161 @@
 ---
-icon: "diagram-project"
 title: "Graphs"
 sidebarTitle: "Graphs"
-description: "Control execution order deterministically with nodes, routed edges, and parallel joins."
+description: "Control execution order deterministically in your root agent file by wiring subagents, tool units, and parallel join nodes."
 ---
 
-Use a graph when your code should decide what happens next. A standard agent chooses its own path, which is flexible but less predictable. A graph always follows the directed edges you declare, making it ideal for workflows like "classify the request, dispatch to the right specialist, then finish".
+Use a graph when your code—not the model—should dictate step order, branching, and parallel fan-out. Define the graph in your project's root agent file (`agent.go`, `agent.py`, or `agent.ts`) and connect specialist folders in `subagents/<name>/`, inline agents, tool units, or join barriers with directed edges from `START` to `END`.
 
-A graph has two parts:
+---
 
-- **Nodes** perform work. A node can be an `*harnest.Agent`, a tool unit, or a `harnest.JoinNode()` barrier.
-- **Edges** connect nodes (`harnest.Edge(source, target, route...)`). Add a route value to follow an edge only when the previous node selects that route.
+## Route a request to `subagents/` specialists
 
-`harnest.START` and `harnest.END` mark the entry and exit points of the graph.
+Specialist agents live in `subagents/<name>/` (each with its own `instructions.md` and optional private `tools/`, `skills/`, and `mcp/`), while the graph itself lives in your root `agent.go`, `agent.py`, or `agent.ts` and references each specialist folder **by name**.
 
-## Route a request to specialists
+First scaffold the specialist folders with `harnest add subagent orders` and `harnest add subagent general`:
 
-This graph routes incoming questions between an order specialist and a general support agent:
+<CodeGroup>
 
-```go agent.go
-package main
-
-import (
-	"github.com/usefused/harnest/sdk/go/harnest"
-)
-
-func main() {
-	orders := harnest.SubAgent(harnest.AgentConfig{
-		Name:        "order_specialist",
-		Model:       harnest.FromOpenAIEnvironment(),
-		Instruction: "Answer questions about orders. Ask for the order ID if it is missing.",
-	})
-
-	general := harnest.SubAgent(harnest.AgentConfig{
-		Name:        "general_support",
-		Model:       harnest.FromOpenAIEnvironment(),
-		Instruction: "Answer general questions about the shop in two or three sentences.",
-	})
-
-	classifier := harnest.SubAgent(harnest.AgentConfig{
-		Name:        "classifier",
-		Model:       harnest.FromOpenAIEnvironment(),
-		Instruction: "Respond with route 'order' for order questions or 'general' otherwise.",
-	})
-
-	root := harnest.NewGraph(harnest.GraphConfig{
-		Name:        "support_flow",
-		Description: "Routes order questions to a specialist and everything else to general support.",
-		Nodes: map[string]any{
-			"classify": classifier,
-			"orders":   orders,
-			"general":  general,
-		},
-		Edges: []harnest.GraphEdge{
-			harnest.Edge(harnest.START, "classify"),
-			harnest.Edge("classify", "orders", "order"),
-			harnest.Edge("classify", "general", "general"),
-			harnest.Edge("orders", harnest.END),
-			harnest.Edge("general", harnest.END),
-		},
-	})
-
-	_ = harnest.RunApp(root, nil)
-}
+```text Project layout
+support/
+├── config.yaml
+├── instructions.md              # Used by the root classifier step ("support")
+├── agent.go                     # Or agent.py / agent.ts (defines the graph)
+└── subagents/
+    ├── orders/
+    │   ├── instructions.md      # Order specialist prompt
+    │   └── tools/               # Optional private tools only orders can call
+    └── general/
+        └── instructions.md      # General support prompt
 ```
 
-Use `harnest.EdgeWithRoute(from, to, routeValue)` when a route value is a boolean, number, or slice instead of a string.
+```markdown subagents/orders/instructions.md
+Answer questions about customer orders.
+Ask for the order ID if the customer did not provide one.
+```
+
+```markdown subagents/general/instructions.md
+Answer general questions about the shop in two or three concise sentences.
+```
+
+</CodeGroup>
+
+Then define the graph in your root file (`agent.go`, `agent.py`, or `agent.ts`), referencing `"orders"` and `"general"` directly by their `subagents/` folder names:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// classify uses the graph's own name ("support") so it inherits root instructions.md, tools/, skills/, and mcp/.
+var classify = harnest.NewAgent(harnest.AgentConfig{
+	Name:        "support",
+	Model:       harnest.FromOpenAIEnvironment(),
+	Instruction: "Respond with route 'order' for order questions or 'general' otherwise.",
+})
+
+// RootAgent routes each request to folder specialists under subagents/.
+var RootAgent = harnest.NewGraph(harnest.GraphConfig{
+	Name:        "support",
+	Description: "Routes order questions to subagents/orders and everything else to subagents/general.",
+	Nodes: map[string]any{
+		"classify": classify,
+		"orders":   "orders",  // references subagents/orders/
+		"general":  "general", // references subagents/general/
+	},
+	Edges: []harnest.GraphEdge{
+		harnest.Edge(harnest.START, "classify"),
+		harnest.Edge("classify", "orders", "order"),
+		harnest.Edge("classify", "general", "general"),
+		harnest.Edge("orders", harnest.END),
+		harnest.Edge("general", harnest.END),
+	},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, END, Graph, START
+
+# Naming this step "support" matches the graph name, so it inherits root instructions.md, tools/, skills/, and mcp/.
+classify = Agent(
+    "support",
+    instructions="Respond with route 'order' for order questions or 'general' otherwise.",
+)
+
+root_agent = (
+    Graph(
+        "support",
+        description="Routes order questions to subagents/orders and everything else to subagents/general.",
+    )
+    .add_agent("classify", classify)
+    .add_agent("orders", "orders")    # references subagents/orders/
+    .add_agent("general", "general")  # references subagents/general/
+    .add_edge(START, "classify")
+    .add_edge("classify", "orders", route="order")
+    .add_edge("classify", "general", route="general")
+    .add_edge("orders", END)
+    .add_edge("general", END)
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, END, graph, START } from "@harnest/sdk";
+
+// Naming this step "support" matches the graph name, so it inherits root instructions.md, tools/, skills/, and mcp/.
+const classify = agent({
+  name: "support",
+  instructions: "Respond with route 'order' for order questions or 'general' otherwise.",
+});
+
+export default graph({
+  name: "support",
+  description: "Routes order questions to subagents/orders and everything else to subagents/general.",
+})
+  .addAgent("classify", classify)
+  .addAgent("orders", "orders")    // references subagents/orders/
+  .addAgent("general", "general")  // references subagents/general/
+  .addEdge(START, "classify")
+  .addEdge("classify", "orders", "order")
+  .addEdge("classify", "general", "general")
+  .addEdge("orders", END)
+  .addEdge("general", END);
+```
+
+</CodeGroup>
+
+Key details to keep in mind:
+
+- **Where files live:** Graphs always live in the root `agent.go`, `agent.py`, or `agent.ts` file (never inside `subagents/`). Specialists live in `subagents/<name>/` and are referenced in the graph by string name (`"orders"`, `"general"`).
+- **Root folder ownership:** When one agent node shares the graph's `Name` / `name` (`"support"` above), Harnest automatically attaches the project's root `instructions.md`, `tools/`, `skills/`, and `mcp/` to that step. This is the same layout [Harnest Studio's Workflow mode](/harnest/studio/components#build-a-graph-workflow) creates when you click **+ Workflow** and add steps from `subagents/`.
+- **Inline agents vs. folders:** You can also pass an inline `harnest.NewAgent(...)` / `Agent(...)` / `agent(...)` directly as a node for lightweight steps that do not need their own `subagents/<name>/` folder. In Go, use `harnest.NewAgent(...)` (not `harnest.SubAgent(...)`) so Studio's Workflow canvas can read and edit the graph.
+- **Typed route guards:** In Go, use `harnest.EdgeWithRoute(from, to, routeValue)` when a route value is a boolean, number, or slice instead of a string. In Python (`route=...`) and TypeScript (`addEdge(source, target, route)`), pass any JSON-serializable route value directly.
+
+---
 
 ## Wait for parallel branches
 
-When multiple unrouted edges leave the same node, the branches run concurrently (bounded by `GraphConfig.MaxConcurrency`). Add `harnest.JoinNode()` to wait for all incoming branches before continuing:
+When multiple unrouted edges leave the same node, the branches run concurrently (bounded by `MaxConcurrency` / `max_concurrency` / `maxConcurrency`). Add a join node (`harnest.JoinNode()`, `.add_join()`, or `.addJoin()`) to wait for all incoming branches before continuing.
 
-```go agent.go
-root := harnest.NewGraph(harnest.GraphConfig{
+Assuming you have `subagents/prices/`, `subagents/stock/`, and `subagents/summary/` folders (created with `harnest add subagent`):
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// RootAgent runs subagents/prices and subagents/stock in parallel and joins into subagents/summary.
+var RootAgent = harnest.NewGraph(harnest.GraphConfig{
 	Name:           "product_check",
 	MaxConcurrency: 4,
 	Nodes: map[string]any{
-		"prices": pricesAgent,
-		"stock":  stockAgent,
+		"prices": "prices",  // references subagents/prices/
+		"stock":  "stock",   // references subagents/stock/
 		"both":   harnest.JoinNode(),
-		"finish": summaryAgent,
+		"finish": "summary", // references subagents/summary/
 	},
 	Edges: []harnest.GraphEdge{
 		harnest.Edge(harnest.START, "prices"),
@@ -92,12 +168,126 @@ root := harnest.NewGraph(harnest.GraphConfig{
 })
 ```
 
+```python agent.py icon="python"
+from harnest.sdk import END, Graph, START
+
+root_agent = (
+    Graph("product_check", max_concurrency=4)
+    .add_agent("prices", "prices")   # references subagents/prices/
+    .add_agent("stock", "stock")     # references subagents/stock/
+    .add_join("both")
+    .add_agent("finish", "summary")  # references subagents/summary/
+    .add_edge(START, "prices")
+    .add_edge(START, "stock")
+    .add_edge("prices", "both")
+    .add_edge("stock", "both")
+    .add_edge("both", "finish")
+    .add_edge("finish", END)
+)
+```
+
+```ts agent.ts icon="js"
+import { END, graph, START } from "@harnest/sdk";
+
+export default graph({ name: "product_check", maxConcurrency: 4 })
+  .addAgent("prices", "prices")   // references subagents/prices/
+  .addAgent("stock", "stock")     // references subagents/stock/
+  .addJoin("both")
+  .addAgent("finish", "summary")  // references subagents/summary/
+  .addEdge(START, "prices")
+  .addEdge(START, "stock")
+  .addEdge("prices", "both")
+  .addEdge("stock", "both")
+  .addEdge("both", "finish")
+  .addEdge("finish", END);
+```
+
+</CodeGroup>
+
+---
+
+## Graph options, node kinds, and edges
+
+A graph can mix `subagents/` references, inline agents, deterministic tool/unit nodes (even with no LLM at all), remote A2A agents, and join barriers:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// All harnest.GraphConfig fields, supported node types, and edge helpers:
+workflow := harnest.NewGraph(harnest.GraphConfig{
+	Name:           "support_flow", // required — graph ID; a step whose AgentConfig.Name matches this inherits root folders
+	Description:    "Triage flow.", // optional — summary shown in metadata and A2A cards
+	MaxConcurrency: 4,              // optional — max parallel branches executed simultaneously
+	OutputSchema:   nil,            // optional — JSON Schema validating the final graph output
+	Nodes: map[string]any{          // required — node ID -> agent, folder subagent name, tool unit, remote agent, or join
+		"classify": classifyAgent,    // *harnest.Agent — inline agent definition
+		"orders":   "orders",         // string — references subagents/orders/ (or a declared/remote agent by name)
+		"enrich":   enrichTool,       // *harnest.ToolDef — deterministic tool/unit step (no LLM call)
+		"billing":  remoteBilling,    // *harnest.RemoteAgent — remote A2A agent step
+		"sync":     harnest.JoinNode(), // JoinNodeDef — fan-in barrier waiting for all incoming branches
+	},
+	Edges: []harnest.GraphEdge{
+		harnest.Edge(harnest.START, "classify"),         // unconditional edge from START (START cannot carry a route guard)
+		harnest.Edge("classify", "orders", "order"),     // string route guard
+		harnest.EdgeWithRoute("classify", "sync", true), // typed route guard (bool, number, or slice)
+		harnest.Edge("orders", "sync"),                  // unconditional transition
+		harnest.Edge("sync", harnest.END),               // terminal edge to END
+	},
+})
+```
+
+```python Python icon="python" expandable
+# All Graph constructor options and chainable builder methods:
+workflow = (
+    Graph(
+        "support_flow",              # required — graph ID; an Agent with the same name inherits root folders
+        description="Triage flow.",  # optional — summary shown in metadata and A2A cards
+        max_concurrency=4,           # optional — max parallel branches executed simultaneously
+        output_schema=None,          # optional — JSON Schema dict validating final graph output
+    )
+    .add_agent("classify", classify_agent)     # Agent object — inline agent definition
+    .add_agent("orders", "orders")             # str — references subagents/orders/ by folder name
+    .add_unit("enrich", enrich_fn)             # callable or @tool — deterministic unit step (no LLM call)
+    .add_join("sync")                          # fan-in barrier waiting for all incoming branches
+    .add_edge(START, "classify")               # unconditional edge from START (START cannot carry a route guard)
+    .add_edge("classify", "orders", route="order")  # string route guard
+    .add_edge("classify", "sync", route=True)       # bool, number, or list route guard
+    .add_edge("orders", "sync")
+    .add_edge("sync", END)
+)
+```
+
+```ts TypeScript icon="js" expandable
+// All graph() options and chainable builder methods:
+const workflow = graph({
+  name: "support_flow",        // required — graph ID; an agent() with the same name inherits root folders
+  description: "Triage flow.", // optional — summary shown in metadata and A2A cards
+  maxConcurrency: 4,           // optional — max parallel branches executed simultaneously
+  outputSchema: undefined,     // optional — JSON Schema object validating final graph output
+})
+  .addAgent("classify", classifyAgent)     // AgentDefinition — inline agent definition
+  .addAgent("orders", "orders")            // string — references subagents/orders/ by folder name
+  .addUnit("enrich", enrichTool)           // tool() unit — deterministic unit step (no LLM call)
+  .addJoin("sync")                         // fan-in barrier waiting for all incoming branches
+  .addEdge(START, "classify")              // unconditional edge from START (START cannot carry a route guard)
+  .addEdge("classify", "orders", "order")  // string route guard
+  .addEdge("classify", "sync", true)       // boolean, number, or array route guard
+  .addEdge("orders", "sync")
+  .addEdge("sync", END);
+```
+
+</CodeGroup>
+
+---
+
 ## Catch mistakes before running
 
-Harnest validates graphs when compiling your project. It rejects edges pointing to unknown nodes, duplicate transitions, and unreachable nodes. Run `harnest test .` to catch layout or graph errors before serving.
+Harnest validates graphs when compiling your project. It rejects cycles, edges pointing to unknown nodes, routed edges leaving `START`, duplicate transitions, and unreachable nodes. Run `harnest test .` to catch layout or graph errors before serving.
 
-To make a graph resume after restarts or failures, wrap it with `harnest.NewDurableGraph(graph, cfg)`. See [Durable execution](/harnest/runtime/durable-execution#choose-what-to-recover) and the [Go SDK reference](/harnest/reference/api/go-sdk).
+When a graph pauses for a child agent's approval or client tool, Harnest saves its progress in a session checkpoint. [Choose what to recover](/harnest/runtime/durable-execution#choose-what-to-recover)
 
 <Note>
   If you already maintain a Python LangGraph workflow and want Harnest governance around it, see [ADK and LangGraph governance](/harnest/runtime/adk-and-langgraph).
 </Note>
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node and TypeScript SDK reference](/harnest/reference/api/node-sdk) for the complete graph API.

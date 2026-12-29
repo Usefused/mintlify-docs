@@ -1,70 +1,81 @@
 ---
-title: "Framework governance and plugins"
-sidebarTitle: "Framework governance"
-icon: "puzzle-piece"
-description: "How Harnest attaches Pack governance to Google ADK, LangGraph, and custom Python apps without replacing your runtime."
+title: "Govern a custom Python app"
+sidebarTitle: "Custom Python apps"
+description: "Use GovernanceCore to apply a company Pack at the execution points of an existing Python agent loop."
 ---
 
-Harnest governs third-party Python agent apps in place rather than installing or wrapping them as managed frameworks. You install the offline `harnest` Python SDK into your existing environment and wire up either the built-in ADK/LangGraph helpers or `GovernanceCore` for any other framework.
+Use `GovernanceCore` to apply a company Pack's instructions, tool schemas, and policy checks at every step of a custom Python agent loop. For Google ADK or LangGraph, use the [built-in adapters](/harnest/runtime/adk-and-langgraph) instead.
 
-## Built-in governance adapters
+Install the [Python SDK](/harnest/runtime/adk-and-langgraph#install-the-sdk-and-company-cli) in your app environment and make the company CLI available on `PATH`.
 
-| Framework | Entrypoint | How enforcement attaches |
-|---|---|---|
-| Google ADK | `harnest.adk.govern(target, pack=...)` | Pins `HarnestPlugin` at `plugins[0]` ahead of all user `BasePlugin`s and `LlmAgent` callbacks; mutates redacted dict outputs in place |
-| LangGraph | `harnest.langgraph.govern(target, pack=...)` | Wraps `ToolNode` tools, injects an `AsyncCallbackHandler`, and calls `langgraph.types.interrupt()` inside checkpointed runs |
-| Custom Python framework | `GovernanceCore` + `SidecarClient` | Direct async calls to `before_model`, `after_model`, `before_tool`, `after_tool`, `list_pack_tools`, and `call_pack_tool` |
+---
 
-For Google ADK and LangGraph walkthroughs, see [Govern Google ADK and LangGraph apps](/harnest/runtime/adk-and-langgraph).
+## Put policy checks around tool execution
 
-## Govern another Python framework with `GovernanceCore`
+Create one `GovernanceCore` for the app and one `Turn` for each run. Use the same `Turn` for all model and tool steps in that run so the Pack sees one token budget and one session identity.
 
-If you use a custom Python agent loop or another framework, wrap its model and tool calls directly with `GovernanceCore`. You keep your own framework dependencies and execution loop.
+This example checks the app's `lookup_shipping` tool and applies any argument changes and result rewrites. Replace the example tool body with your own implementation.
 
-```python custom_adapter.py
-from harnest.sdk import (
-    ApprovalRequest,
-    ApprovalRequiredError,
-    GovernanceCore,
-    PolicyDeniedError,
-    SidecarClient,
-)
+```python app.py
+import asyncio
+
+from harnest.governance import Turn
+from harnest.sdk import GovernanceCore
 
 
-async def run_governed_tool(core: GovernanceCore, name: str, args: dict, fn):
-    # Evaluates Pack deny, require_approval, and modified_args hooks.
-    denial = await core.before_tool(name, args)
-    if denial is not None:
-        return denial
-
-    result = await fn(**args)
-
-    # Evaluates Pack after_tool redaction/rewrite hooks.
-    rewritten, value = await core.after_tool(name, args, result)
-    return value if rewritten else result
+async def lookup_shipping(order_id):
+    """Return an example shipping result."""
+    return {"order_id": order_id, "status": "shipped"}
 
 
-client = SidecarClient(pack="./company-pack")
-core = GovernanceCore(
-    client,
-    framework="custom",
-    agent_name="billing-agent",
-)
+async def run_lookup(core, turn, order_id):
+    """Check the app tool and return the result the model should receive."""
+    args = {"order_id": order_id}
+    replacement = await core.before_tool("lookup_shipping", args, turn)
+
+    # A refusal or hook-supplied result replaces the tool call.
+    if replacement is not None:
+        return replacement
+
+    try:
+        result = await lookup_shipping(**args)
+    except Exception as error:
+        # Record tool failures without changing the app's error handling.
+        await core.tool_failed("lookup_shipping", error, turn)
+        raise
+
+    _, checked = await core.after_tool("lookup_shipping", args, result, turn)
+    return checked
+
+
+async def main():
+    """Run the example and release the company CLI connection."""
+    core = GovernanceCore("acme", agent_name="sales")
+    turn = Turn(session_id="orders", user_id="ada")
+    try:
+        print(await run_lookup(core, turn, "42"))
+    finally:
+        # Release per-run token tracking before closing the app connection.
+        try:
+            await core.end_run(turn)
+        finally:
+            await core.close()
+
+
+asyncio.run(main())
 ```
 
-`core.before_tool(...)` mutates `args` in place when a Pack hook returns `modified_args`, returns `{"error": ..., "denied_by_policy": True}` for `on_deny: tell_model`, raises `PolicyDeniedError` for `on_deny: end_run`, and calls your `approval_handler` or raises `ApprovalRequiredError` for `require_approval`.
+For a Pack tool, use `core.call_pack_tool()` in place of the local function. Keep the same before-tool and after-tool checks. Use `core.tools` to offer the Pack's tool schemas and `core.check_names()` to check for collisions with your app's tools.
 
-## Compose multiple Packs safely
+---
 
-Pass a list of Packs (`pack=["./org-pack", "./team-pack"]`) when you want shared organization rules plus team-specific hooks or tools. Harnest combines Pack rules so stricter decisions always win: `deny` overrides `require_approval`, and `require_approval` overrides `allow`.
+## Connect the rest of the turn
 
-## Next steps
+1. **`before_invoke()`** — Check the user message and use any replacement input or finished answer supplied by the Pack.
+2. **`before_model()`** — Run on every model step to apply tool filtering, model overrides, instructions, or a policy replacement answer.
+3. **`after_model()`** — Report provider usage and text, applying any replacement text; when `core.holds_answers` is true, buffer streamed text until the Pack checks finish.
+4. **`after_invoke()` and `end_run()`** — Filter the final answer before publishing, call `end_run()` (passing any error on failure), and close `core` when the app shuts down.
 
-<CardGroup cols={2}>
-  <Card title="ADK and LangGraph guide" icon="shield-check" href="/harnest/runtime/adk-and-langgraph">
-    Step-by-step setup for `harnest.adk.govern` and `harnest.langgraph.govern`.
-  </Card>
-  <Card title="Governance reference" icon="book" href="/harnest/reference/api/governance">
-    Policy rules, hook return shapes, and `GovernanceCore` methods.
-  </Card>
-</CardGroup>
+Pass an `approval_handler` when the app can request a decision from a person. A call that needs approval raises `ApprovalRequiredError` when the app supplies no handler. Handle that request before any execution of the tool.
+
+The [governance reference](/harnest/reference/api/governance#python-sdk) lists the method signatures, return values, and errors.

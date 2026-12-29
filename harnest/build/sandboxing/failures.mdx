@@ -1,80 +1,267 @@
 ---
-icon: "triangle-exclamation"
 title: "When code in a sandbox fails"
 sidebarTitle: "Failures and cleanup"
-description: "Tell a broken program from a broken sandbox, and help the agent to try again."
+description: "Tell a broken program from a broken sandbox, and help the agent recover cleanly."
 ---
 
-Two different things can go wrong:
+Two different kinds of failure can happen when a tool runs code in a sandbox:
 
-- **The code fails.** It has a mistake, or runs too long. This is normal when a model writes code. You get a result that says so, and the agent can often fix it.
-- **The sandbox fails.** Docker is not running, or the service is down. Harnest raises an error. The agent cannot fix this.
+- **The code fails.** The snippet raises an exception, exits with a non-zero `exit_code`, or exceeds a limit. This is normal when a model writes code, and the agent can often fix it on the next step.
+- **The sandbox host fails.** Docker is not running, the agent lacks permission for that profile, or the execution timed out or exceeded an output limit enforced by the host. Harnest returns a host error (`HostError` in Python and TypeScript, or an `error` in Go).
 
-## Example
+---
 
-```python tools/run_analysis.py
-from harnest import context
-from harnest.agent import tool
-from harnest.sandbox import SandboxExecutionError, SandboxStatus
+## Handle sandbox results and host errors
+
+Inspect both host errors and the returned `status` and `exit_code` fields so you give the model clear next steps:
+
+<CodeGroup dropdown>
+
+```go tools/run_analysis.go icon="golang"
+// Package tools declares model-callable tools for this agent.
+package tools
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// RunAnalysisInput carries a Python snippet to run inside the calculations sandbox.
+type RunAnalysisInput struct {
+	Code string `json:"code" desc:"Python code to execute"`
+}
+
+// RunAnalysis executes code in the calculations sandbox and returns model-friendly guidance on errors.
+var RunAnalysis = harnest.NewTool(func(ctx *harnest.Ctx, in RunAnalysisInput) (any, error) {
+	result, err := ctx.Sandbox("calculations").Run(in.Code)
+	// Handle host-level failures (unavailable Docker, denied grants, or host-enforced limits).
+	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return "The sandbox run was cancelled.", nil
+		}
+		return "The sandbox could not run right now. Do not try again. Tell the user.", nil
+	}
+
+	// Branch on canonical SandboxResult.Status rather than checking whether stderr is empty.
+	switch result.Status {
+	case "succeeded":
+		return result.Stdout, nil
+	case "timed_out":
+		return "The code took too long. Use less data or a faster method.", nil
+	case "output_limit_exceeded":
+		return "The code printed too much. Print only the final result.", nil
+	case "cancelled":
+		return "The sandbox run was cancelled.", nil
+	default:
+		stderr := tailString(result.Stderr, 2000)
+		exitCode := -1
+		if result.ExitCode != nil {
+			exitCode = *result.ExitCode
+		}
+		return fmt.Sprintf("The code exited with status %d. Fix it and try again.\n\n%s", exitCode, stderr), nil
+	}
+})
+
+// tailString returns at most the last maxChars characters of text.
+func tailString(text string, maxChars int) string {
+	// Keep short messages intact without slicing.
+	if len(text) <= maxChars {
+		return text
+	}
+	return text[len(text)-maxChars:]
+}
+```
+
+```python tools/run_analysis.py icon="python"
+"""Execute Python code in the calculations sandbox with clear error handling."""
+
+from harnest.sdk import HostError, UnitContext, tool
 
 
 @tool
-async def run_analysis(code: str) -> str:
+async def run_analysis(ctx: UnitContext, code: str) -> str:
     """Run Python code and return what it prints."""
     try:
-        result = await context.sandboxes["calculations"].aexecute(code)
-    except SandboxExecutionError:
+        result = await ctx.sandboxes["calculations"].run(code)
+    except HostError as exc:
+        # Branch on HostError.kind so the model knows whether to stop immediately.
+        if exc.kind == "denied":
+            return "This agent is not allowed to use the calculations sandbox. Tell the user."
+        if exc.kind == "cancelled":
+            return "The sandbox run was cancelled."
         return "The sandbox is not available. Do not try again. Tell the user."
 
-    if result.status is SandboxStatus.SUCCEEDED:
-        return result.stdout
-    if result.status is SandboxStatus.TIMED_OUT:
+    # Check status rather than stderr because programs can print warnings and still succeed.
+    status = result.get("status")
+    if status == "succeeded":
+        return result.get("stdout", "")
+    if status == "timed_out":
         return "The code took too long. Use less data or a faster method."
-    if result.status is SandboxStatus.OUTPUT_LIMIT_EXCEEDED:
-        return "The code printed too much. Print only the result."
-    return f"The code failed. Fix it and try again.\n\n{result.stderr[-2000:]}"
+    if status == "output_limit_exceeded":
+        return "The code printed too much. Print only the final result."
+    if status == "cancelled":
+        return "The sandbox run was cancelled."
+
+    exit_code = result.get("exit_code")
+    stderr = (result.get("stderr") or "")[-2000:]
+    return f"The code failed with exit code {exit_code}. Fix it and try again.\n\n{stderr}"
 ```
 
-Tell the model what to do next. "Fix it and try again" with the error message works well. Without "do not try again", it may call a broken sandbox ten times.
+```ts tools/run_analysis.ts icon="js"
+import { HostError, s, tool } from "@harnest/sdk";
 
-Look at `status`, and not at `stderr`. A program can print warnings and still succeed.
+export default tool({
+  description: "Run Python code and return what it prints.",
+  input: {
+    code: s.string("Python code to execute"),
+  },
+  // Distinguish host errors from script failures so the model retries only fixable code errors.
+  async run(ctx, { code }) {
+    let result;
+    try {
+      result = await ctx.sandboxes["calculations"].run(code);
+    } catch (err) {
+      // Inspect HostError.kind to separate permission/cancellation errors from runtime outages.
+      if (err instanceof HostError) {
+        if (err.kind === "denied") {
+          return "This agent is not allowed to use the calculations sandbox. Tell the user.";
+        }
+        if (err.kind === "cancelled") {
+          return "The sandbox run was cancelled.";
+        }
+        return "The sandbox is not available. Do not try again. Tell the user.";
+      }
+      throw err;
+    }
+
+    // Check status rather than stderr because programs can print warnings and still succeed.
+    switch (result.status) {
+      case "succeeded":
+        return result.stdout;
+      case "timed_out":
+        return "The code took too long. Use less data or a faster method.";
+      case "output_limit_exceeded":
+        return "The code printed too much. Print only the final result.";
+      case "cancelled":
+        return "The sandbox run was cancelled.";
+      default: {
+        const stderr = result.stderr.slice(-2000);
+        return `The code failed with exit code ${result.exit_code}. Fix it and try again.\n\n${stderr}`;
+      }
+    }
+  },
+});
+```
+
+</CodeGroup>
+
+Tell the model what to do next. Returning "Fix it and try again" with the truncated `stderr` works well for script errors. Including "Do not try again" for host errors keeps the model from retrying a broken sandbox repeatedly.
+
+Look at `status`, not `stderr`. A program can write warnings to `stderr` and still exit with `exit_code: 0` and `status: "succeeded"`.
 
 <Note>
-  Here, the model writes the code. Often it is safer if your tool writes it and the model gives only the data, as in the [first example](/harnest/build/sandboxing).
+  In this example, the model writes the code directly. Whenever possible, construct the code template inside your tool and accept only structured data from the model, as in the [sandboxing overview](/harnest/build/sandboxing).
 </Note>
+
+---
 
 ## What can happen
 
+After a timeout, cancellation, or output overflow in the built-in Docker executor, Harnest force-removes the container (`docker rm -f`) and cleans up its temporary `/work` directory so the next call starts fresh with no leftover files.
+
+<Accordion title="Sandbox failure modes and fixes">
+
 | What you see | What it means | What to do |
-|---|---|---|
-| `status` is `failed` | The program ended with an error | Give `stderr` to the model |
-| `status` is `timed_out` | It ran longer than `timeout_seconds` | Let the model simplify it. Raise the limit only if the work needs it |
-| `status` is `output_limit_exceeded` | It printed too much | Print less |
-| `SandboxExecutionError` | The sandbox itself does not work | Check that Docker runs, and that the image exists and has Python |
-| `ContextResourceError` | This agent may not use the sandbox | Add the name to its `sandboxes` list |
-| `ContextUnavailableError` | The request is over | Get `context.sandboxes[...]` inside the tool. Do not keep it in a variable for later |
+| --- | --- | --- |
+| `status` is `"failed"` (non-zero `exit_code`) | The program exited with an error | Return a bounded tail of `stderr` to the model so it can fix the code |
+| `status` is `"timed_out"` | The program exceeded `timeoutSeconds` | Ask the model to simplify the work, or raise the profile timeout if the task genuinely needs it |
+| `status` is `"output_limit_exceeded"` | The program wrote more than `maxOutputBytes` | Tell the model to print only the summary instead of large tables |
+| `status` is `"cancelled"` or `HostError` (`kind: "cancelled"`) | The user cancelled the turn or the call deadline elapsed | Stop work and avoid retrying |
+| `HostError` (`kind: "denied"`) | This agent does not hold a grant for the sandbox or host policy blocked `sandbox.run` | Add the sandbox name to the agent's `Sandboxes` / `sandboxes` list |
+| `HostError` (`kind: "error"` or `"unavailable"`) | Docker is stopped, the image is missing, the profile is unknown, or the host aborted an oversized or timed-out container | Check Docker or custom provider logs and tell the model not to retry |
 
-After a timeout or too much output, the container is thrown away. The next call gets a new one, without the files of the last.
+</Accordion>
 
-If the user cancels, the code is stopped too. Code that has not started yet never starts.
+Do not log raw model-generated code or user payloads in server logs when debugging host failures, because generated code can contain private customer data.
 
-The text of `SandboxExecutionError` contains no details, because it may reach the user. You find them in the logs of Docker or your provider. Do not write the generated code into your own logs. It can contain the user's data.
+---
 
 ## Clean up in a provider
 
-This part is only for people who [write a provider](/harnest/build/sandboxing/providers).
+This section applies when you write a [custom sandbox provider](/harnest/build/sandboxing/providers).
 
-When a request is cancelled, you still have to remove the container. But calls for a cancelled request are refused. `control.cleanup` gives you a few seconds in which you may finish:
+When the caller cancels a run or the execution deadline expires, the request context cancels immediately. Use a short, fresh timeout during teardown so you can still call your remote isolation service to stop and delete the container:
 
-```python
-from harnest.sandbox import control
+<CodeGroup dropdown>
 
+```go lib/cleanup.go icon="golang"
+// Package lib contains shared helpers reusable from custom runtime providers and tools.
+package lib
 
-def remove(client, container_id: str) -> None:
-    with control.cleanup(timeout_seconds=5) as cleanup:
-        client.remove(container_id, timeout=cleanup.remaining())
+import (
+	"context"
+	"net/http"
+	"time"
+)
+
+// DeleteContainer tears down a remote sandbox container even after the request context cancels.
+func DeleteContainer(reqCtx context.Context, client *http.Client, deleteURL string) {
+	// Detach from the cancelled request context and enforce a short 5-second cleanup deadline.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(cleanupCtx, http.MethodDelete, deleteURL, nil)
+	if err != nil {
+		return
+	}
+	resp, err := client.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+}
 ```
 
-Pass the time that remains to each call, because Harnest cannot interrupt it. If removing fails, remember the ID and try again before you start a new container for the same user. Otherwise the old one may still be running.
+```python lib/cleanup.py icon="python"
+"""Tear down a remote sandbox container with a bounded cleanup timeout."""
 
-For a step with a shorter limit inside `execute`, use `control.execute(timeout_seconds=...)` (see the [API overview](/harnest/reference/api/overview)).
+import urllib.request
+
+
+def delete_container(delete_url: str, token: str) -> None:
+    """Best-effort delete with a short timeout so cancelled runs do not leak containers."""
+    request = urllib.request.Request(
+        delete_url,
+        headers={"Authorization": f"Bearer {token}"},
+        method="DELETE",
+    )
+    try:
+        # Use a fixed 5-second socket timeout independent of the cancelled request.
+        with urllib.request.urlopen(request, timeout=5):
+            pass
+    except OSError:
+        # Record the orphaned container ID in your provider's cleanup tracker if deletion fails.
+        pass
+```
+
+```ts lib/cleanup.ts icon="js"
+/** Delete a remote sandbox container with an independent 5-second timeout. */
+export async function deleteContainer(deleteUrl: string, token: string): Promise<void> {
+  try {
+    // Use a fresh AbortSignal instead of the cancelled ctx.signal so teardown can finish.
+    await fetch(deleteUrl, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    // Track any container ID that failed to delete so you can sweep it before starting another run.
+  }
+}
+```
+
+</CodeGroup>
+
+If container removal fails, record the container ID in your provider and clean it up before starting another run for the same session so orphaned containers do not keep running.
