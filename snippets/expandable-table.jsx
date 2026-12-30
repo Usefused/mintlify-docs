@@ -17,9 +17,11 @@ export const ExpandableTable = ({ preview = 3, title, children }) => {
     setTotalRows(rows.length);
   }, [children]);
 
+  // Clamp hidden row count at zero when the table fits within the preview limit.
   const hiddenCount = totalRows > safePreview ? totalRows - safePreview : 0;
   // Keep the toggle visible before hydration or whenever extra rows exist beyond the preview cutoff.
   const canToggle = totalRows === 0 || hiddenCount > 0;
+  // Show the exact remaining row count once measured; fall back to a generic label before mount.
   const expandLabel =
     hiddenCount > 0
       ? `Show more (${hiddenCount} more ${hiddenCount === 1 ? "row" : "rows"})`
@@ -35,13 +37,16 @@ export const ExpandableTable = ({ preview = 3, title, children }) => {
       data-expanded={expanded ? "true" : "false"}
       data-preview={String(safePreview)}
     >
+      {/* Render a card title header only when the caller supplies a section label. */}
       {title ? <div className="fused-expandable-table-header">{title}</div> : null}
       <div className="fused-expandable-table-body">
         {children}
+        {/* Display the bottom gradient fade only while additional rows remain collapsed. */}
         {!expanded && canToggle ? (
           <div className="fused-expandable-table-fade" aria-hidden="true" />
         ) : null}
       </div>
+      {/* Omit the toggle footer if the table already fits inside the preview window. */}
       {canToggle ? (
         <button
           type="button"

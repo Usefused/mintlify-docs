@@ -1,14 +1,14 @@
 ---
 title: "Caching, transport policies & PII tokenization"
 sidebarTitle: "Caching, policies & PII"
-description: "Configure Go-compiled response caching, retries, timeouts, rate limits, pagination, and post-call PII tokenization once on the service."
+description: "Configure native response caching, retries, timeouts, rate limits, pagination, and post-call PII tokenization once on the service."
 ---
 
-Every caller makes one logical call (`fused.call("acme-billing:getInvoice", ...)` or an `/mcp` tool execution). How Engine caches reads, invalidates cache entries on writes, retries transient failures, enforces rate limits and timeouts, walks provider pagination, and tokenizes PII is declared **once on the service** and enforced centrally in Go across every Runtime SDK, Fused App, and `/mcp` caller.
+Every caller makes one logical call (`fused.call("acme-billing:getInvoice", ...)` or an `/mcp` tool execution). How Engine caches reads, invalidates cache entries on writes, retries transient failures, enforces rate limits and timeouts, walks provider pagination, and tokenizes PII is declared **once on the service** and enforced natively by Engine across every Runtime SDK, Fused App, and `/mcp` caller.
 
 ## TypeScript service caching & transport defaults
 
-In `fused/services/<name>.ts`, declare Go-compiled response caching (`cache`), static `headers`, and `executionPolicy` directly inside `export default service("<slug>", { ... })`:
+In `fused/services/<name>.ts`, declare response caching (`cache`), static `headers`, and `executionPolicy` directly inside `export default service("<slug>", { ... })`:
 
 ```typescript fused/services/acme-billing.ts
 import { auth, service } from "@fused/services";
@@ -22,7 +22,7 @@ export default service("acme-billing", {
   // Cache responses for 5m and allow stale-while-revalidate up to 10m.
   cache: { ttl: "5m", stale: "10m" },
   executionPolicy: {
-    timeoutMs: 15000,
+    timeout: "15s",
   },
 });
 ```
@@ -48,7 +48,7 @@ export default service("acme-billing", {
   ownerTeam: "team-billing",
   headers: { "X-Api-Version": "2026-01" },
   after() {
-    // Manual JSONPath fields — pure Go hot path; mcpOnly defaults to true.
+    // Manual JSONPath fields — evaluated in-process by Engine with no external call; mcpOnly defaults to true.
     usePii({
       fields: {
         "$.customer.phoneNumber": true,
@@ -82,69 +82,117 @@ export default service("acme-billing", {
 
 ## Execution policies (rate limits, retries, pagination, base URL)
 
-Declare advanced provider policies in `fused/services/<slug>.ts` under `executionPolicy`—at either the service level or on an individual entry inside `versions`—and apply via `fused-cli service plan` and `fused-cli service apply` (or `fused-cli workspace plan` and `fused-cli workspace apply`):
+Declare provider transport policies in `fused/services/<slug>.ts` under `executionPolicy`—at either the service level or on an individual entry inside `versions`—using declarative builders from `@fused/services` and apply via `fused-cli service plan` and `fused-cli service apply`:
 
 ```typescript fused/services/stripe.ts
-import { service } from "@fused/services";
+import { paginate, rateLimit, retry, service } from "@fused/services";
 
 export default service("stripe", {
   versions: ["2026-08-01"],
   executionPolicy: {
-    timeoutMs: 30000,
-    rateLimit: {
-      version: 3,
+    timeout: "30s",
+    rateLimit: rateLimit.policy({
       policies: [
-        {
-          name: "minute_requests",
-          mode: "enforce",
-          unit: "requests",
-          identity: { inputs: [{ kind: "connection" }] },
-          algorithm: "fixed_window",
-          fixed_window: { limit: 300, duration_ms: 60000 },
-        },
+        rateLimit.fixedWindow({ limit: 300, window: "1m", per: "connection" }),
+        rateLimit.concurrency({ limit: 10, per: "connection" }),
       ],
-    },
-    retry: {
-      version: 3,
-      rules: [
-        {
-          predicates: {
-            statuses: [{ min: 429, max: 429 }, { min: 500, max: 599 }],
-            body_replayability: "replayable",
-          },
-          action: {
-            max_attempts: 3,
-            backoff: { strategy: "exponential", base_delay_ms: 250, max_delay_ms: 5000, jitter_ms: 100 },
-          },
-        },
-      ],
-    },
-    pagination: {
-      version: 3,
-      request: [
-        { state: "cursor", target: { location: "query", name: "cursor" }, value_type: "string", apply: "subsequent" },
-      ],
-      response: {
-        items: { path: "$.items" },
-        values: [
-          { name: "next_cursor", source: { location: "body", path: "$.metadata.next_cursor" } },
-        ],
+      cooldown: {
+        on: [429],
+        headers: [{ name: "Retry-After", maxDelay: "1m" }],
       },
-      continuation: [
-        { kind: "token", state: "cursor", response_value: "next_cursor" },
-      ],
-      termination: { stop_on_empty_items: true, stop_on_missing_values: ["next_cursor"], repeated_value: "error" },
-      limits: { max_pages: 100, max_items: 10000, max_bytes: 16777216, max_duration_ms: 120000 },
-    },
+    }),
+    retry: [
+      // Retry safe reads on 429 and 5xx with exponential backoff.
+      retry.on([429, "5xx"], {
+        methods: ["GET", "HEAD"],
+        maxAttempts: 3,
+        maxElapsed: "15s",
+        backoff: { strategy: "exponential", base: "250ms", max: "5s", jitter: "100ms" },
+      }),
+      // Retry POST writes only when the caller sends an Idempotency-Key header.
+      retry.on([429, "5xx"], {
+        methods: ["POST"],
+        idempotencyHeader: "Idempotency-Key",
+        maxAttempts: 3,
+        maxElapsed: "30s",
+        retryAfter: [{ header: "Retry-After", maxDelay: "10s" }],
+      }),
+    ],
+    pagination: paginate.cursor({
+      param: "query.starting_after",
+      items: "$.data",
+      next: { from: "lastItem", path: "$.id" },
+      hasMore: "$.has_more",
+      pageSize: { param: "query.limit", size: 100 },
+      limits: { maxPages: 100, maxItems: 10_000, maxBytes: "16mb", maxDuration: "2m" },
+    }),
   },
 });
 ```
 
-### Policy highlights
+### Policy builders at a glance
 
-- **Rate limits & concurrency (`rateLimit`):** Supports `enforce` or `observe` mode, shared identity across `connection`, `account`, or credential family, multiple simultaneous policies (`fixed_window`, rolling window, token bucket, concurrency), `response_signals`, and `cooldown`. Start with `mode: "observe"` to measure real provider ceilings before enforcing.
-- **Retries (`retry`):** Rules match on `methods`, `operation_kinds`, `statuses`, `body_replayability`, `idempotency_key`, and `required_provider_headers`. Retrying writes requires explicit `body_replayability` and `idempotency_key` predicates so non-idempotent mutations are never duplicated.
-- **Pagination (`pagination`):** Engine walks pages server-side under hard `limits` (`max_pages`, `max_items`, `max_bytes`, `max_duration_ms`) and returns one aggregate payload. Runtime callers may only **lower** the page ceiling via `pagination: { maxPages }`—never exceed the service policy or supply arbitrary next URLs.
+| Builder | Strategies / helpers | Notes |
+|---|---|---|
+| `timeout` | Duration string (`"30s"`, `"1m30s"`, `"250ms"`) or integer ms | Applies end-to-end per upstream operation |
+| `rateLimit` | `fixedWindow`, `rollingWindow`, `tokenBucket`, `concurrency`, `policy` | Pass a single builder, an array of builders, or `rateLimit.policy({ policies, cooldown })`. Supports `mode: "enforce" \| "observe"`, `per: "connection" \| "account" \| ...`, `cost`, and `responseSignals`. |
+| `retry` | `retry.on(statuses, opts)`, `retry.onError(errors, opts)` | Pass a single rule or ordered array. Statuses accept codes (`429`), classes (`"5xx"`), or ranges (`"500-504"`). Write retries require `idempotencyHeader` (fail-closed locally). |
+| `paginate` | `cursor`, `offset`, `page`, `linkHeader`, `nextUrl` | Engine walks pages server-side under `limits` (`maxPages`, `maxItems`, `maxBytes`, `maxDuration`). Runtime callers can only lower `maxPages`—never exceed service bounds or supply arbitrary URLs. |
+
+<Tabs>
+  <Tab title="Cursor (body token)">
+    ```typescript
+    pagination: paginate.cursor({
+      param: "query.cursor",
+      items: "$.items",
+      next: "$.metadata.next_cursor",
+    })
+    ```
+  </Tab>
+  <Tab title="Offset">
+    ```typescript
+    pagination: paginate.offset({
+      param: "query.offset",
+      items: "$.results",
+      pageSize: { param: "query.limit", size: 50 },
+      total: "$.total",
+    })
+    ```
+  </Tab>
+  <Tab title="Page number">
+    ```typescript
+    pagination: paginate.page({
+      param: "query.page",
+      items: "$.items",
+      initial: 1,
+      pageSize: { param: "query.per_page", size: 100 },
+      totalPages: "$.total_pages",
+    })
+    ```
+  </Tab>
+  <Tab title="Link header">
+    ```typescript
+    pagination: paginate.linkHeader({
+      items: "$",
+      header: "Link",
+    })
+    ```
+  </Tab>
+  <Tab title="Next URL">
+    ```typescript
+    pagination: paginate.nextUrl({
+      items: "$.value",
+      next: "$.next",
+      allowedOrigins: ["https://graph.microsoft.com"],
+    })
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+  All builders compile statically at plan time into Engine's canonical policy format—zero JavaScript runs per request, and `fused-cli service sync` round-trips them cleanly. For specialized GraphQL pagination templates or conditional item paths, you can also pass a canonical v3 policy object directly.
+</Note>
+
 - **Base URL & server variables (`baseUrl`, `serverVariables`):** Override a missing or incorrect spec server URL or supply literal OpenAPI server-template variables (`^[A-Za-z0-9._~-]{1,512}$`). Connection-resource forced bindings (`${resource.base_url}`) still take precedence at dispatch time.
 
 ## Local effect vs. Registry publishing
