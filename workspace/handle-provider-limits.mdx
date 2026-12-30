@@ -1,188 +1,160 @@
 ---
-title: "Handle provider limits and failures"
-description: "Rate limits, retries, and pagination handled once in the runtime instead of in every feature."
+title: "Caching, transport policies & PII tokenization"
+sidebarTitle: "Caching, policies & PII"
+description: "Configure Go-compiled response caching, retries, timeouts, rate limits, pagination, and post-call PII tokenization once on the service."
 ---
 
-An application makes one call. What happens when the provider rate-limits it, returns a 503, or splits the answer across forty pages is decided here — once, on the service, and inherited by every SDK and MCP server that uses it.
+Every caller makes one logical call (`fused.call("acme-billing:getInvoice", ...)` or an `/mcp` tool execution). How Engine caches reads, invalidates cache entries on writes, retries transient failures, enforces rate limits and timeouts, walks provider pagination, and tokenizes PII is declared **once on the service** and enforced centrally in Go across every Runtime SDK, Fused App, and `/mcp` caller.
 
-The outcome: no feature anyone on your team writes needs its own retry loop, token bucket, or page walker.
+## TypeScript service caching & transport defaults
 
-<Note>
-  This is workspace config, and only workspace config. `rate_limit`, `retry`, and `pagination` are rejected in `sdk.yaml` and `mcp.yaml` — generated clients contain no local window, semaphore, retry loop, jitter, or sleep, and that is deliberate.
-</Note>
+In `fused/services/<name>.ts`, declare Go-compiled response caching (`cache`), static `headers`, and `executionPolicy` directly inside `export default service("<slug>", { ... })`:
 
-## Where it goes
+```typescript fused/services/acme-billing.ts
+import { auth, service } from "@fused/services";
 
-```yaml
-apiVersion: fused/v1
-kind: workspace
-services:
-  stripe:
-    execution_policy:          # default for every version below
-      rate_limit: { }
-      retry: { }
-      pagination: { }
-    versions:
-      - version: "2024-06-20"
-        execution_policy:      # overrides the default, for this version only
-          rate_limit: { }
+export default service("acme-billing", {
+  from: { openapi: "../specs/acme-billing.yaml" },
+  version: "1.0.0",
+  ownerTeam: "team-billing",
+  auth: auth.bearer(),
+  headers: { "X-Api-Version": "2026-01" },
+  // Cache responses for 5m and allow stale-while-revalidate up to 10m.
+  cache: { ttl: "5m", stale: "10m" },
+  executionPolicy: {
+    timeoutMs: 15000,
+  },
+});
 ```
 
-A version-level policy wins over the service default for that version. Apply it the ordinary way:
+Response cache entries are keyed strictly by `(account, service_version, operation, bucket_id, connection_id, credential_rev, canonical_input)` so cached payloads never leak across environments, buckets, or end-user OAuth connections.
 
-```bash
-fused-cli workspace plan
-fused-cli workspace apply
+## PII tokenization & `after` hooks (`usePii`)
+
+Fused enforces a uniform, fail-closed PII protection model with **zero hidden classifiers and zero unreviewed external URLs**:
+
+- **Default is `false`:** Nothing is tokenized unless explicitly marked in a service's `after() { usePii(...); }` block (or wrapped explicitly with `usePii(value)` inside a [Fused App](/app/unified-apps/write-code#protect-pii-with-usepii-and-taint-tracking)).
+- **`mcpOnly` defaults to `true`:** By default, tokenization runs when calls originate from `POST /mcp` so raw PII stays out of AI model context windows while backend `/v1/execute` callers keep raw fields. Set `mcpOnly: false` to tokenize responses across **both** `/mcp` and `POST /v1/execute`.
+- **Reversible session/token vault:** Marked values are replaced with opaque CSPRNG tokens (`{{pii:tok_<hex>}}`) stored in an ephemeral Engine memory vault scoped strictly to `(tokenID, sessionID)`. When the caller passes `{{pii:tok_...}}` back into a subsequent call, Engine automatically detokenizes it before dispatching upstream or running a Fused App. Closing an MCP session or revoking a Grant/token purges its vault entries immediately.
+- **Engine-registered PII plugins only:** Dynamic scrubbers must reference an active Engine workspace service (`<service-slug>[@<version>]:<operation>`)—never a raw external URL.
+
+Declare stacked `usePii(...)` calls inside `after()` in `fused/services/<name>.ts`:
+
+```typescript fused/services/acme-billing.ts
+import { service, usePii } from "@fused/services";
+
+export default service("acme-billing", {
+  from: { openapi: "../specs/acme-billing.yaml" },
+  ownerTeam: "team-billing",
+  headers: { "X-Api-Version": "2026-01" },
+  after() {
+    // Manual JSONPath fields — pure Go hot path; mcpOnly defaults to true.
+    usePii({
+      fields: {
+        "$.customer.phoneNumber": true,
+        "$.customerEmail": true,
+      },
+    });
+    // Opt-in global tokenization across both /mcp and POST /v1/execute.
+    usePii({
+      mcpOnly: false,
+      fields: {
+        "$.customer.ssn": true,
+      },
+    });
+    // Stacked custom scrubber — strictly an Engine-registered workspace service.
+    usePii({
+      service: "presidio@1.0.0:anonymize",
+      fields: { "$.metadata.notes": true },
+      onFailure: "block",
+    });
+  },
+});
 ```
 
-## Rate limits and concurrency
+### `usePii(...)` validation rules
 
-`rate_limit.policies` is a list of dimensions enforced at the same time — a per-minute cap and a concurrency ceiling can coexist.
+- Up to `16` `usePii(...)` calls inside `after() { ... }` (or arrow function `after: () => { ... }`; array syntax is not supported), evaluated in declaration order.
+- `fields`: JSONPath expressions starting with `$` (`.prop`, `[*]`, `[<idx>]`, `..prop`; max 256 chars, max 128 entries) mapped to static booleans (`true` marks PII; a later `false` explicitly unmarks).
+- `service`: Canonical Fused flat-catalog reference `<service-slug>[@<version>]:<operation>` referencing an active workspace service. Plan-time validation rejects missing services and cyclic `after` dependencies (`A -> A` or `A -> B -> A`).
+- `onFailure`: `"block"` (default, fail-closed) or `"passthrough"` when `service` is set.
+- `after` hooks are **workspace-local**—they are persisted in `fused_workspace_execution_policies` and never published to the public Registry.
 
-```yaml
-rate_limit:
-  version: 3
-  policies:
-    - name: minute_requests
-      mode: enforce
-      unit: requests
-      identity: {inputs: [{kind: connection}]}
-      algorithm: fixed_window
-      fixed_window: {limit: 300, duration_ms: 60000}
+## Execution policies (rate limits, retries, pagination, base URL)
+
+Declare advanced provider policies in `fused/services/<slug>.ts` under `executionPolicy`—at either the service level or on an individual entry inside `versions`—and apply via `fused-cli service plan` and `fused-cli service apply` (or `fused-cli workspace plan` and `fused-cli workspace apply`):
+
+```typescript fused/services/stripe.ts
+import { service } from "@fused/services";
+
+export default service("stripe", {
+  versions: ["2026-08-01"],
+  executionPolicy: {
+    timeoutMs: 30000,
+    rateLimit: {
+      version: 3,
+      policies: [
+        {
+          name: "minute_requests",
+          mode: "enforce",
+          unit: "requests",
+          identity: { inputs: [{ kind: "connection" }] },
+          algorithm: "fixed_window",
+          fixed_window: { limit: 300, duration_ms: 60000 },
+        },
+      ],
+    },
+    retry: {
+      version: 3,
+      rules: [
+        {
+          predicates: {
+            statuses: [{ min: 429, max: 429 }, { min: 500, max: 599 }],
+            body_replayability: "replayable",
+          },
+          action: {
+            max_attempts: 3,
+            backoff: { strategy: "exponential", base_delay_ms: 250, max_delay_ms: 5000, jitter_ms: 100 },
+          },
+        },
+      ],
+    },
+    pagination: {
+      version: 3,
+      request: [
+        { state: "cursor", target: { location: "query", name: "cursor" }, value_type: "string", apply: "subsequent" },
+      ],
+      response: {
+        items: { path: "$.items" },
+        values: [
+          { name: "next_cursor", source: { location: "body", path: "$.metadata.next_cursor" } },
+        ],
+      },
+      continuation: [
+        { kind: "token", state: "cursor", response_value: "next_cursor" },
+      ],
+      termination: { stop_on_empty_items: true, stop_on_missing_values: ["next_cursor"], repeated_value: "error" },
+      limits: { max_pages: 100, max_items: 10000, max_bytes: 16777216, max_duration_ms: 120000 },
+    },
+  },
+});
 ```
 
-| Property | What it does | Values |
-|---|---|---|
-| `mode` | Enforce the limit, or measure it without blocking | `enforce`, `observe` |
-| `unit` | What gets counted | `requests`, `points`, `complexity`, `quota_units` |
-| `identity.inputs` | What shares one bucket | `connection`, `account`, named shared credential family |
-| `cost.default` / `cost.rules` | What one call costs; rules override per operation | any number |
-| `algorithm` | Exactly one branch, configured in a block of the same name | `fixed_window`, rolling window, token bucket, concurrency |
-| `response_signals` | Read the provider's own limit, remaining, reset or cost from a header or body path | — |
-| `cooldown` | Back off on a status range or `Retry-After`, bounded by `max_delay_ms` | — |
+### Policy highlights
 
-<Tip>
-  Start with `mode: observe` to learn a provider's real ceiling before enforcing one. And because identity can be a shared credential family, a limit can be coordinated across every caller using the same provider account — something client-side limiting cannot do.
-</Tip>
+- **Rate limits & concurrency (`rateLimit`):** Supports `enforce` or `observe` mode, shared identity across `connection`, `account`, or credential family, multiple simultaneous policies (`fixed_window`, rolling window, token bucket, concurrency), `response_signals`, and `cooldown`. Start with `mode: "observe"` to measure real provider ceilings before enforcing.
+- **Retries (`retry`):** Rules match on `methods`, `operation_kinds`, `statuses`, `body_replayability`, `idempotency_key`, and `required_provider_headers`. Retrying writes requires explicit `body_replayability` and `idempotency_key` predicates so non-idempotent mutations are never duplicated.
+- **Pagination (`pagination`):** Engine walks pages server-side under hard `limits` (`max_pages`, `max_items`, `max_bytes`, `max_duration_ms`) and returns one aggregate payload. Runtime callers may only **lower** the page ceiling via `pagination: { maxPages }`—never exceed the service policy or supply arbitrary next URLs.
+- **Base URL & server variables (`baseUrl`, `serverVariables`):** Override a missing or incorrect spec server URL or supply literal OpenAPI server-template variables (`^[A-Za-z0-9._~-]{1,512}$`). Connection-resource forced bindings (`${resource.base_url}`) still take precedence at dispatch time.
 
-## Retries
+## Local effect vs. Registry publishing
 
-`retry.rules` is evaluated in order. Values within one predicate field are ORed, fields are ANDed, and the first matching rule's action applies.
-
-```yaml
-retry:
-  version: 3
-  rules:
-    - predicates:
-        statuses: [{min: 429, max: 429}, {min: 500, max: 599}]
-        body_replayability: replayable
-      action:
-        max_attempts: 3
-        backoff: {strategy: exponential, base_delay_ms: 250, max_delay_ms: 5000, jitter_ms: 100}
-```
-
-| Predicate | Matches on |
+| Setting | Effect |
 |---|---|
-| `methods` | HTTP methods |
-| `operation_kinds` | `read`, `write`, `delete`, `stream`, `query`, `mutation` |
-| `statuses` | Status ranges, as `{min, max}` |
-| `body_replayability` | Whether the body can be sent again |
-| `idempotency_key` | `{requirement: any \| required \| absent, header}` |
-| `required_provider_headers` | Headers that must be present |
+| Declaring `executionPolicy` (without `public: true`) | Enforced **locally** in your workspace immediately on apply—works whether or not you own the Registry service |
+| Setting `executionPolicy: { public: true, ... }` | **Additionally** publishes rate limit, retry, pagination, and base URL defaults to the Registry (service owner only); `serverVariables` and `after()` PII hooks remain strictly workspace-local |
+| Setting `executionPolicy: { reset: true }` | Drops your local override back to the Registry baseline (cannot be paired with other fields) |
 
-| Action | What it bounds |
-|---|---|
-| `max_attempts` | Total tries |
-| `max_elapsed_ms` | Wall clock across all tries |
-| `backoff` | `strategy`, `base_delay_ms`, `max_delay_ms`, `jitter_ms` |
-| `retry_after_headers` | Which provider headers to honour, and their cap |
-
-<Note>
-  Retrying a write needs explicit `body_replayability` and `idempotency_key` predicates. A `POST` is not automatically idempotent, and guessing wrong duplicates real records.
-</Note>
-
-`retry_config` is an accepted alternative spelling. Setting both is rejected.
-
-## Pagination
-
-Fused walks the pages and streams each one as a separate chunk; your client makes a single call.
-
-```yaml
-pagination:
-  version: 3
-  request:
-    - {state: cursor, target: {location: query, name: cursor}, value_type: string, apply: subsequent}
-  response:
-    items: {path: "$.items"}
-    values:
-      - {name: next_cursor, source: {location: body, path: "$.metadata.next_cursor"}}
-  continuation:
-    - {kind: token, state: cursor, response_value: next_cursor}
-  termination: {stop_on_empty_items: true, stop_on_missing_values: [next_cursor], repeated_value: error}
-  limits: {max_pages: 100, max_items: 10000, max_bytes: 16777216, max_duration_ms: 120000}
-```
-
-| Property | What it does |
-|---|---|
-| `request` | Binds state or constants to a query, header, body or GraphQL-variable target. `apply` scopes it to `all`, `first` or `subsequent` pages |
-| `response.items` | Where the page's items live |
-| `response.values` | Named values pulled from a body path, header, RFC Link, GraphQL result, or the last item |
-| `continuation` | How the next page is addressed — `token`, `offset`, `page`, RFC Link, or next URL. These compose |
-| `termination` | When to stop, and what a repeated value means |
-| `limits` | `max_pages`, `max_items`, `max_bytes`, `max_duration_ms` — all four required |
-
-<Warning>
-  A next-URL continuation needs an explicit same-origin or allowlist policy. Without one, a provider response could redirect Fused at an unreviewed origin while carrying your credential.
-</Warning>
-
-Callers may only *lower* the ceiling, via `max_pages`. Strategy, tokens, paths and next URLs are never caller-owned.
-
-## Fixing a wrong base URL
-
-When a spec declares the wrong server, or none at all:
-
-```yaml
-execution_policy:
-  base_url: "https://api.example.com/current"
-  server_variables: {tenant: acme, region: eu1}
-```
-
-`base_url` layers on top of the spec-derived value, which stays intact and inspectable underneath. `server_variables` binds imported OpenAPI server-template variables — keys must name variables declared on the effective operation server, and at most 128 entries are allowed.
-
-<Warning>
-  These values are **literal only**. They are validated against `^[A-Za-z0-9._~-]{1,512}$`, so a `${bucket.env.KEY}` reference is rejected here. Dynamic bucket values are an app-level feature: use an [SDK or MCP injection](/bucket/store-credentials#inject-a-bucket-value-into-a-request) with `location: server_variable`. Where both exist, this workspace map is the final authority.
-</Warning>
-
-A connection-resource forced binding (`${resource.base_url}`) still wins at dispatch time. `execution_policy.base_url` is the static fallback beneath it, not a way to override a live connection's routing.
-
-`server_variables` never leaves your Fused deployment, even with `public: true`, and `workspace sync` preserves the local map. There is no owner-editable path for `default_headers` today.
-
-## Local effect vs publishing
-
-These are two independent things, and confusing them is the most common mistake here.
-
-| | Effect |
-|---|---|
-| Declaring a policy | Takes effect **locally and immediately on apply** — whether or not you own the service, whether or not `public` is set |
-| `public: true` | *Additionally* publishes it to the Registry so every other consumer of the service inherits it |
-
-So a non-owner declaring `execution_policy` without `public` is not a no-op — it is the normal case: enforce this here, affect nobody else. Only the owning account can set `public: true`; Fused rejects it from anyone else at apply.
-
-Other Fused deployments that inherit a published value get a `registry_execution_policy_changed` notification the next time their poller runs.
-
-<Note>
-  Do not confuse this `public` with a service's own top-level `public`, which controls Registry visibility of the service page. Both are owner-only and both are called `public`, but they publish entirely different things.
-</Note>
-
-## Clearing an override
-
-```yaml
-execution_policy:
-  reset: true
-```
-
-`reset` drops your **local** override for that tier back to the Registry-sourced snapshot. It touches nothing you have published — there is no unpublish; a prior publish stands until superseded. Pair `reset` with nothing else.
-
-<Card title="Know when a policy changes" icon="bell" href="/notifications">
-  Inheriting a Registry default means someone else can change it. That is what the notification is for.
+<Card title="Track Registry policy changes" icon="bell" href="/notifications">
+  Workspace notifications alert you during `plan` and `apply` when an inherited Registry baseline changes.
 </Card>

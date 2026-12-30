@@ -1,82 +1,261 @@
 ---
-title: "Issue execution tokens"
-description: "Give a running application a credential that calls your SDK — and nothing else."
+title: "Execution Grants & OIDC token minting"
+sidebarTitle: "Execution Grants & OIDC"
+description: "Authorize workloads and agents with zero static secrets using Execution Grants, OIDC token exchange, team approval gates, and depth-1 substitute tokens."
 ---
 
-An SDK execution token authenticates your application to Fused at runtime. It is not your CLI key, and it is not a provider credential. Keeping those three straight is most of what there is to know here.
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-## Three credentials, three jobs
+Fused v1 replaces static, per-app execution secrets with **Execution Grants** (`fused/grants/*.ts`, `fused-cli grant`, and the `/integrations/grants` dashboard).
 
-| Credential | Authenticates | Where it lives |
-|---|---|---|
-| CLI API key | Management calls to Fused | Your local CLI config |
-| SDK execution token | `app_id` + token runtime calls | Your application's secret manager |
-| Provider credentials | Fused to the provider | The SDK's Fused bucket |
+An **Execution Grant** holds **zero secret bytes**. It is a live, team-approvable workspace policy binding:
 
-Never pass the License Key or a provider credential as an execution token, and never put any of them in the SDK config.
+- Flat-catalog `allow` operations (`<service>:<operation>` and `<app>:<function>`) and optional `versionPins`
+- Inbound webhook `events` and allowed `transports` (`runtime`, `mcp`, `webhooks`)
+- Outbound `bucket` (plus optional `serviceBuckets` and `webhookBuckets`)
+- Rate and concurrency limits, `actorMode` (`none`, `optional`, `required`), TTL ceilings, and optional depth-1 delegation (`canDelegate`)
+- Anti-confused-deputy OIDC workload trust bindings (`trust.github`, `trust.k8s`, `trust.gcp`, `trust.oidc`)
 
-## Generate one
+At runtime, workloads prove their identity with native OIDC assertions (Kubernetes projected ServiceAccounts, GitHub Actions OIDC, GCP/AWS workload identity, or Okta/Entra) and exchange them at `POST /v1/tokens/exchange` for **short-lived (5–15 minute) Engine-signed Ed25519 JWTs**—held strictly in process memory and proactively refreshed by the Fused Runtime SDKs.
 
-```text
-fused-cli app token generate <app-name-or-id> <token-name>
-fused-cli app token revoke   <app-name-or-id> <token-name>
-fused-cli app token list     <app-name-or-id>
-```
+## 1. Register a trusted OIDC provider
 
-The shared `app token` commands manage SDK, REST, MCP, and Unified App tokens. The first argument identifies the app by name or stable `APP_ID`; the second labels the token so you can revoke it later. Use `APP_ID` when names are ambiguous.
+Workspace administrators (`access.manage`) register trusted external OIDC issuers once per workspace under `fused-cli grant provider` (or at `/integrations/grants?tab=oidc-providers`):
 
 ```bash
-fused-cli app token generate support-sdk ci-runner --expires-in 4h
-fused-cli app token list support-sdk
-fused-cli app token revoke support-sdk ci-runner
+# Built-in presets for GitHub Actions or GCP Workload Identity
+fused-cli grant provider add github-actions --preset github-actions
+fused-cli grant provider add gcp-workload --preset gcp
+
+# Custom OIDC provider (for example EKS, Okta, Entra ID, or self-hosted Dex/Keycloak)
+fused-cli grant provider add eks-prod \
+  --issuer https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE \
+  --usage workload \
+  --alg RS256,ES256,EdDSA \
+  --network-policy public_only
+
+# Run an SSRF-safe JWKS verification dry-run
+fused-cli grant provider test eks-prod
 ```
 
-The plaintext prints exactly once. Capture it immediately and store it somewhere real.
+<ExpandableTable preview={3}>
 
-Omit `--expires-in` for a non-expiring service credential; use it for temporary access you would rather not have to remember to revoke.
+| Flag | Purpose |
+|---|---|
+| `--preset` | `github-actions` or `gcp` (sets canonical issuer and `workload` usage) |
+| `--issuer` | HTTPS OIDC issuer URL (Entra ID must be tenant-pinned, never `/common`) |
+| `--usage` | `workload`, `actor`, or `both` (separates workload issuers from end-user IdPs) |
+| `--audience` | Expected JWT `aud` override (defaults to Engine's canonical `engine.public_url`) |
+| `--alg` | Asymmetric JWS algorithms only (`RS256`, `ES256`, `EdDSA`, etc.; `none` and `HS*` are unconditionally rejected) |
+| `--network-policy` | `public_only` (default, blocks RFC1918 & IMDS), `pinned_ca_private` (requires `--ca-bundle-file`), or `static_jwks` (requires `--static-jwks-file`, zero egress) |
 
-<Note>
-  A token belongs to the SDK, not one version. It works with every active or deprecated version, while each version still enforces its own operation scope. `--expires-in` limits *time*, not which operations the token may call.
-</Note>
+</ExpandableTable>
 
-The shared command exposes `--allow` and `--fixed-binding`; Fused validates the policy for the selected app. Use repeated `--allow` flags to restrict a token to exact operation IDs. Each call must satisfy both this allowlist and the selected app version's operation scope. Omit `--allow` to use the app's default token policy.
+Inspect or remove providers with `fused-cli grant provider list`, `get <name>`, and `delete <name>`.
+
+## 2. Declare or create an Execution Grant
+
+### Declarative TypeScript (recommended for GitOps)
+
+Scaffold a declarative Grant at `fused/grants/<name>.ts` with `fused-cli grant init <name>`:
 
 ```bash
-fused-cli app token generate support-sdk issue-reader \
-  --allow issueRead --expires-in 4h --json
+fused-cli grant init billing-workload
 ```
 
-For OAuth calls, `--fixed-binding` pins the token to a service, auth scheme, connected-user reference, and optional resource UUID. See [fixed bindings](/mcp/agent-tokens#bind-the-token-to-a-connected-user) for the field format.
+Edit `fused/grants/billing-workload.ts` using `grant` and `trust` exported by `@fused/runtime`:
 
-## Flags
+```typescript fused/grants/billing-workload.ts
+import { grant, trust } from "@fused/runtime";
 
-### `app token generate`
+// Team-approvable Execution Grant with anti-confused-deputy OIDC rules.
+export default grant("billing-workload", {
+  ownerTeam: "team-billing",
+  bucket: "billing-prod",
+  allow: [
+    "acme-billing:getInvoice",
+    "acme-billing:listInvoices",
+    "billing-ops:refundInvoice",
+  ],
+  events: ["acme-billing:invoice.paid"],
+  transports: ["runtime", "mcp"],
+  actorMode: "optional",
+  defaultTtl: "10m",
+  maxTtl: "15m",
+  allowDeveloperMint: true,
+  canDelegate: true,
+  maxChildTtl: "5m",
+  rateLimitRpm: 120,
+  concurrencyLimit: 10,
+  trust: [
+    // Pin GitHub Actions by immutable numeric owner ID plus repository and environment.
+    trust.github({
+      name: "ci-deploy",
+      ownerId: "12345678",
+      repo: "acme/billing-service",
+      env: "production",
+    }),
+    // Pin Kubernetes pods strictly by both namespace and ServiceAccount name.
+    trust.k8s({
+      name: "prod-k8s-worker",
+      provider: "eks-prod",
+      namespace: "billing",
+      serviceAccount: "billing-worker",
+    }),
+  ],
+});
+```
 
-| Flag | What it does | Example |
+Validate, plan, and apply Grants with the declarative `fused-cli grant` workflow (or top-level `fused-cli validate|plan|apply`):
+
+```bash
+fused-cli grant validate -f fused/grants/billing-workload.ts
+fused-cli grant plan -f fused/grants/billing-workload.ts
+fused-cli grant apply -f fused/grants/billing-workload.ts
+```
+
+### Imperative CLI & export
+
+You can also create Grants imperatively with `fused-cli grant create`, attach OIDC trust bindings, or export an existing Engine Grant back into GitOps TypeScript (`--format ts`) or reproducible shell commands (`--format cli`):
+
+```bash
+fused-cli grant create billing-workload \
+  --bucket billing-prod \
+  --allow acme-billing:getInvoice \
+  --allow billing-ops:refundInvoice \
+  --transport runtime \
+  --transport mcp \
+  --default-ttl 10m \
+  --max-ttl 15m \
+  --owner-team team-billing \
+  --allow-developer-mint \
+  --can-delegate
+
+fused-cli grant bind-oidc billing-workload \
+  --name prod-k8s-worker \
+  --provider eks-prod \
+  --claim-rules-json '[{"path":["kubernetes.io","namespace"],"op":"eq","value":"billing"},{"path":["kubernetes.io","serviceaccount","name"],"op":"eq","value":"billing-worker"}]'
+
+fused-cli grant export billing-workload --format ts --out fused/grants/billing-workload.ts
+fused-cli grant list
+fused-cli grant get billing-workload
+```
+
+Engine enforces **anti-confused-deputy claim rules** fail-closed at write time: regex operators do not exist (only `eq`, `in`, `contains`, `prefix`, `exists`), GitHub Actions requires immutable `repository_owner_id` or `repository_id`, Kubernetes requires both namespace and ServiceAccount, and GCP requires `sub` or verified `email`.
+
+## 3. Team approval gates (`ownerTeam`)
+
+Whenever an Execution Grant includes operations from a Service or Fused App declaring `ownerTeam`, Engine gates token minting on approval from each owning team—both on initial creation and on any staged widening diff (`allow`, `events`, `transports`, or trust bindings):
+
+```bash
+# Inspect pending approval gates and staged widening requests
+fused-cli grant approvals billing-workload
+
+# Approve or reject as a member of the owning team
+fused-cli grant approve billing-workload --service acme-billing --reason "Reviewed prod billing scope"
+fused-cli grant approve billing-workload --app billing-ops --reason "Approved refund workflow"
+fused-cli grant reject billing-workload --service acme-billing --reason "Overbroad scope"
+
+# Withdraw approval immediately (bumps grant_rev and kills all live JWTs and /mcp sessions)
+fused-cli grant revoke-approval billing-workload --service acme-billing --reason "Incident freeze"
+```
+
+Team reviewers can perform the exact same inspection, approval, rejection, and revocation in the Engine dashboard at **`/integrations/grants`**.
+
+## 4. Mint tokens (OIDC exchange, local dev, and break-glass static)
+
+### Production OIDC exchange (`POST /v1/tokens/exchange`)
+
+In production, Runtime SDKs (`auth: oidc({ grant: "billing-workload" })`) handle OIDC exchange and background refresh automatically. Direct HTTP callers can invoke `POST /v1/tokens/exchange` in either **RFC 8693 form encoding** (`application/x-www-form-urlencoded`) or **Fused JSON** (`application/json`):
+
+<CodeGroup>
+
+```bash Fused JSON
+curl -X POST "$FUSED_ENGINE_URL/v1/tokens/exchange" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "grant": "billing-workload",
+    "subject_token": "'"$WORKLOAD_OIDC_JWT"'",
+    "actor_token": "'"$END_USER_OIDC_JWT"'",
+    "transports": ["mcp"],
+    "allow": ["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+    "expires_in": 600
+  }'
+```
+
+```bash RFC 8693 Form
+curl -X POST "$FUSED_ENGINE_URL/v1/tokens/exchange" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+  --data-urlencode "resource=billing-workload" \
+  --data-urlencode "subject_token=$WORKLOAD_OIDC_JWT" \
+  --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:jwt" \
+  --data-urlencode "requested_token_type=urn:fused:params:oauth:token-type:execution_token"
+```
+
+</CodeGroup>
+
+- **Zero Postgres writes on mint:** Verified exchanges sign a compact Ed25519 runtime JWT (`typ: "fused-exec+jwt"`) carrying `jti`, `gid`, `grev`, durable `prn` (`principal_id`), and any monotonic narrowing or verified end-user fixed bindings.
+- **Verified `actor_token`:** When `actorMode` is `optional` or `required` and the binding specifies `actorProvider`, Engine verifies the end-user OIDC JWT and locks the minted runtime token to that exact user's OAuth connection (`actorClaimKey`, default `sub`).
+- **One-off narrowed minting from SDKs:** Backends and agent orchestrators call `fused.auth.mint({ transports: ["mcp"], allow: [...], actorToken })` (TS/Python) or `client.MintToken(ctx, ...)` (Go) to issue a narrowed token for a specific agent session without mutating the parent client's cached token.
+
+### Local developer mint (`fused-cli grant mint`)
+
+When a Grant sets `allowDeveloperMint: true`, authenticated workspace developers can mint short-lived runtime JWTs directly from their `fused-cli login` session—printed to stdout and never written to disk:
+
+```bash
+export FUSED_TOKEN="$(fused-cli grant mint billing-workload --expires-in 10m)"
+```
+
+In local development only, Runtime SDKs can wrap this automatically with `cliDevAuth({ grant: "billing-workload" })` (guarded by `FUSED_ALLOW_CLI_DEV_AUTH=1` so production workloads fail closed if misconfigured).
+
+### Break-glass static tokens (`--static`)
+
+Static tokens (`fused-tok-...`) are **disabled by default** (`allowStaticTokens: false`). Only when a legacy non-OIDC caller truly cannot present OIDC assertions should you enable `--allow-static-tokens` on a Grant and issue an explicit break-glass token:
+
+```bash
+fused-cli grant mint billing-workload --static --name legacy-cron --expires-in 24h
+fused-cli grant tokens billing-workload
+fused-cli grant revoke-token <token-id>
+```
+
+## 5. Depth-1 substitute tokens (SDK-only)
+
+When an orchestrator already holds an active delegable root token (`canDelegate: true`) and needs to hand an AI agent a narrowed credential for one session, it derives a **depth-1 substitute token** via `POST /v1/tokens/substitute` using the Runtime SDK—never via the CLI:
+
+```typescript
+const sub = await fused.tokens.createSubstitute({
+  name: `support-agent-${endUserRef}`,
+  allow: ["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+  events: [],
+  transports: ["mcp"],
+  bindings: [{ service: "acme-billing", authName: "acme_oauth", endUserRef }],
+  expiresIn: 900,
+  rateLimitRpm: 20,
+});
+```
+
+Non-negotiable invariants enforced by Engine:
+
+1. **Depth = 1 hard ceiling:** Every substitute token has `canDelegate: false` and receives `403 token_delegation_forbidden` if it attempts to call `/v1/tokens/substitute`.
+2. **Strict monotonic narrowing:** Cannot widen `allow`, `events`, `transports`, `versionPins`, `bindings`, buckets, `expiresAt`, or rate/concurrency limits beyond the parent.
+3. **Shared parent quota accounting:** Every call made by a substitute token charges both the substitute's limits and the parent's/Grant's limits.
+4. **Immediate cascading revocation:** Revoking the parent token, revoking the Grant, or withdrawing a team approval kills all derived substitute tokens and live `/mcp` / SSE sessions immediately.
+
+## 6. Instant revocation
+
+| Scope | Mechanism | Effect |
 |---|---|---|
-| `--expires-in` | Makes the token temporary | `fused-cli app token generate support-sdk ci --expires-in 4h` |
-| `--allow` | Restricts calls to exact operation IDs; repeat for each allowed operation | `fused-cli app token generate support-sdk reader --allow issueRead --json` |
-| `--fixed-binding` | Binds a service and auth scheme to a connected user; repeat for each pair | `fused-cli app token generate support-sdk jira-reader --fixed-binding 'jira,OAuth2,user_123' --json` |
-| `--json` | Returns the one-time token, expiry, and metadata as an object | `fused-cli app token generate support-sdk ci --no-input --json` |
+| **Kill entire Grant** | `fused-cli grant revoke <grant>` | Bumps `grant_rev`, evicts local caches, broadcasts over NATS JetStream, and terminates all minted JWTs, static tokens, `/mcp` sessions, and SSE streams immediately |
+| **Withdraw one team's approval** | `fused-cli grant revoke-approval <grant> --service ...` | Bumps `grant_rev` and cuts off live sessions immediately across all replicas |
+| **Self-revoke one minted JWT** | `POST /v1/tokens/revoke` with `Authorization: Bearer <minted-jwt>` | Persists `jti` revocation (`fused_revoked_tokens`) and evicts caches/sessions synchronously before returning `200` (ideal on graceful pod shutdown) |
+| **Revoke one static token** | `fused-cli grant revoke-token <token-id>` | Kills that static token and all depth-1 substitute tokens derived from it |
 
-Use `--no-input --json` in automation. Do not parse the token out of human-readable apply text.
-
-## The token the first apply gives you
-
-The first successful `app apply` returns an execution token once, in the response where Fused created it. In JSON output it appears as `execution_token` on that one response only. An idempotent re-apply will not return it again.
-
-If you lose it, generate a new named token rather than re-applying and hoping.
-
-<a id="after-an-engine-reset"></a>
-
-## After a Fused deployment reset
-
-The Registry is not an SDK configuration archive and cannot restore SDKs after a Fused deployment database reset. Recovery is: reapply your local SDK config, then issue a new execution token. This is a good reason to keep `.fused/` in source control.
-
-## Permissions
-
-Generating, listing, and revoking tokens all require `app.tokens.manage`. That is deliberately separate from `app.manage` — a team can own and update an SDK without being able to mint credentials for it, or the reverse.
-
-<Card title="Run an operation" icon="play" href="/app/run-an-operation">
-  With a token in hand, call an operation and confirm the whole path works.
-</Card>
+<CardGroup cols={2}>
+  <Card title="Runtime SDKs & local type sync" icon="cube" href="/app/runtime-sdks">
+    Install `@fused/runtime`, `fused-runtime`, or `fused-go` and sync types from your Grant with `fused-cli sync --grant`.
+  </Card>
+  <Card title="Single /mcp endpoint" icon="robot" href="/mcp/deploy-a-server">
+    Authenticate AI agents at `POST /mcp` using minted JWTs or depth-1 substitute tokens.
+  </Card>
+</CardGroup>

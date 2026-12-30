@@ -1,35 +1,34 @@
 ---
 title: "Deploy Local Registry"
 sidebarTitle: "Deploy Local Registry"
-description: "Run Fused Enterprise Local Registry in your own infrastructure to keep internal API specifications on-premises."
+description: "Run Fused Enterprise Local Registry inside your VPC or cluster so internal API specifications and discovery artifacts stay on-premises."
 ---
 
-Enterprise Local Registry (`ghcr.io/usefused/fused-registry`) lets your organization store internal API specifications, run discovery imports, and compile SDKs inside your own VPC or Kubernetes cluster. Your Fused Engine queries Local Registry first and falls back to Fused Cloud Registry only for permitted public lookups.
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
+
+Enterprise Local Registry (`ghcr.io/usefused/fused-registry`) lets your organization store private OpenAPI, Swagger, GraphQL, Postman, Google Discovery, A2A Agent Card, and MCP service contracts inside your own infrastructure. Fused Engine queries Local Registry first and falls back to Fused Cloud Registry only when explicitly permitted for public APIs.
 
 ## What you need
 
 - **An Enterprise license key** with Local Registry enabled. [Contact Fused](https://usefused.com/teams?plan=enterprise#enterprise-interest) if your workspace is not yet on Enterprise.
-- **PostgreSQL 16+** with the `vector` (`pgvector`), `pg_trgm`, and `pgcrypto` extensions enabled. You can reuse the same PostgreSQL database as your Fused Engine—Engine tables (`fused_*`) and Registry tables do not collide.
-- **Outbound HTTPS access to `https://registry.usefused.com`** from Local Registry for startup license verification and periodic signed lease heartbeats. No private API specifications, credentials, or request payloads are sent upstream.
-- **Docker** (or Kubernetes) to run `ghcr.io/usefused/fused-registry`. No NATS broker is required.
+- **PostgreSQL 16+** with the `vector` (`pgvector`), `pg_trgm`, and `pgcrypto` extensions enabled. You may share the same PostgreSQL database as Fused Engine—Engine tables (`fused_*`) and Registry tables never collide.
+- **Outbound HTTPS to `https://registry.usefused.com`** from Local Registry for startup license verification and periodic signed lease heartbeats. Private API specs, credentials, and execution payloads never leave your network.
+- **Docker** or Kubernetes to run `ghcr.io/usefused/fused-registry`. No NATS broker is required for Local Registry.
 
 ## Deployment steps
 
 <Steps>
   <Step title="Enable required PostgreSQL extensions">
-    Connect to your target PostgreSQL database (either your existing Fused Engine database or a dedicated database) and enable the three required extensions:
-
     ```sql
     CREATE EXTENSION IF NOT EXISTS vector;
     CREATE EXTENSION IF NOT EXISTS pg_trgm;
     CREATE EXTENSION IF NOT EXISTS pgcrypto;
     ```
-
-    Local Registry creates and upgrades its own tables automatically on startup.
+    Local Registry creates and upgrades its schema automatically at startup.
   </Step>
 
   <Step title="Start Local Registry">
-    Run the published container image with your PostgreSQL connection string and Enterprise license key. Mount `/app/data` to durable storage so imported source artifacts and generated SDK archives persist across container restarts.
+    Mount `/app/data` to durable storage (or configure S3-compatible object storage for multi-replica deployments) so imported contract artifacts persist across restarts:
 
     <Tabs>
       <Tab title="Docker">
@@ -66,7 +65,6 @@ Enterprise Local Registry (`ghcr.io/usefused/fused-registry`) lets your organiza
               FUSED_REGISTRY_ENDPOINT: "http://fused-registry:8080"
             ports:
               - "8081:8081"
-              - "50051:50051"
             volumes:
               - ./engine.yaml:/app/engine.yaml:ro
               - fused-engine-data:/app/data
@@ -81,43 +79,31 @@ Enterprise Local Registry (`ghcr.io/usefused/fused-registry`) lets your organiza
     </Tabs>
 
     <Note>
-      Pin a specific version tag such as `ghcr.io/usefused/fused-registry:v0.1.0` in production rather than tracking `:latest`.
+      Pin a specific release tag (for example `ghcr.io/usefused/fused-registry:v1.0.0`) in production rather than tracking `:latest`.
     </Note>
   </Step>
 
   <Step title="Verify Local Registry health">
-    Check the startup logs and health endpoint to confirm PostgreSQL migrations and the Enterprise license handshake succeeded:
-
     ```bash
     docker logs fused-registry
-    curl --fail http://localhost:8080/health
+    curl --fail http://127.0.0.1:8080/health
     ```
-
     A healthy instance logs `Verified Enterprise Local Registry license with Fused Cloud` and returns HTTP `200`.
   </Step>
 
   <Step title="Point Fused Engine at Local Registry">
-    Set `engine.registry_endpoint` in your `engine.yaml` (or set `FUSED_REGISTRY_ENDPOINT` in the Engine environment) to your Local Registry base URL. You do not need to configure Fused Cloud Registry—it remains built in automatically for licensing and permitted public fallback.
+    Set `engine.registry_endpoint` in `engine.yaml` (or `FUSED_REGISTRY_ENDPOINT` in the Engine environment):
 
-    <Tabs>
-      <Tab title="engine.yaml">
-        ```yaml engine.yaml
-        engine:
-          registry_endpoint: "https://fused-registry.internal:8080"
-        ```
-      </Tab>
-      <Tab title="Environment variable">
-        ```bash
-        export FUSED_REGISTRY_ENDPOINT="https://fused-registry.internal:8080"
-        ```
-      </Tab>
-    </Tabs>
+    ```yaml engine.yaml
+    engine:
+      registry_endpoint: "https://fused-registry.internal:8080"
+    ```
 
-    Restart Fused Engine and confirm the startup log reports `Configured Enterprise Hybrid Local Registry`.
+    Restart Engine and confirm the logs report `Configured Enterprise Hybrid Local Registry`.
   </Step>
 
   <Step title="Import an internal API and verify isolation">
-    Use the CLI against your Engine to import an internal OpenAPI, Swagger, GraphQL, or Postman specification. Imports automatically route to Local Registry when Hybrid mode is active:
+    Use `fused-cli service init` + `fused-cli service sync` or `fused-cli import plan|apply` against your Engine. All private imports automatically route to Local Registry:
 
     ```bash
     fused-cli import plan ./internal-orders.openapi.json \
@@ -127,28 +113,26 @@ Enterprise Local Registry (`ghcr.io/usefused/fused-registry`) lets your organiza
     fused-cli import apply
     ```
 
-    The new service is stored in your Local Registry and appears with a **LOCAL** badge in the Engine dashboard.
+    The imported service stays stored exclusively in Local Registry (labeled **LOCAL** in the Engine dashboard) and is immediately available for Execution Grants, Fused Apps, and `fused-cli sync --grant` local type generation.
   </Step>
 </Steps>
 
 ## Hybrid routing and permissions
 
-When `engine.registry_endpoint` is set on an Enterprise Engine, Fused enforces clear boundaries between your private catalog and Fused Cloud:
-
 | Action | Default destination | Required permission / flag |
 |---|---|---|
-| Browse catalog and look up services | Local Registry first; falls back to Fused Cloud on miss | `catalogue.cloud.read` required for Cloud fallback (granted to **Owner** and **Admin** by default) |
-| Import a service (`import plan` / `discover` / `apply`) | Local Registry | Standard workspace service import permission |
-| Publish a public service to Fused Cloud | Fused Cloud (explicit opt-in only) | `--cloud --public` in CLI (or the Cloud publish checkbox in UI) plus `catalogue.cloud.publish` |
-| Generate an SDK using any Local Registry service | Local Registry | Standard SDK creation permission; Cloud contracts are supplied inline as Engine snapshots so private specs never leave Local Registry |
+| Browse catalog and look up services | Local Registry first; falls back to Fused Cloud on miss | `catalogue.cloud.read` required for Cloud fallback (included in **Owner** and **Admin** by default) |
+| Import a service (`service sync`, `import plan/discover/apply`) | Local Registry | Workspace service import permission |
+| Publish an intentionally public service to Fused Cloud | Fused Cloud (explicit opt-in only) | `--cloud --public` plus `catalogue.cloud.publish` |
+| Sync local Runtime SDK types (`fused-cli sync --grant`) | Served directly from your Fused Engine (`GET /v1/grants/{grant}/catalog`) | Private contracts never leave your Engine or Local Registry |
 
 <Warning>
-  `fused-cli import plan --cloud --public=false` is rejected before any request is sent. Only intentionally public specifications can be published to Fused Cloud from a Hybrid Engine.
+  `fused-cli import plan --cloud --public=false` is rejected fail-closed before any request is sent. Only intentionally public contracts may be published to Fused Cloud from a Hybrid Engine.
 </Warning>
 
-## Use your own AI gateway
+## Bring your own AI gateway
 
-Set `local_registry.ai.gateway` in `/app/registry-local.yaml`. Give Local Registry the gateway key through the environment variable named by `api_key_env`. Restart Local Registry to apply your settings. This configuration applies across your Local Registry deployment and takes precedence over its model catalog.
+Configure `local_registry.ai.gateway` in `/app/registry-local.yaml` so documentation discovery (`import discover`) and enrichment use your internal OpenAI-compatible `/chat/completions` gateway instead of Fused Cloud credits:
 
 ```yaml registry-local.yaml
 local_registry:
@@ -160,35 +144,26 @@ local_registry:
       model: my-chat-model
 ```
 
-Use an OpenAI-compatible gateway that supports `/chat/completions` for local chat, app drafting, discovery and optional SDK descriptions. Keep your Fused license separate from the gateway key.
-
-Local Registry uses your gateway without spending Fused Cloud credits. Your provider may charge for those calls. If the model is unavailable, SDKs still include documentation generated from the source.
-
-SDKs that use only Cloud services build on Cloud Registry. Cloud charges the build owner for AI-generated SDK descriptions. If you set `engine.ai.gateway.base_url` to your own gateway, Engine asks Cloud to skip those descriptions. Local Registry uses its own configuration independently. Engine never forwards your gateway key.
-
-## Endpoint search
-
-Cloud and Local Registry use PostgreSQL full-text search and trigram matching to find endpoints by operation name, resource, path or description. You can search as soon as an import commits. Indexing and search require no AI gateway and spend no credits.
+Catalog indexing and full-text / trigram endpoint search run directly in PostgreSQL and require no AI gateway.
 
 ## Configuration reference
 
-Local Registry only requires `DATABASE_URL` and `FUSED_LICENSE_KEY`. All other variables have sensible defaults inside the container:
+<ExpandableTable preview={3}>
 
 | Environment variable | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | Required | PostgreSQL 16+ connection string (with `vector`, `pg_trgm`, and `pgcrypto` extensions). |
-| `FUSED_LICENSE_KEY` | Required | Enterprise license key used to authenticate startup handshakes and heartbeats with Fused Cloud. |
-| `PORT` | `8080` | HTTP listen port or `host:port` binding (for example `127.0.0.1:8080` as a loopback sidecar). |
-| `FUSED_SOURCE_ARTIFACT_BACKEND` | `file` | Artifact storage backend: `file` (local volume) or `s3` (S3-compatible object store). |
-| `FUSED_SOURCE_ARTIFACT_DIRECTORY` | `/app/data/artifacts` | Durable directory for imported specs and generated SDK archives when using `file` storage. |
-| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` | Unset | Configure S3-compatible object storage instead of local disk when running multiple Local Registry replicas. |
-| `FUSED_LOCAL_REGISTRY_AI_GATEWAY_URL` | Unset | Override `base_url`. Use HTTPS or loopback HTTP. |
-| `FUSED_LOCAL_REGISTRY_AI_API_KEY_ENV` | Unset | Name of the environment variable containing the gateway key. |
-| `FUSED_LOCAL_REGISTRY_AI_MODEL` | Unset | Chat model served by your gateway. |
-| `FIRECRAWL_API_KEY` | Unset | Optional credential for documentation crawling with `fused-cli import discover`. |
+| `DATABASE_URL` | Required | PostgreSQL 16+ connection string with `vector`, `pg_trgm`, and `pgcrypto` |
+| `FUSED_LICENSE_KEY` | Required | Enterprise license key for Cloud lease verification |
+| `PORT` | `8080` | HTTP listen port or `host:port` bind address |
+| `FUSED_SOURCE_ARTIFACT_BACKEND` | `file` | `file` (local volume) or `s3` (S3-compatible object store for multi-replica HA) |
+| `FUSED_SOURCE_ARTIFACT_DIRECTORY` | `/app/data/artifacts` | Local directory for stored source specs when using `file` backend |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` | Unset | S3-compatible artifact storage for multi-replica Local Registry |
+| `FUSED_LOCAL_REGISTRY_AI_GATEWAY_URL`, `FUSED_LOCAL_REGISTRY_AI_API_KEY_ENV`, `FUSED_LOCAL_REGISTRY_AI_MODEL` | Unset | Override Local Registry AI gateway settings |
+| `FIRECRAWL_API_KEY` | Unset | Optional crawl credential for `fused-cli import discover` |
+
+</ExpandableTable>
 
 ## License verification and availability
 
-- **Fail-closed startup:** Local Registry verifies your Enterprise license against `https://registry.usefused.com` at boot and exits if the key is invalid, suspended, or not on an Enterprise plan.
-- **Periodic lease heartbeats:** After startup, Local Registry sends lightweight signed heartbeats to Fused Cloud. If a license is suspended, downgraded off Enterprise, or rotated, Local Registry reflects the change automatically without exposing private specs.
-- **Short Cloud outages:** Active heartbeats maintain a lease window so transient Fused Cloud connectivity blips do not interrupt internal Local Registry lookups or SDK builds.
+- **Fail-closed startup:** Local Registry verifies your Enterprise license against `https://registry.usefused.com` at boot and exits if invalid or non-Enterprise.
+- **Lease resilience:** Signed heartbeats maintain an active lease window so brief Cloud connectivity blips never interrupt internal Local Registry lookups or imports.

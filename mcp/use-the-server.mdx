@@ -1,92 +1,63 @@
 ---
 title: "Connect an MCP client"
-description: "Place the stable Fused MCP URL and an agent token in your MCP client."
+sidebarTitle: "Connect an MCP client"
+description: "Configure a Streamable HTTP MCP client against Engine's single POST /mcp endpoint using a minted JWT or substitute token."
 ---
 
-Connect an MCP client with two values from Fused:
+Every MCP client connects to Fused Engine with just two values:
 
-- The stable Streamable HTTP URL returned by `app apply` or `app versions list <app-name>`.
-- An MCP execution token sent in the `Authorization` header.
+- **URL:** Engine's single workspace Streamable HTTP endpoint (`https://<engine-host>/mcp`)
+- **Header:** `Authorization: Bearer <minted-jwt-or-substitute-token>` where the token authorizes `"mcp"` in `transports`
 
-The MCP client owns JSON-RPC initialization, protocol negotiation, sessions, and reconnection. You only configure its URL and authentication.
+The MCP client owns JSON-RPC initialization, `Mcp-Session-Id` tracking, protocol negotiation, and reconnection. Never place the bearer token in source control, URL query parameters, or an agent prompt.
 
-For services that need a user's OAuth consent, see [Handle provider OAuth](/mcp/use-the-server/provider-oauth). It explains how a capable client advertises URL elicitation and presents the authentication link when an operation needs it.
-
-For provider webhook notifications, use a client that supports Fused's combined MCP `2026-07-28` surface. [Receive MCP events](/mcp/receive-events) covers explicit event selection, `subscriptions/listen`, and retained payload reads. The older session-based tool handshake described below does not by itself enable that event surface.
-
-## Get the stable URL
-
-```bash
-fused-cli app versions list support-agent
-```
-
-Replace `support-agent` with your app name or stable `APP_ID`. Use `fused-cli app list --type mcp` to find standalone MCP apps, or `fused-cli app list` to include combined Apps with hosted MCP delivery. The app listing provides names and IDs; the version listing provides connection URLs.
-
-Use the stable Streamable HTTP URL for ordinary client configuration:
-
-```text
-https://<engine-host>/mcp/<mcp-id>
-```
-
-One MCP name keeps this URL across versions. Applying a version promotes it for new client connections without changing their configuration. A connection already in progress stays on the immutable version it initialized.
-
-The CLI also displays a version-pinned URL. Use it only when one client must remain on an exact immutable version:
-
-```text
-https://<engine-host>/mcp/<version-id>
-```
-
-Choose Streamable HTTP unless the client explicitly requires the older SSE transport.
-
-## Get an agent token
-
-The first successful `app apply` may print a full-access token once. It is suitable for initial testing if you stored it securely.
-
-For a long-running agent, create a separate token with the operations and connected-user binding it needs:
-
-<Card title="Create a token for an agent" icon="ticket" href="/mcp/agent-tokens">
-  Generate a scoped token, choose its binding, and store the plaintext shown once.
-</Card>
-
-Do not put the token in source control, the MCP URL, a query parameter, or an agent prompt.
-
-## Put the token in the MCP client
-
-Configure one remote HTTP MCP server with these values:
+## Configure the client
 
 | Client field | Value |
 |---|---|
-| Transport | Streamable HTTP |
-| URL | The stable `/mcp/<mcp-id>` URL |
+| Transport | Streamable HTTP (`http`) |
+| URL | `https://<engine-host>/mcp` |
 | Header name | `Authorization` |
-| Header value | `Bearer <MCP execution token>` |
+| Header value | `Bearer <minted-jwt-or-substitute-token>` |
 
-A client's exact configuration shape varies, but the resulting connection must be equivalent to:
+Exact configuration keys vary by MCP client, but the connection definition should be equivalent to:
 
 ```json
 {
-  "name": "support-agent",
+  "name": "fused",
   "transport": "http",
-  "url": "https://<engine-host>/mcp/<mcp-id>",
+  "url": "https://<engine-host>/mcp",
   "headers": {
-    "Authorization": "Bearer <MCP execution token>"
+    "Authorization": "Bearer ${FUSED_MCP_TOKEN}"
   }
 }
 ```
 
-Use the client's environment-variable or secret-reference syntax when available rather than storing the plaintext value in the file.
-
 <Note>
-  The JSON shows the values and header placement, not a universal MCP client format. Use your client's documented field names while preserving the URL and `Authorization` header exactly. Never substitute a Fused License Key, CLI API key, or provider credential.
+  Use a short-lived minted JWT from [`fused.auth.mint({ transports: ["mcp"], ... })`](/mcp/deploy-a-server#pattern-a-one-off-oidc-mint-with-verified-actortoken-recommended), a depth-1 substitute token from `fused.tokens.createSubstitute(...)`, or (for local development) `fused-cli grant mint <grant> --transport mcp`. Never substitute a Fused License Key, CLI API key, or provider credential.
 </Note>
 
 ## Verify the connection
 
-Save or reload the MCP client configuration. A successful connection should display:
+Reload or connect your MCP client. A valid session exposes:
 
-- The MCP server's authored capability description.
-- The `search_docs` and `execute` tools.
+- Server name `fused`
+- The `search_docs` tool (returning only the operations authorized by your token)
+- The `execute` tool (dispatched through Engine's single runtime executor and shared quota limiter)
 
-The agent never receives the execution token as a tool argument. The MCP client keeps it on the connection and performs the protocol handshake itself.
+## End-user OAuth connections on `/mcp`
 
-If authentication fails, confirm the header is exactly `Authorization: Bearer <token>` and that the token is still active. If the stable URL is unavailable, the promoted version may have been deactivated; explicitly apply the version you want to promote.
+If an authorized operation requires a per-user provider OAuth connection:
+
+- **Preferred (pre-connected + cryptographically pinned):** Mint the MCP JWT with `actorToken` (or a fixed `bindings` entry on a depth-1 substitute token) so Engine automatically resolves that exact user's OAuth connection without trusting headers from the agent.
+- **Interactive URL elicitation:** When a dynamic session encounters `connection_required` or `reconnect_required`, an MCP client supporting URL elicitation can guide the user through browser consent inline. See [Handle provider OAuth](/mcp/use-the-server/provider-oauth).
+
+## Troubleshooting
+
+- **`401 Unauthorized`:** The JWT expired, was self-revoked via `POST /v1/tokens/revoke`, or its parent Grant / team approval was revoked. Mint a fresh JWT and open a new MCP session.
+- **`403 Forbidden`:** The token does not include `"mcp"` in `transports`, or the requested operation is outside its `allow` list.
+- **Session closed mid-run:** Revoking a Grant, withdrawing an `ownerTeam` approval, or revoking a parent token terminates active `/mcp` sessions and purges their ephemeral PII vaults immediately.
+
+<Card title="Handle provider OAuth on /mcp" icon="key" href="/mcp/use-the-server/provider-oauth">
+  Advertise MCP URL elicitation so your client can present browser OAuth links when an operation requires user consent.
+</Card>

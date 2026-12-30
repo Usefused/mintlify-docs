@@ -1,73 +1,108 @@
 ---
-title: "Call over REST"
-description: "Call an SDK operation or Unified App through Fused HTTP API."
+title: "Single Runtime HTTP & GraphQL reference"
+sidebarTitle: "Direct HTTP & GraphQL"
+description: "Call Engine's single HTTP data plane (/v1/execute, /v1/catalog, /v1/executions, /v1/tokens/*) and control-plane GraphQL (/engine/graphql) directly."
 ---
 
-Fused generates TypeScript, Python, and Go SDKs. If your service uses another language or you do not want a package, call a selected SDK operation through Fused's REST route. [Unified Apps](/app/unified-apps) use the same route with `"operation":"execute"`.
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
+
+Every language with an HTTP client can talk to Fused Engine's **single runtime data plane** directly using a short-lived minted Ed25519 JWT (from `POST /v1/tokens/exchange` or `fused-cli grant mint`) or an explicit break-glass Execution Token.
+
+## Runtime data-plane routes
+
+All runtime routes authenticate via `Authorization: Bearer <runtime-token>` (except `POST /v1/tokens/exchange`, which verifies OIDC `subject_token` / `actor_token` JWTs directly):
+
+<ExpandableTable preview={3}>
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/v1/execute` | `POST` | Execute any flat-catalog operation (`service:op` or `app:fn`) authorized by the token |
+| `/v1/catalog` | `GET` | Fetch the token-filtered flat catalog (operations, JSON Schemas, idempotency modes, webhook events) |
+| `/v1/executions/{id}` | `GET` | Poll an asynchronous or completed execution receipt (`X-Execution-Read-Handle` required) |
+| `/v1/executions/{id}/rerun` | `POST` | Rerun a failed execution safely with `X-Execution-Read-Handle` and `Idempotency-Key` |
+| `/mcp` | `POST` | Single workspace Streamable HTTP MCP endpoint dynamically filtered by the bearer token |
+| `/v1/events/stream` | `GET` | Server-Sent Events (SSE) stream of verified bucket webhook deliveries matching the token's `events` grant |
+| `/v1/tokens/exchange` | `POST` | Zero-secret OIDC token exchange (RFC 8693 form encoding or Fused JSON) signing a short-lived Ed25519 JWT |
+| `/v1/tokens/substitute` | `POST` | Derive a parent-only depth-1 narrowed substitute token (`canDelegate: false`) |
+| `/v1/tokens/revoke` | `POST` | Self-revoke the presenting minted Ed25519 JWT immediately across replicas |
+
+</ExpandableTable>
+
+## Execute an operation (`POST /v1/execute`)
 
 ```bash
-curl -X POST "$FUSED_ENGINE_URL/v1/apps/$VERSION_ID/executions" \
-  -H "Authorization: Bearer $FUSED_APP_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"operation":"issueUpdate","input":{"id":"ISS-42","state":"done"}}'
+curl -X POST "$FUSED_ENGINE_URL/v1/execute" \
+  -H "Authorization: Bearer $FUSED_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Prefer: wait=15" \
+  -d '{
+    "operation": "acme-billing:getInvoice",
+    "input": { "invoiceId": "inv_123" },
+    "selector": { "end_user_ref": "cust_42", "auth_name": "acme_oauth" },
+    "pagination": { "max_pages": 5 }
+  }'
 ```
 
-`$VERSION_ID` is the app version UUID that apply printed — not the SDK name, and not the family ID. Note the port: this is Fused's **HTTP** address, not the gRPC one the generated client wants.
+### Request fields & headers
 
-## Read the response
+<ExpandableTable preview={3}>
 
-An SDK operation returns a physical operation response:
+| Field / header | Purpose |
+|---|---|
+| `operation` | Required flat-catalog identifier (`<service>:<operation>` or `<app>:<function>`) |
+| `input` | JSON object matching the operation's input schema |
+| `selector` | Optional routing hints (`end_user_ref`, `auth_type`, `auth_name`, `resource_id`, `environment`) |
+| `pagination` | Optional `{"max_pages": n}` ceiling strictly bounded by the service policy |
+| `Idempotency-Key` | Required when the target declares `idempotency: "required"`; recommended for every mutation |
+| `Prefer` | Optional `respond-async` and/or `wait=<0..30>` seconds |
+
+</ExpandableTable>
+
+### Response (`ExecutionReceipt`)
 
 ```json
 {
-  "app_id": "<version-uuid>",
-  "operation": "issueUpdate",
-  "kind": "physical",
+  "execution_id": "550e8400-e29b-41d4-a716-446655440000",
+  "operation": "acme-billing:getInvoice",
+  "kind": "service",
+  "status": "completed",
   "status_code": 200,
-  "results": [{ "id": "ISS-42", "state": "done" }]
+  "output": { "id": "inv_123", "amountCents": 4900, "status": "open" },
+  "read_handle": "<64-hex-handle>",
+  "bucket_id": "11111111-1111-4111-8111-111111111111",
+  "token_id": "22222222-2222-4222-8222-222222222222",
+  "parent_token_id": null,
+  "replayed": false,
+  "created_at": "2026-12-29T16:00:00Z",
+  "completed_at": "2026-12-29T16:00:01Z"
 }
 ```
 
-Check both Fused HTTP status and `status_code`, which records the provider's status. A Unified App uses its stable **app family ID** in the URL and returns an [execution record](/app/unified-apps/results-and-debugging#read-a-result) with `executionId`, `status`, `output`, and `readHandle`.
+HTTP `202` indicates the execution is still `queued`, `pending`, or `running`. Poll `GET /v1/executions/{execution_id}` with `X-Execution-Read-Handle: <read_handle>` until terminal.
 
-## The body
+### Common runtime error responses
 
-| Field | For |
-|---|---|
-| `operation` | The selected physical operation ID |
-| `input` | The operation's parameters |
-| `selector` | One selector: `environment`, `end_user_ref`, `auth_type`, `auth_name`, `resource_id` |
-| `pagination` | Optional `{"max_pages": n}` bound below Fused policy limit |
-
-<Warning>
-  A stable `Idempotency-Key` helps make retries of a mutating operation safe when its provider contract supports idempotency. Supply the header at most once.
-</Warning>
-
-If Fused blocks a physical operation because of its idempotency key, it returns HTTP `409` with a descriptive `error.message` and next steps in `error.details.remediation`:
-
-| Code | What happened | Next step |
+| HTTP status | Code | Meaning |
 |---|---|---|
-| `idempotency_conflict` | The key was already used for a different request. This request did not call the provider. | Retry with the original request and key, or use a new key only for an intentionally separate operation. |
-| `idempotency_unresolved` | The earlier request has no confirmed saved result. It may still be running, or its provider outcome may be unknown. This request did not call the provider again. | Retry later with the same key and identical request. If it remains unresolved, check the original execution and provider state. Changing the key to bypass the block could duplicate the operation. |
+| `401` | `invalid_execution_token` / `grant_inactive` | Missing, expired, revoked, or unapproved token or Grant |
+| `403` | `operation_not_allowed` / `transport_not_allowed` | Operation or transport is outside the presenting token's allowlist |
+| `409` | `bucket_credentials_missing` | Bound bucket lacks a required provider credential (run `fused-cli connect`) |
+| `409` | `idempotency_conflict` / `idempotency_unresolved` | Reused `Idempotency-Key` with different payload or still-running/indeterminate prior run |
+| `429` | `rate_limit_exceeded` | Token, parent token, Grant, or service rate/concurrency limit reached |
 
-Both responses include `details.provider_execution: "not_started"`, which describes the **current rejected request**, not the earlier request. An unresolved response also includes `details.previous_outcome: "pending_or_unknown"`; it does not claim the original operation failed or that a new operation is safe.
+## Control-plane reads (`/engine/graphql`) vs. REST mutations
 
-## No package required
+Management automation uses two clean control-plane surfaces authenticated with your subject/CLI credential (never with runtime execution tokens):
 
-This is the same execution the typed package makes, against the same immutable version. A version applied with [`generate: false`](/app/build-an-sdk#skip-the-package) publishes without building a package at all and is fully callable here.
+- **Control-plane reads on Engine GraphQL (`POST /engine/graphql`):** Query workspace services, Apps, Buckets, teams, roles, notifications, and audit history through Engine's typed GraphQL schema.
+- **Control-plane mutations on REST & declarative `fused-cli`:** Mutate Execution Grants (`/v1/grants`), OIDC providers (`/v1/oidc-providers`), bucket webhooks (`/v1/buckets/{bucket_id}/webhooks`), triggers (`/v1/triggers`), and workspace/app/grant plans through REST or `fused-cli validate|plan|apply`.
 
-If the selected bucket is missing a required static credential, Fused returns HTTP `409` with code `bucket_credentials_missing` before contacting the provider. Its structured details identify the service, bucket, authentication type, and scheme. Use those fields with [`fused-cli connect`](/bucket/store-credentials#set-up-or-edit-provider-credentials) to configure the missing credentials before repeating the request.
-
-To generate your own client from the contract:
-
-```bash
-fused-cli app openapi support-sdk@1.1.0 --out ./support.openapi.yaml
-```
-
-## What you give up
-
-The generated package carries typed errors, one shared gRPC channel, and broader transport limits. Over REST you handle status codes yourself, and the 1 MiB provider-document bound also applies on the CLI path.
-
-<Card title="Run an operation" icon="code" href="/app/run-an-operation">
-  What the typed package gives you in TypeScript, Python, or Go.
-</Card>
+<CardGroup cols={2}>
+  <Card title="Use a static Runtime SDK" icon="cube" href="/app/runtime-sdks">
+    Let `@fused/runtime`, `fused-runtime`, or `fused-go` handle OIDC refresh, TLS checks, and typed calls automatically.
+  </Card>
+  <Card title="Execution Grants & OIDC" icon="shield-halved" href="/app/issue-tokens">
+    Learn RFC 8693 and JSON token exchange (`POST /v1/tokens/exchange`) and self-revocation (`POST /v1/tokens/revoke`).
+  </Card>
+</CardGroup>

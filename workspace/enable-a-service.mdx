@@ -1,106 +1,162 @@
 ---
-title: "Enable a service"
-description: "Make a service available to every SDK and MCP server in your workspace."
+title: "Enable and author services"
+sidebarTitle: "Enable & author services"
+description: "Enable Registry services or author TypeScript service modules with caching, retries, PII rules, and team ownership."
 ---
 
-Nothing in Fused can call a service until your service has enabled it. This page takes a service from "exists in the Registry" to "usable by your apps."
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-Workspace config declares services and policy you want to manage locally. Teams can use the UI alone, keep an optional aggregate `.fused/workspace.yaml`, or split selected declarations into `.fused/services/**/*.yaml` files with `type: services`. Local files reach Fused only through plan and apply.
+A **Service** is Fused's pure provider layer: upstream contracts (OpenAPI, Swagger, GraphQL, Postman, Google Discovery, A2A Agent Card, or MCP), compiled Go transport policies (`auth`, static `headers`, `cache`, `executionPolicy` rate limits/retries/timeouts/pagination, `connectionProfiles`), and workspace-local `after() { usePii(...); }` tokenization hooks. Services never store credentials, buckets, or business workflows.
 
-## Add and activate it
+Nothing in Fused can call a provider until your workspace enables the service. You can either enable an existing Registry service directly, or author a declarative TypeScript service module under `fused/services/*.ts`.
 
-`service add` is the discovery command as well as the authoring command. It checks the services already enabled in your workspace first, then searches the Registry only when needed. In a terminal, it asks you to select an ambiguous match and confirms every Registry fallback.
+## Option 1: Author a TypeScript service module (`fused/services/*.ts`)
+
+Use `fused-cli service init` to scaffold a declarative TypeScript service module with its upstream contract, auth scheme, and optional team ownership:
+
+```bash
+fused-cli service init acme-billing \
+  --openapi fused/specs/acme-billing.yaml \
+  --auth oauth2 \
+  --owner-team team-billing
+```
+
+This creates `fused/services/acme-billing.ts` exporting a single `export default service("<slug>", { ... })` declaration from `@fused/services` (and installs local `@fused/services` types at `fused/generated/services.d.ts` plus `fused/tsconfig.json`):
+
+```typescript fused/services/acme-billing.ts
+import { auth, service, usePii } from "@fused/services";
+
+// Onboard the upstream contract with team ownership, auth scheme, static headers, caching, policy, and PII hooks.
+export default service("acme-billing", {
+  from: { openapi: "../specs/acme-billing.yaml" },
+  version: "1.0.0",
+  ownerTeam: "team-billing",
+  auth: auth.oauth2({
+    name: "acme_oauth",
+    pkceRequired: true,
+    flows: {
+      authorizationCode: {
+        authorizationUrl: "https://auth.acme-billing.example/oauth/authorize",
+        tokenUrl: "https://auth.acme-billing.example/oauth/token",
+        scopes: {
+          "invoices:read": "Read customer invoices",
+          "invoices:write": "Issue invoice refunds",
+        },
+      },
+    },
+  }),
+  headers: {
+    "X-Api-Version": "2026-01",
+  },
+  cache: { ttl: "5m", stale: "10m" },
+  executionPolicy: {
+    timeoutMs: 15000,
+  },
+  after() {
+    // Tokenize customer email on /mcp responses by default (mcpOnly: true).
+    usePii({ fields: { "$.customerEmail": true } });
+  },
+});
+```
+
+Validate offline, then plan and apply the service module (spec-backed contracts are imported automatically during `service plan` and `service apply`):
+
+```bash
+fused-cli service validate acme-billing
+fused-cli service plan acme-billing
+fused-cli service apply acme-billing
+```
+
+Use `fused-cli service validate --json` in CI to validate every `fused/services/*.ts` declaration, auth builder, execution policy, and `after()` hook read-only without contacting Engine.
+
+### `service init` flags
+
+<ExpandableTable preview={3}>
+
+| Flag | What it does |
+|---|---|
+| `--openapi`, `--swagger2`, `--graphql`, `--postman`, `--google-discovery` | Primary API contract path or URL (choose at most one) |
+| `--engine` | Extend an existing Engine/Registry service (for example `stripe` or `stripe@2026-08-01`; mutually exclusive with contract flags and `--auth`) |
+| `--a2a`, `--mcp` | Optional A2A Agent Card or MCP server surface (standalone, or attached onto the same version as the primary contract) |
+| `--auth` | Starter auth template: `none` (default), `bearer`, `apiKey`, `oauth2`, or `oidc` |
+| `--owner-team` | Emits `ownerTeam` in `export default service(...)` so Execution Grants using this service require team approval |
+| `--version` | Optional explicit version pin emitted as `version` in `export default service(...)` |
+
+</ExpandableTable>
+
+## Option 2: Enable an existing Registry service
+
+To activate a service that is already in your Fused Registry (Cloud or Enterprise Local Registry):
 
 ```bash
 fused-cli service add stripe --apply
 ```
 
-The version is optional. Fused resolves the latest version during the scoped activation when you omit it. `--apply` activates only the services this command added; it cannot remove an unrelated active service through a full-workspace mirror.
+`service add` checks enabled workspace services first and falls back to the Registry only when needed. Omit `--version` to pin the latest available version, or pass `--version <ver>` to choose an exact release. `--apply` activates only the services added by that command; it never prunes unrelated services.
 
-The UI's **Add to workspace** button and the CLI activation both save the service's executable contract. They do not build an SDK or archive SDK generation input. If you later create an SDK from that service, SDK planning acquires its generation contract against the saved runtime version.
-
-If no suitable Registry service exists, [bring the API in yourself](/workspace/bring-your-own-api).
-
-<Note>
-  Creating an App? Start with [`fused-cli init`](/quickstart#create-an-app) instead. It enables SDK, MCP, and REST delivery by default, folds service activation into creation, and keeps separate workspace and App receipts.
-</Note>
-
-## Choose how to authenticate
-
-For a supported OAuth integration, use a [Managed service](/workspace/use-managed-service) to connect users through Fused's provider application, or [bring your own application credentials](/bucket/connect-user-accounts#store-the-oauth-app-credentials). Managed auth keeps Fused's client secret on the broker and user tokens in your Fused deployment. It still requires service activation, an available managed offering, and user consent.
-
-For API keys, basic auth, or other schemes, [store the required credentials](/bucket/store-credentials) in your bucket.
-
-## Inspect before you change anything
-
-Use read-only search when you want to compare what is already enabled before starting an addition:
+To inspect enabled services or search the Registry read-only:
 
 ```bash
 fused-cli service list --search stripe
+fused-cli service list --registry --search stripe
 fused-cli service has "Stripe"
 ```
 
-`service has` matches the service *name*, not the slug. Use it as an exact check rather than primary discovery.
+<Note>
+  `service list` reads enabled workspace services by default; pass `--registry` with `--search` to query the Registry catalog. `service has` checks exact workspace service names.
+</Note>
 
-## Need a controlled workspace diff?
+### Declarative TypeScript config & non-destructive pulls (`service sync`)
 
-Use the [advanced controlled workflow](/advanced/control-the-workflow) when you want to author without applying, inspect the workspace diff, store a receipt elsewhere, or make broader policy changes. Omission is non-destructive: deleting a service declaration from a local file does not remove that service from the workspace. Explicit removal is a separate reviewed operation.
+To manage existing Registry services declaratively in Git, scaffold a module under `fused/services/<slug>.ts` with `service init --engine` (or omit `from` in `export default service("<slug>", { ... })`), then review and apply diffs with `service plan` / `service apply` (or `workspace plan` / `workspace apply` across all `fused/services/*.ts` files):
 
-Starting from nothing, `fused-cli workspace init` creates the skeleton, and `--extend` adds to it without replacing what is already there.
+```bash
+fused-cli service init stripe --engine stripe@2026-08-01 --owner-team team-payments
+fused-cli service plan stripe
+fused-cli service apply stripe
+```
 
-## Flags
-
-### `service add`
-
-| Flag | What it does | Example |
-|---|---|---|
-| `--apply` | Activates only the services added by this command | `fused-cli service add stripe --apply` |
-| `--version` | Overrides the version that would otherwise resolve during plan or activation | `fused-cli service add stripe --version 2024-06-20` |
-| `--service-id` | Stores a known service ID when you are editing a local config directly | `fused-cli service add stripe --service-id 9f2c…` |
-| `--no-input` | Disables selection and confirmation; ambiguous references fail | `fused-cli service add stripe --apply --no-input` |
-
-Terminal selection and confirmation are the default. The retained `--interactive` flag explicitly requires that default behavior and fails when combined with `--no-input` or `CI=true`.
-
-### `workspace init`
-
-| Flag | What it does | Example |
-|---|---|---|
-| `--service` | Enables services inline as `<service>[@<version>]`; comma-separated or repeatable | `fused-cli workspace init --service 'stripe@2024-06-20,github@v3'` |
-| `--extend` | Adds to an existing file instead of refusing to overwrite it | `fused-cli workspace init --extend --service 'slack@v1'` |
-
-Creation never replaces an existing file. Extension is additive and idempotent — re-running it reports `unchanged` rather than duplicating a service.
+Deleting a `fused/services/<slug>.ts` file never removes an active service from the workspace; explicit removal is always a separate reviewed `service remove` command.
 
 <a id="pull-engine-state-into-local-files"></a>
 
-## Pull Fused state into local files
-
-`workspace sync` refreshes only the local service declarations you select. It never mutates Fused, and it never exposes a local source path to the shared UI or Fused.
+To pull active workspace service state from Engine into `fused/services/<slug>.ts` without mutating Engine or deleting local files:
 
 ```bash
-fused-cli workspace sync
-fused-cli workspace sync --file .fused/services/payments.yaml
-fused-cli workspace sync --service stripe
-fused-cli workspace sync --service stripe@v1,github@v3 --file .fused/services/payments.yaml
-fused-cli workspace sync --all
+# Pull all active workspace services into fused/services/<slug>.ts
+fused-cli service sync
+
+# Pull specific services or pinned versions (retaining unselected local sibling versions)
+fused-cli service sync stripe github
+fused-cli service sync stripe@2026-08-01
+
+# Preview what would be added, updated, or unchanged without writing files
+fused-cli service sync --check --json
 ```
 
-With no flags, sync refreshes services already declared in `.fused/workspace.yaml` and `.fused/services/**/*.yaml`. `--file` scopes the pull to identities in that file. `--service <service>[@<version>]` accepts comma-separated values or repeated flags; omit the version to pull every active version, or name exact active versions without deleting unselected local versions. With `--file`, selected services share that destination; declarations in another local file transfer with authored policy intact. Without `--file`, each new service gets its own readable `.fused/services/<service-slug>.yaml` `type: services` document, with a stable identity suffix when readable slugs collide. Only `--all` imports every active service.
+When a `fused/services/<slug>.ts` file already exists, `service sync` preserves locally authored fields (spec `from`, `auth`, `security`, `headers`, `cache`, `after`, and `deprecations`) while refreshing Engine-owned fields (`serviceId`, `version`/`versions`, `ownerTeam`, `public`, `executionPolicy`, and `connectionProfiles`).
 
-A local declaration missing from Fused is retained and reported as inactive remotely. Sync only updates fields it owns, so other hand-written service fields survive.
+## Choose how the service authenticates
 
-## When permission is the blocker
+Services declare **which** authentication schemes exist; [Buckets](/bucket/store-credentials) hold the actual secrets and OAuth connections:
 
-Finding a service does not mean you may add it. Planning needs `workspace.read` and `service.manage` on every changed service; applying also needs `workspace.update`. The built-in Admin and Owner roles carry these. Builder and Viewer do not.
+- For API keys, bearer tokens, Basic auth, mTLS, or your own OAuth client pair, run [`fused-cli connect <service>`](/bucket/store-credentials).
+- For supported OAuth services where Fused operates the provider app, [use a Managed service](/workspace/use-managed-service).
 
-If you are denied, keep your draft and plan, and ask an administrator for the exact missing scope rather than working around it:
+## Permissions
+
+Enabling or updating workspace services requires `workspace.read`, `service.manage` on the changed service, and `workspace.update` to apply. Built-in **Owner** and **Admin** roles include these permissions; **Builder** and **Viewer** do not.
 
 ```bash
-# fused-cli workspace team access service <grant|revoke> <team-slug-or-id> <service-slug-or-id> <use|manage>
-# fused-cli workspace team access workspace set <team-slug-or-id> <owner|admin|builder|viewer>
 fused-cli workspace team access service grant platform stripe manage
 fused-cli workspace team access workspace set platform admin
 ```
 
-<Card title="Bring your own API in" icon="file-import" href="/workspace/bring-your-own-api">
-  No Registry service yet? Import one from a spec, a GraphQL endpoint, or the provider's docs.
-</Card>
+<CardGroup cols={2}>
+  <Card title="Bring your own API" icon="file-import" href="/workspace/bring-your-own-api">
+    Import OpenAPI, GraphQL, Postman, A2A, MCP, or docs-discovered APIs into the Registry.
+  </Card>
+  <Card title="Caching, policies & PII" icon="gauge-high" href="/workspace/handle-provider-limits">
+    Configure Go-compiled caching, retries, rate limits, pagination, and `after() { usePii(...); }` hooks.
+  </Card>
+</CardGroup>

@@ -1,78 +1,240 @@
 ---
-title: "Authenticate into Fused"
-description: "Use the built-in Fused Auth client to sign a user into Fused with OAuth and act on their behalf."
+title: "Authenticate users into Fused"
+sidebarTitle: "Fused Auth OAuth client"
+description: "Connect external applications, CLI sessions, and scripts to Fused Engine's control-plane APIs via OAuth 2.0, browser login, or personal API keys."
 ---
 
-Direct OAuth 2.0 client for Fused's own authorization server. Download the fixed
-`fused-auth` package:
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-```shell
-fused-cli app auth-client --language ts      # TypeScript, npm package "fused-auth"
-fused-cli app auth-client --language python  # Python, import "fused.fused_auth"
-```
+Fused Engine exposes its own OAuth 2.0 authorization server for external web, desktop, and local applications that need delegated access to Fused's workspace management APIs on behalf of a signed-in workspace user.
 
-Register a client under **Access → OAuth Clients** first. Confidential clients
-return a one-time `client_secret`; public clients use PKCE with no secret. The
-redirect URI must match the one you registered.
+Choose the authentication mechanism that matches what your caller does:
+
+- **External app acting as a signed-in workspace user (control-plane APIs):** Register an OAuth client on Fused Engine and run Authorization Code + PKCE S256 using `fused-auth` (documented on this page).
+- **CLI sessions or automation scripts managing your workspace:** Sign in with `fused-cli --engine-url <url> login`, or issue a personal API key with `fused-cli workspace user credential issue`.
+- **Workloads and agents executing services, Fused Apps, or `/mcp`:** Use [Execution Grants & OIDC token exchange](/app/issue-tokens) instead of OAuth clients.
+- **Connecting end users to third-party APIs (Stripe, Jira, Slack, Google):** Configure provider credentials in a bucket with `fused-cli connect` and [connect user accounts](/bucket/connect-user-accounts).
+
+## Register an OAuth client
+
+You can register permanent OAuth clients in the Engine dashboard or request short-lived one-hour clients over HTTP for local development and automated pairing. Registration creates a client identity only and grants no workspace permissions; a user must always sign in, approve consent, and complete PKCE S256 before Engine issues tokens.
+
+<Tabs>
+  <Tab title="Engine dashboard (permanent clients)">
+    Use the dashboard for deployed web apps, desktop apps, and long-lived internal tools.
+
+    <Steps>
+      <Step title="Open OAuth Clients">
+        In the Engine dashboard, go to **Settings → Advanced → OAuth Clients**. Viewing clients requires `access.read`; creating or revoking them requires `access.manage`.
+      </Step>
+      <Step title="Choose the client type and callback">
+        Enter a display **Client name** shown on the user consent screen and choose:
+        - **Confidential:** Server-side applications that store a one-time `client_secret` (`fos_...`).
+        - **Public:** Browser or native applications that authenticate with PKCE S256 only and have no secret.
+
+        Add one or more exact **Redirect URIs**. Engine rejects mismatches during authorization.
+      </Step>
+      <Step title="Select allowed scopes and save">
+        Pick the workspace permission ceiling the client is allowed to request (for example `service.read` or `bucket.read`). Click **Register** and store the returned `client_id` (`foc_...`) and one-time `client_secret` immediately.
+      </Step>
+    </Steps>
+
+    To cut off a client and every token it has issued, click **Revoke** next to the client in **Settings → Advanced → OAuth Clients**.
+  </Tab>
+  <Tab title="Dynamic registration API (temporary clients)">
+    Use `POST {issuer}/oauth/register` when a local development app or automated tool needs a temporary one-hour confidential client without signing in to the dashboard first.
+
+    1. Discover the exact permission names advertised by your Engine:
+
+    ```bash
+    curl -s https://engine.example.com/.well-known/oauth-authorization-server | jq '.scopes_supported'
+    ```
+
+    2. Register a temporary client with an exact `https://` redirect URI or HTTP loopback callback (`localhost`, `127.0.0.1`, or `[::1]`):
+
+    ```bash
+    curl -X POST https://engine.example.com/oauth/register \
+      -H "Content-Type: application/json" \
+      -d '{
+        "name": "Local admin tool",
+        "redirect_uri": "http://localhost:4321/callback",
+        "scopes": ["service.read", "app.read"]
+      }'
+    ```
+
+    Engine returns HTTP `201 Created` with a one-time secret and expiry:
+
+    ```json
+    {
+      "client_id": "foc_...",
+      "client_secret": "fos_...",
+      "client_id_expires_at": "2026-12-30T04:00:00Z"
+    }
+    ```
+
+    - `redirect_uri` must use `https://` or an explicit `http://` loopback address without credentials or fragments.
+    - `scopes` must contain 1 to 64 exact permissions from `scopes_supported`.
+    - Temporary clients expire after 1 hour, and each workspace user may hold up to 10 active dynamic clients at once.
+  </Tab>
+</Tabs>
 
 ## Sign a user in
 
+For TypeScript and Python, download the offline, zero-dependency `fused-auth` client package with `fused-cli` (it works identically against every Fused Engine):
+
+```bash
+fused-cli app auth-client --language ts --out ./vendor      # TypeScript (package "fused-auth")
+fused-cli app auth-client --language python --out ./vendor  # Python (import "fused.fused_auth")
+```
+
+For Go, use `golang.org/x/oauth2` directly against Engine's standard OAuth 2.0 + PKCE S256 endpoints.
+
 <Tabs>
-<Tab title="TypeScript">
-```ts
-import { FusedAuthClient } from "fused-auth";
+  <Tab title="TypeScript">
+    ```typescript
+    import { FusedAuthClient } from "fused-auth";
 
-const client = new FusedAuthClient({
-  issuer: "https://engine.example.com",
-  clientId: "foc_...",
-  clientSecret: "fos_...", // omit for public clients
-  redirectUri: "https://app.example.com/oauth/callback",
-});
+    const client = new FusedAuthClient({
+      issuer: "https://engine.example.com",
+      clientId: "foc_...",
+      clientSecret: "fos_...", // omit for public PKCE clients
+      redirectUri: "https://app.example.com/oauth/callback",
+    });
 
-// 1. Start the flow and send the user's browser to `url`.
-const { url, state, codeVerifier } = await client.authorizeUrl({
-  scopes: ["service.consume"],
-});
+    // 1. Start the authorization flow and redirect the browser to `url`.
+    const { url, state, codeVerifier } = await client.authorizeUrl({
+      scopes: ["service.read", "bucket.read"],
+    });
 
-// 2. On the callback, exchange the code.
-const tokens = await client.exchangeCode(code, codeVerifier);
+    // 2. Verify `state` on callback, then exchange the authorization code.
+    const tokens = await client.exchangeCode(code, codeVerifier);
 
-// 3. Refresh and revoke as needed.
-const refreshed = await client.refresh(tokens.refresh_token!);
-await client.revoke(refreshed.access_token);
-```
-</Tab>
-<Tab title="Python">
-```py
-from fused.fused_auth import FusedAuthClient, FusedAuthConfig
+    // 3. Refresh or revoke tokens as needed.
+    const refreshed = await client.refresh(tokens.refresh_token!);
+    await client.revoke(refreshed.access_token);
+    ```
+  </Tab>
+  <Tab title="Python">
+    ```python
+    from fused.fused_auth import FusedAuthClient, FusedAuthConfig
 
-client = FusedAuthClient(FusedAuthConfig(
-    issuer="https://engine.example.com",
-    client_id="foc_...",
-    client_secret="fos_...",  # omit for public clients
-    redirect_uri="https://app.example.com/oauth/callback",
-))
+    client = FusedAuthClient(
+        FusedAuthConfig(
+            issuer="https://engine.example.com",
+            client_id="foc_...",
+            client_secret="fos_...",  # omit for public PKCE clients
+            redirect_uri="https://app.example.com/oauth/callback",
+        )
+    )
 
-# 1. Start the flow and send the user's browser to `req.url`.
-req = client.authorize_url(scopes=["service.consume"])
+    # 1. Start the authorization flow and redirect the browser to `req.url`.
+    req = client.authorize_url(scopes=["service.read", "bucket.read"])
 
-# 2. On the callback, exchange the code.
-tokens = client.exchange_code(code, req.code_verifier)
+    # 2. Verify `req.state` on callback, then exchange the authorization code.
+    tokens = client.exchange_code(code, req.code_verifier)
 
-# 3. Refresh and revoke as needed.
-refreshed = client.refresh(tokens.refresh_token)
-client.revoke(refreshed.access_token)
-```
-</Tab>
+    # 3. Refresh or revoke tokens as needed.
+    refreshed = client.refresh(tokens.refresh_token)
+    client.revoke(refreshed.access_token)
+    ```
+  </Tab>
+  <Tab title="Go">
+    ```go
+    package main
+
+    import (
+    	"context"
+    	"net/http"
+    	"net/url"
+    	"strings"
+
+    	"golang.org/x/oauth2"
+    )
+
+    func oauthExample(ctx context.Context, state, code string) error {
+    	issuer := "https://engine.example.com"
+    	cfg := &oauth2.Config{
+    		ClientID:     "foc_...",
+    		ClientSecret: "fos_...", // leave empty for public PKCE clients
+    		RedirectURL:  "https://app.example.com/oauth/callback",
+    		Scopes:       []string{"service.read", "bucket.read"},
+    		Endpoint: oauth2.Endpoint{
+    			AuthURL:   issuer + "/oauth/authorize",
+    			TokenURL:  issuer + "/oauth/token",
+    			AuthStyle: oauth2.AuthStyleInParams,
+    		},
+    	}
+
+    	// 1. Start the authorization flow with PKCE S256 and redirect the browser to authURL.
+    	verifier := oauth2.GenerateVerifier()
+    	authURL := cfg.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
+    	_ = authURL
+
+    	// 2. Verify `state` on callback, then exchange the authorization code.
+    	token, err := cfg.Exchange(ctx, code, oauth2.VerifierOption(verifier))
+    	if err != nil {
+    		return err
+    	}
+
+    	// 3. Refresh expired tokens automatically via TokenSource.
+    	refreshed, err := cfg.TokenSource(ctx, token).Token()
+    	if err != nil {
+    		return err
+    	}
+
+    	// 4. Revoke a token when signing out (RFC 7009).
+    	form := url.Values{
+    		"token":         {refreshed.AccessToken},
+    		"client_id":     {cfg.ClientID},
+    		"client_secret": {cfg.ClientSecret}, // omit for public PKCE clients
+    	}
+    	req, err := http.NewRequestWithContext(ctx, http.MethodPost, issuer+"/oauth/revoke", strings.NewReader(form.Encode()))
+    	if err != nil {
+    		return err
+    	}
+    	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+    	resp, err := http.DefaultClient.Do(req)
+    	if err != nil {
+    		return err
+    	}
+    	defer resp.Body.Close()
+    	return nil
+    }
+    ```
+  </Tab>
 </Tabs>
 
-## Endpoints
+Store `state` and `codeVerifier` in the user's session between step 1 and step 2. Fused validates PKCE S256 on every code exchange, so losing `codeVerifier` causes `exchangeCode` to fail.
 
-All paths are relative to `issuer` (your Fused deployment's public URL):
+## CLI and script management access
 
-| Operation | URL |
-| --- | --- |
-| Discovery | `{issuer}/.well-known/oauth-authorization-server` |
-| Authorize | `{issuer}/oauth/authorize` |
-| Token (code + refresh) | `{issuer}/oauth/token` |
-| Revoke | `{issuer}/oauth/revoke` |
+For terminal workflows and CI pipelines targeting Fused's management APIs, you do not need an OAuth client:
+
+```bash
+# Interactive browser sign-in for your local workstation
+fused-cli --engine-url https://engine.example.com login
+fused-cli whoami
+
+# Personal API key for automation or headless scripts
+fused-cli workspace user credential issue <user-email> --name ci-deploy
+```
+
+Pass personal API keys with `--key` or `FUSED_API_KEY`.
+
+## Engine OAuth endpoints
+
+All routes resolve relative to `issuer` (`engine.public_url`):
+
+<ExpandableTable preview={3}>
+
+| Operation | Method & route |
+|---|---|
+| Metadata discovery (RFC 8414) | `GET {issuer}/.well-known/oauth-authorization-server` |
+| Dynamic ephemeral client registration | `POST {issuer}/oauth/register` |
+| Authorize (browser consent) | `GET {issuer}/oauth/authorize` |
+| Token (authorization code & refresh) | `POST {issuer}/oauth/token` |
+| Revoke token (RFC 7009) | `POST {issuer}/oauth/revoke` |
+| List user's connected apps | `GET {issuer}/oauth/connected-apps` |
+| Revoke a connected app grant | `DELETE {issuer}/oauth/connected-apps/{client_id}` |
+
+</ExpandableTable>

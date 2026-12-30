@@ -1,108 +1,103 @@
 ---
-title: "Manage versions and deprecation"
-description: "Run several versions of a service at once, and retire one without breaking what already shipped."
+title: "Manage service versions and lifecycle"
+sidebarTitle: "Manage versions"
+description: "Run multiple service versions side by side, pin targets in Execution Grants, deprecate safely, and inspect Registry lifecycle."
 ---
 
-Providers change their APIs on their schedule. Version management is how you absorb that on yours — running old and new side by side, warning consumers before anything moves, and removing a version only once nothing depends on it.
+Providers evolve their APIs on their own schedule. Fused lets your workspace run multiple immutable versions of a service side by side while Execution Grants control whether callers follow a promoted major (`acme-billing@1`) or pin an exact version (`acme-billing@1.0.0`).
 
-## Run more than one version
+## Enable multiple versions side by side
 
-A service holds a list of enabled versions. Add one and the old one keeps working.
-
-```text
-fused-cli service version <add|remove|deprecate> <service-slug> <version>
-```
-
-Only the last two are yours — the service slug and the provider's version string.
+Add a new version without disrupting callers still pinned to an earlier release:
 
 ```bash
-fused-cli service version add stripe 2024-06-20
+fused-cli service version add stripe 2026-08-01
 fused-cli service version list stripe
-fused-cli workspace plan
-fused-cli workspace apply
+fused-cli service plan stripe
+fused-cli service apply stripe
 ```
 
-In `workspace.yaml`, `versions` is a list of objects, one per enabled version — not a list of version strings:
+In `fused/services/stripe.ts`, `versions` accepts concise version strings or version objects so per-version `public`, `executionPolicy`, and `connectionProfiles` stay attached to their exact release:
 
-```yaml
-services:
-  stripe:
-    versions:
-      - version: "2024-04-10"
-      - version: "2024-06-20"
+```typescript fused/services/stripe.ts
+import { service } from "@fused/services";
+
+export default service("stripe", {
+  versions: [
+    "2026-04-10",
+    {
+      version: "2026-08-01",
+      executionPolicy: {
+        timeoutMs: 30000,
+      },
+    },
+  ],
+});
 ```
 
-Anything scoped to a version — visibility, execution policy, connection profiles — nests inside that version's entry. Flat version strings fail to parse, which is deliberate: it stops a policy from drifting away from the version it belongs to.
+## Pin versions on Execution Grants
 
-## Announce a deprecation
+Execution Grants resolve operations from the enabled workspace version and support explicit per-target `versionPins` (both in `fused/grants/*.ts` and via `fused-cli grant create --version-pin <target>=<version>`):
 
-A deprecation is advisory. It records intent — a date and a reason — while the service stays fully active, so existing SDK and MCP configs keep working while their owners migrate.
+- **Major track (`"acme-billing": "1"`):** Follows the promoted `1.x` version of `acme-billing`.
+- **Exact immutable pin (`"acme-billing": "1.0.0"`):** Stays locked to `1.0.0` until you explicitly update and apply the Grant.
 
-```bash
-fused-cli service deprecate stripe \
-  --at 2026-12-01 \
-  --reason "Provider retires this version"
+When deriving narrowed tokens via `POST /v1/tokens/exchange` or `fused.tokens.createSubstitute(...)`, callers may tighten a major pin to a specific minor/patch version, but can never loosen an exact pin.
 
-fused-cli service version deprecate stripe 2024-04-10 \
-  --at 2026-12-01 \
-  --reason "Superseded by 2024-06-20"
-```
+## Inspect operations before upgrading
 
-<Note>
-  Nothing is cut off on the date you set. There is no automatic date-triggered removal. Treat `--at` as the date you intend to run the delete, once you have confirmed nothing still depends on it.
-</Note>
-
-## Remove it for real
-
-Removal is a separate, deliberate step.
-
-```bash
-fused-cli service version remove stripe 2024-04-10
-fused-cli service remove stripe
-```
-
-If any SDK or MCP config in the same Registry account still references what you are removing, the plan comes back with a blocker instead of quietly breaking those configs. `--force` accepts that and removes it anyway — and writes a `workspace_service_removed` or `workspace_version_removed` notification recording that you made the call.
-
-## Flags
-
-### `service deprecate` / `service version deprecate`
-
-| Flag | What it does | Example |
-|---|---|---|
-| `--at` | Effective date, `YYYY-MM-DD` | `fused-cli service deprecate stripe --at 2026-12-01` |
-| `--reason` | Why, for the people who will read the notification | `fused-cli service deprecate stripe --at 2026-12-01 --reason "Provider EOL"` |
-
-### `service remove` / `service version remove`
-
-| Flag | What it does | Example |
-|---|---|---|
-| `--force` | Removes it despite SDK or MCP configs that still reference it | `fused-cli service version remove stripe 2024-04-10 --force` |
-
-### `service operation list`
-
-| Flag | What it does | Example |
-|---|---|---|
-| `--search` | Searches operations server-side | `fused-cli service operation list stripe --search refund` |
-| `--version` | Pins the lookup to one enabled version | `fused-cli service operation list stripe --version 2024-06-20` |
-| `--limit` | Rows to read | `fused-cli service operation list stripe --search refund --limit 50` |
-| `--offset` | Rows to skip | `fused-cli service operation list stripe --search refund --offset 50` |
-
-## Check what a version actually offers
-
-Before you point an app at a new version, confirm the operations you depend on still exist under it.
-
-```text
-fused-cli service operation show --registry <service-slug> <operation-name>
-```
+Confirm every operation and schema you depend on exists in the target version before moving Grants:
 
 ```bash
 fused-cli service version list --registry stripe
-fused-cli service operation list stripe --version 2024-06-20 --search refund
-fused-cli service operation show --registry stripe createRefund --version 2024-06-20
+fused-cli service operation list stripe --version 2026-08-01 --search refund
+fused-cli service operation show --registry stripe createRefund \
+  --version 2026-08-01 \
+  --include-request \
+  --include-responses
 ```
 
-Request and response contracts are opt-in on `service operation show --registry` — add `--include-request` or `--include-responses` — so a large schema does not arrive unless you asked for it.
+`service operation list` defaults to enabled workspace versions; pass `--registry` to inspect catalog versions not yet enabled in your workspace.
 
-<Card title="Ship a new SDK version" icon="rocket" href="/app/ship-a-new-version">
-  Once a new service version is enabled, publish an SDK version that uses it.
+## Deprecate and remove workspace versions
+
+Advisory deprecation records a sunset date and reason while keeping traffic working:
+
+```bash
+fused-cli service deprecate stripe \
+  --at 2027-01-01 \
+  --reason "Provider retires older API line"
+
+fused-cli service version deprecate stripe 2026-04-10 \
+  --at 2027-01-01 \
+  --reason "Superseded by 2026-08-01"
+```
+
+Deprecation never auto-deletes a version on the `--at` date. Once callers have migrated, remove the version explicitly:
+
+```bash
+fused-cli service version remove stripe 2026-04-10
+fused-cli service remove stripe
+```
+
+If an active Execution Grant or Fused App still references the service or version, planning returns a removal blocker. Passing `--force` overrides the blocker and emits a `workspace_service_removed` or `workspace_version_removed` audit [notification](/notifications).
+
+## Delete or schedule deletion in the Registry (service owners)
+
+`service remove` only removes a service from your local workspace. For services you **own** in the Registry, deletion affects every version and downstream consumer:
+
+```bash
+# Inspect current Registry lifecycle state
+fused-cli service registry lifecycle acme-billing --json
+
+# Schedule a deprecation and deletion deadline (repeatable to update, or cancel before deadline)
+fused-cli service registry deprecate acme-billing --delete-at 2027-06-01T00:00:00Z --yes
+fused-cli service registry cancel-deletion acme-billing
+
+# Immediate Registry deletion (requires ownership + service.manage)
+fused-cli service registry delete acme-billing --yes
+```
+
+<Card title="Review Execution Grant pins" icon="shield-halved" href="/app/issue-tokens">
+  Update `versionPins` on your Execution Grants and run `fused-cli grant sync <name>` to refresh local SDK types.
 </Card>

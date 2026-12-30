@@ -1,118 +1,140 @@
 ---
-title: "Unified Apps"
-description: "Write an action once. Host it in Fused and call it from your product or agent."
+title: "Fused Apps"
+sidebarTitle: "Overview"
+description: "Author reusable TypeScript functions composing your services in Engine's QuickJS WASM sandbox with AST-verified privilege attenuation."
 ---
 
-A Unified App is a reusable action that runs on Fused. It combines your logic with calls to one or more services, giving your product or agent one action to call.
+A **Fused App** (`fused/apps/<name>.ts`) is a reusable TypeScript module that composes your services into guarded workflow functions (`useFunction`). Apps run inside Engine's embedded **QuickJS WebAssembly** sandbox and are invoked through the exact same `POST /v1/execute` and `POST /mcp` runtime surfaces as native service operations.
 
-For example, an **onboard customer** action could create a customer in your CRM, send a welcome email, and return the new customer's ID.
+Use a Fused App when you want to:
 
-Use it to keep a workflow in one place and reuse it across your products and agents. You define its inputs, steps, and result in TypeScript. Fused hosts the action and supplies credentials for the service operations you allow it to use.
+- **Guard a sensitive write** — for example, `billing-ops:refundInvoice` verifies an invoice is not already void and calculates the exact refundable amount before calling `acme-billing:createRefund`.
+- **Attenuate privilege** — callers granted `billing-ops:refundInvoice` on an Execution Grant can **never** call raw `acme-billing:createRefund` directly; internal `fused.call(...)` operations stay strictly private to the compiled manifest.
+- **Compose across services** — combine calls to `jira:getIssue` and `slack:postMessage` into a single `support-ops:escalate` function.
+- **Deploy once, run in any environment** — because Apps keep environment buckets and credentials out of app code, one deployed version serves `staging`, `prod`, or per-tenant buckets solely based on the caller's Execution Grant.
 
-## Create your first app
+<Note>
+  You do **not** need a Fused App to expose native service operations. Grant `<service>:<operation>` directly on an [Execution Grant](/app/issue-tokens) without writing pass-through wrappers.
+</Note>
 
-Start with a [configured CLI](/quickstart#sign-in) and [your service credentials in the `default` bucket](/bucket/store-credentials). You need access to create apps and use that bucket.
+## Create and deploy your first Fused App
+
+Start with a [configured CLI](/quickstart#1-install-and-sign-in) and enabled services with credentials stored in a [Bucket](/bucket/store-credentials).
 
 <Steps>
-  <Step title="Start with a prompt or code">
-    To have Fused draft the files, run this in an interactive terminal:
-
+  <Step title="Scaffold the TypeScript module">
     ```bash
-    fused-cli describe --name customer-app --bucket default \
-      "Use my CRM to create a customer. Accept name and email as strings. Return customerId as a string."
+    fused-cli app init billing-ops \
+      --version 1.0.0 \
+      --owner-team team-billing \
+      --description "Verify an invoice and issue a full refund."
     ```
+    This creates `fused/apps/billing-ops.ts` (`--owner-team <team-slug>` is optional and requires owning-team approval on Grants). Edit it to compose your workflow using `app`, `useFunction`, and the injected `fused.call(...)` host bridge:
 
-    Fused finds the service and operation, then drafts one TypeScript file for you. Review its proposal and confirm to deploy.
-
-    To write the app yourself, save this as `.fused/unified_app/customer-app.ts`:
-
-    ```typescript TypeScript
+    ```typescript fused/apps/billing-ops.ts
     import * as z from "zod/mini";
-    import { buildUnifiedApp } from "@fused/unified-app";
-    import { services } from "@fused/operations";
+    import { app, useFunction } from "@fused/unified-app";
 
-    export const fusedConfig = {
-      "name": "customer-app",
-      "version": "1.0.0",
-      "bucket": "default",
-      "services": {
-        "@your-provider/crm": {
-          "version": "2026-01-01",
-          "operations": ["createCustomer"]
-        }
-      }
-    };
+    // Reusable Fused App composing billing service calls, optionally owned by a workspace team.
+    export default app("billing-ops", { version: "1.0.0", ownerTeam: "team-billing" }, () => {
+      // Verify an invoice is refundable before calling the private createRefund operation.
+      const refundInvoice = useFunction({
+        description: "Verify an invoice exists and issue a full refund for its exact amount.",
+        input: z.object({
+          invoiceId: z.string(),
+          reason: z.string(),
+        }),
+        output: z.object({
+          invoiceId: z.string(),
+          customerEmail: z.string(),
+          refundId: z.string(),
+          status: z.string(),
+        }),
+        idempotency: "required",
+        async execute({ invoiceId, reason }, { fused }) {
+          const invoice = await fused.call("acme-billing:getInvoice", { invoiceId });
 
-    export default buildUnifiedApp({
-      input: z.object({ name: z.string(), email: z.string() }),
-      output: z.object({ customerId: z.string() }),
-      // Expose one customer-creation action through the selected provider operation.
-      async execute({ input }) {
-        const customer = await services["@your-provider/crm"].createCustomer({
-          name: input.name,
-          email: input.email,
-        });
-        return { customerId: customer.id };
-      },
+          // Reject voided invoices before triggering the provider write.
+          if (invoice.status === "void") {
+            throw new Error(`Invoice ${invoice.id} is void and cannot be refunded.`);
+          }
+
+          const receipt = await fused.call("acme-billing:createRefund", {
+            invoiceId: invoice.id,
+            body: { reason, amountCents: invoice.amountCents },
+          });
+
+          return {
+            invoiceId: invoice.id,
+            customerEmail: invoice.customerEmail,
+            refundId: receipt.refundId,
+            status: receipt.status,
+          };
+        },
+      });
+
+      return { refundInvoice };
     });
     ```
-
-    This example assumes a CRM operation that accepts `name` and `email` and returns `id`. Replace `@your-provider/crm`, the service version, and operation with the [exact values in your workspace](/workspace/enable-a-service). Use the same service reference in the metadata and call.
   </Step>
-  <Step title="Deploy your app">
-    If you wrote the file yourself, review the plan and apply it:
+  <Step title="Plan and apply">
+    `app plan` sends the source to Engine, compiles TypeScript, runs static AST analysis to infer exact per-function internal operation grants, validates schemas, and saves a hash-bound receipt:
 
     ```bash
-    fused-cli app plan -f .fused/unified_app/customer-app.ts
-    fused-cli app apply -f .fused/unified_app/customer-app.ts
+    fused-cli app plan -f fused/apps/billing-ops.ts
+    fused-cli app apply -f fused/apps/billing-ops.ts
     ```
 
-    If you already confirmed deployment through `describe`, continue to the call below.
-
-    Save the returned **app family ID** (`app_family_id`) and **execution token**. The token is shown once. Deployment does not create a customer; calling the app does.
+    `app apply` commits the immutable version (`billing-ops@1.0.0`) and prints its `App ID`, `Version ID`, and Engine's single execution URL (`<engine-url>/v1/execute`).
   </Step>
-  <Step title="Call your app">
-    Set `FUSED_ENGINE_URL` to your Engine's HTTP address. Use the app family ID and execution token from deployment for `FUSED_APP_FAMILY_ID` and `FUSED_APP_TOKEN`.
+  <Step title="Grant callers access via an Execution Grant">
+    Authorize callers to run `billing-ops:refundInvoice` against a target bucket without granting raw `acme-billing:createRefund`:
 
     ```bash
-    curl -X POST "$FUSED_ENGINE_URL/v1/apps/$FUSED_APP_FAMILY_ID/executions" \
-      -H "Authorization: Bearer $FUSED_APP_TOKEN" \
-      -H 'Content-Type: application/json' \
-      -d '{"operation":"execute","input":{"name":"Jane","email":"jane@example.com"}}'
+    fused-cli grant create billing-agent \
+      --bucket billing-prod \
+      --allow billing-ops:refundInvoice \
+      --transport runtime \
+      --transport mcp \
+      --allow-developer-mint
     ```
 
-    A successful response includes:
+    If `ownerTeam: "team-billing"` was declared on the App (or on an underlying service), a member of `team-billing` approves the Grant via `fused-cli grant approve billing-agent --app billing-ops` or at `/integrations/grants`.
+  </Step>
+  <Step title="Call the capability">
+    Invoke `billing-ops:refundInvoice` through `@fused/runtime`, `fused-runtime`, `fused-go`, `POST /v1/execute`, or `POST /mcp`:
 
-    ```json
-    {
-      "status": "succeeded",
-      "output": { "customerId": "cus_123" }
-    }
+    ```bash
+    export FUSED_TOKEN="$(fused-cli grant mint billing-agent)"
+
+    curl -X POST "$FUSED_ENGINE_URL/v1/execute" \
+      -H "Authorization: Bearer $FUSED_TOKEN" \
+      -H "Content-Type: application/json" \
+      -H "Idempotency-Key: $(uuidgen)" \
+      -d '{"operation":"billing-ops:refundInvoice","input":{"invoiceId":"inv_123","reason":"duplicate_charge"}}'
     ```
-
-    `output` is what your function returns. If the response is still queued or running, [retrieve the result](/app/unified-apps/results-and-debugging#read-a-result).
   </Step>
 </Steps>
 
 ## Keep building
 
 <CardGroup cols={2}>
-  <Card title="Write the code yourself" icon="code" href="/app/unified-apps/write-code">
-    Define the action and selected operations in one TypeScript file.
+  <Card title="Write app functions" icon="code" href="/app/unified-apps/write-code">
+    Author `useFunction`, `fused.call(...)`, `usePii(...)` taint protection, and Zod schemas.
   </Card>
-  <Card title="Update or roll back" icon="code-branch" href="/app/unified-apps/versions">
-    Deploy a change or switch traffic to a previous version.
+  <Card title="Versions & deactivation" icon="code-branch" href="/app/unified-apps/versions">
+    Ship immutable SemVer releases, pin versions in Grants, and deactivate retired versions.
   </Card>
-  <Card title="Call from an SDK or MCP" icon="plug" href="/app/unified-apps/use-from-apps">
-    Reuse the same action in another app or agent.
+  <Card title="Call from SDKs, /mcp, or apps" icon="plug" href="/app/unified-apps/use-from-apps">
+    Invoke Fused Apps uniformly across Runtime SDKs, single `/mcp`, and nested functions.
   </Card>
-  <Card title="Read results and debug" icon="magnifying-glass" href="/app/unified-apps/results-and-debugging">
-    Retrieve pending results and inspect failed requests.
+  <Card title="Decoupled triggers & schedules" icon="clock" href="/app/unified-apps/schedules">
+    Attach bucket webhooks and cron schedules to Fused Apps via `/v1/triggers`.
   </Card>
-  <Card title="Run on a schedule" icon="clock" href="/app/unified-apps/schedules">
-    Run the app once at a set time, or on a recurring cron schedule.
+  <Card title="Idempotency & recovery" icon="rotate" href="/app/unified-apps/recovery">
+    Enforce idempotency keys, inspect receipts, and rerun failed executions safely.
   </Card>
-  <Card title="Save progress and recover" icon="rotate" href="/app/unified-apps/recovery">
-    Save progress with snapshots so a retry continues where it stopped.
+  <Card title="Results & debugging" icon="magnifying-glass" href="/app/unified-apps/results-and-debugging">
+    Read `ExecutionReceipt` envelopes, poll async runs, and inspect permission-gated diagnostics.
   </Card>
 </CardGroup>
