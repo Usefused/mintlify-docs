@@ -51,16 +51,17 @@ fused-cli grant provider test eks-prod
 
 </ExpandableTable>
 
-Inspect or remove providers with `fused-cli grant provider list`, `get <name>`, and `delete <name>`.
+Inspect or remove providers with `fused-cli grant provider list`, `show <name>`, and `delete <name>`.
 
-## 2. Declare or create an Execution Grant
-
-### Declarative TypeScript (recommended for GitOps)
+## 2. Declare an Execution Grant
 
 Scaffold a declarative Grant at `fused/grants/<name>.ts` with `fused-cli grant init <name>`:
 
 ```bash
-fused-cli grant init billing-workload
+fused-cli grant init billing-workload \
+  --bucket billing-prod \
+  --allow acme-billing:getInvoice,acme-billing:listInvoices,billing-ops:refundInvoice \
+  --owner-team team-billing
 ```
 
 Edit `fused/grants/billing-workload.ts` using `grant` and `trust` exported by `@fused/runtime`:
@@ -106,39 +107,14 @@ export default grant("billing-workload", {
 });
 ```
 
-Validate, plan, and apply Grants with the declarative `fused-cli grant` workflow (or top-level `fused-cli validate|plan|apply`):
+Validate, plan, apply, and inspect Grants with `fused-cli grant`:
 
 ```bash
-fused-cli grant validate -f fused/grants/billing-workload.ts
-fused-cli grant plan -f fused/grants/billing-workload.ts
-fused-cli grant apply -f fused/grants/billing-workload.ts
-```
-
-### Imperative CLI & export
-
-You can also create Grants imperatively with `fused-cli grant create`, attach OIDC trust bindings, or export an existing Engine Grant back into GitOps TypeScript (`--format ts`) or reproducible shell commands (`--format cli`):
-
-```bash
-fused-cli grant create billing-workload \
-  --bucket billing-prod \
-  --allow acme-billing:getInvoice \
-  --allow billing-ops:refundInvoice \
-  --transport runtime \
-  --transport mcp \
-  --default-ttl 10m \
-  --max-ttl 15m \
-  --owner-team team-billing \
-  --allow-developer-mint \
-  --can-delegate
-
-fused-cli grant bind-oidc billing-workload \
-  --name prod-k8s-worker \
-  --provider eks-prod \
-  --claim-rules-json '[{"path":["kubernetes.io","namespace"],"op":"eq","value":"billing"},{"path":["kubernetes.io","serviceaccount","name"],"op":"eq","value":"billing-worker"}]'
-
-fused-cli grant export billing-workload --format ts --out fused/grants/billing-workload.ts
+fused-cli grant validate billing-workload
+fused-cli grant plan billing-workload
+fused-cli grant apply billing-workload
 fused-cli grant list
-fused-cli grant get billing-workload
+fused-cli grant show billing-workload
 ```
 
 Engine enforces **anti-confused-deputy claim rules** fail-closed at write time: regex operators do not exist (only `eq`, `in`, `contains`, `prefix`, `exists`), GitHub Actions requires immutable `repository_owner_id` or `repository_id`, Kubernetes requires both namespace and ServiceAccount, and GCP requires `sub` or verified `email`.
@@ -149,7 +125,7 @@ Whenever an Execution Grant includes operations from a Service or Fused App decl
 
 ```bash
 # Inspect pending approval gates and staged widening requests
-fused-cli grant approvals billing-workload
+fused-cli grant show billing-workload --approvals
 
 # Approve or reject as a member of the owning team
 fused-cli grant approve billing-workload --service acme-billing --reason "Reviewed prod billing scope"
@@ -157,7 +133,7 @@ fused-cli grant approve billing-workload --app billing-ops --reason "Approved re
 fused-cli grant reject billing-workload --service acme-billing --reason "Overbroad scope"
 
 # Withdraw approval immediately (bumps grant_rev and kills all live JWTs and /mcp sessions)
-fused-cli grant revoke-approval billing-workload --service acme-billing --reason "Incident freeze"
+fused-cli grant revoke billing-workload --approval --service acme-billing --reason "Incident freeze"
 ```
 
 Team reviewers can perform the exact same inspection, approval, rejection, and revocation in the Engine dashboard at **`/integrations/grants`**.
@@ -211,12 +187,12 @@ In local development only, Runtime SDKs can wrap this automatically with `cliDev
 
 ### Break-glass static tokens (`--static`)
 
-Static tokens (`fused-tok-...`) are **disabled by default** (`allowStaticTokens: false`). Only when a legacy non-OIDC caller truly cannot present OIDC assertions should you enable `--allow-static-tokens` on a Grant and issue an explicit break-glass token:
+Static tokens (`fused-tok-...`) are **disabled by default** (`allowStaticTokens: false`). Only when a legacy non-OIDC caller truly cannot present OIDC assertions should you set `allowStaticTokens: true` on a Grant (`fused-cli grant init --allow-static-tokens`) and issue an explicit break-glass token:
 
 ```bash
 fused-cli grant mint billing-workload --static --name legacy-cron --expires-in 24h
-fused-cli grant tokens billing-workload
-fused-cli grant revoke-token <token-id>
+fused-cli grant show billing-workload --tokens
+fused-cli grant revoke --token <token-id>
 ```
 
 ## 5. Depth-1 substitute tokens (SDK-only)
@@ -247,13 +223,13 @@ Non-negotiable invariants enforced by Engine:
 | Scope | Mechanism | Effect |
 |---|---|---|
 | **Kill entire Grant** | `fused-cli grant revoke <grant>` | Bumps `grant_rev`, evicts local caches, broadcasts over NATS JetStream, and terminates all minted JWTs, static tokens, `/mcp` sessions, and SSE streams immediately |
-| **Withdraw one team's approval** | `fused-cli grant revoke-approval <grant> --service ...` | Bumps `grant_rev` and cuts off live sessions immediately across all replicas |
+| **Withdraw one team's approval** | `fused-cli grant revoke <grant> --approval --service ...` | Bumps `grant_rev` and cuts off live sessions immediately across all replicas |
 | **Self-revoke one minted JWT** | `POST /v1/tokens/revoke` with `Authorization: Bearer <minted-jwt>` | Persists `jti` revocation (`fused_revoked_tokens`) and evicts caches/sessions synchronously before returning `200` (ideal on graceful pod shutdown) |
-| **Revoke one static token** | `fused-cli grant revoke-token <token-id>` | Kills that static token and all depth-1 substitute tokens derived from it |
+| **Revoke one static token** | `fused-cli grant revoke --token <token-id>` | Kills that static token and all depth-1 substitute tokens derived from it |
 
 <CardGroup cols={2}>
   <Card title="Runtime SDKs & local type sync" icon="cube" href="/app/runtime-sdks">
-    Install `@fused/runtime`, `fused-runtime`, or `fused-go` and sync types from your Grant with `fused-cli sync --grant`.
+    Download `@fused/runtime`, `fused-runtime`, or `fused-go` and sync types from your Grant with `fused-cli grant sync <name>`.
   </Card>
   <Card title="Single /mcp endpoint" icon="robot" href="/mcp/deploy-a-server">
     Authenticate AI agents at `POST /mcp` using minted JWTs or depth-1 substitute tokens.
