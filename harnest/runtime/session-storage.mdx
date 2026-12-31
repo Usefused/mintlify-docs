@@ -1,119 +1,234 @@
 ---
-icon: "database"
-title: "Sessions and application storage"
+title: "Sessions"
 sidebarTitle: "Sessions"
-description: "Persist committed conversation history and session-scoped application data without mixing them with checkpoints."
+description: "Continue conversations and store application state for each one."
 ---
 
-The session store owns committed multi-turn conversation history and JSON-safe application state. It does not own an active framework run; [checkpoints](/harnest/runtime/checkpoints) handle that separately.
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-Register exactly one `@lifecycle.storage.sessions` factory across the application and its extensions. See [shared provider setup](/harnest/runtime/checkpoints-and-storage#reuse-a-backend-without-merging-roles).
+A session identifies a conversation and stores both its transcript and per-conversation JSON state (such as the order a user is viewing). Pass `sessionId` on subsequent turns to continue the same conversation, or follow the [storage walkthrough](/harnest/runtime/checkpoints-and-storage#keep-a-preference-across-conversations) to compare session state with cross-conversation memory.
 
-Deleting a session revokes unanswered client calls, standalone durable tools and signals, and clears its checkpoints, waits and replay history. Combined stores also remove A2A tasks.
+---
 
-Committed session state survives an ADK ↔ LangGraph switch when both compiled applications use compatible session storage. Active framework checkpoints do not move with it.
+## Use them from your app
+
+Start a session automatically on your first `POST /responses` call, reuse its returned `sessionId` on later turns, and patch public session state from your app when needed:
+
+```bash title="Start, continue, and patch a session"
+# 1. Start a conversation (returns a generated sessionId):
+curl -fsS http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Hi, I need help with order A-100."}'
+
+# 2. Continue the same conversation using that sessionId:
+curl -fsS http://127.0.0.1:1907/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"sessionId":"SESSION_ID","input":"Can you check its status?"}'
+
+# 3. Update public session state directly from your app:
+curl -fsS -X PATCH http://127.0.0.1:1907/sessions/SESSION_ID \
+  -H 'Content-Type: application/json' \
+  -d '{"stateDelta":{"activeOrder":"A-100"}}'
+```
+
+<ExpandableTable title="Session HTTP endpoints" preview={3}>
+
+| Request | What it does |
+| --- | --- |
+| `POST /responses` without `sessionId` | Starts a conversation and returns its session ID. |
+| `POST /responses` with `sessionId` | Continues that conversation. |
+| `POST /sessions` | Creates a session explicitly, with optional initial `state`, expiry, and visibility. |
+| `GET /sessions` | Lists the caller's visible sessions. |
+| `GET /sessions/{id}` | Reads one session's metadata and public `state`. |
+| `GET /sessions/{id}/messages` | Reads the stored transcript. |
+| `PATCH /sessions/{id}` | Updates public state from the request's `stateDelta` object. |
+| `DELETE /sessions/{id}` | Removes the session and its journal and cleans up owned uploads and private schedules. |
+
+</ExpandableTable>
+
+Harnest checks session ownership using the authenticated user ID. Without per-user authentication, callers can share the same principal. [HTTP API](/harnest/reference/http-api#core-routes) · [Authentication](/harnest/runtime/authentication-and-credentials)
+
+---
 
 ## Store session-scoped data
 
-Use [`context.session`](/harnest/reference/api/context#sessioncontext) for values that should persist with a session without entering prompts or model-visible history:
+Tools can read and write public JSON values (exposed in the HTTP session object's `state` field) or server-private values (omitted from native session endpoints). Return selected values from a tool whenever the model needs to see them:
 
-```python lib/exports.py
-from harnest import context
+<CodeGroup dropdown>
 
-async def remember_export(export_id: str):
-    """Save the latest export for the active user session."""
+```go Go icon="golang" expandable
+// Public state (visible in GET /sessions/{id} and AG-UI STATE_DELTA):
+var orderID string
+found, err := ctx.Session().Get("activeOrder", &orderID)            // read single key into out
+err         = ctx.Session().Set("activeOrder", "A-100")             // write single key
+err         = ctx.Session().Update(map[string]any{"step": 2})       // merge multiple keys
+err         = ctx.Session().Delete("draft")                         // remove key
 
-    exports = context.session.namespace("exports")
-    await exports.set("latest", {"id": export_id, "status": "queued"})
-
-async def latest_export():
-    """Read the latest export from the active user session."""
-
-    return await context.session.namespace("exports").get("latest")
+// Server-private state (omitted from HTTP session responses):
+var decision string
+found, err  = ctx.Session().GetServer("reviewDecision", &decision)  // read server-only key
+err         = ctx.Session().SetServer("reviewDecision", "approved") // write server-only key
+err         = ctx.Session().DeleteServer("reviewDecision")          // remove server-only key
 ```
 
-Use [SessionContext](/harnest/reference/api/context#sessioncontext) to read, replace, update, delete, or namespace session values. See the [session operation reference](/harnest/reference/api/context#session-operations) for return values and lease behavior.
+```python Python icon="python" expandable
+# Public state (visible in GET /sessions/{id} and AG-UI STATE_DELTA):
+order_id = await ctx.state.get("activeOrder")                 # read single key (or None)
+await ctx.state.set("activeOrder", "A-100")                   # write single key
+await ctx.state.update({"step": 2})                           # merge multiple keys
+await ctx.state.delete("draft")                               # remove key
 
-Session writes are scoped to the authenticated user and session. They emit payload-free OTEL audit events.
-
-## Isolate long-lived PostgreSQL leases
-
-Each active invocation holds a PostgreSQL connection for its session lock. Use `lease_pool_options=` to keep long-lived leases from exhausting the primary pool:
-
-```python lib/state.py
-import os
-
-from harnest.store import PostgresStore
-
-state = PostgresStore(
-    os.environ["DATABASE_URL"],
-    pool_options={"min_size": 2, "max_size": 20},
-    lease_pool_options={"min_size": 2, "max_size": 20},
-)
+# Server-private state (omitted from HTTP session responses):
+entry = await ctx.state.server_get("reviewDecision")          # returns {"found": bool, "value": ...}
+decision = entry["value"] if entry.get("found") else None     # unwrap value only when key exists
+await ctx.state.server_set("reviewDecision", "approved")      # write server-only key
+await ctx.state.server_delete("reviewDecision")               # remove server-only key
 ```
 
-| Pool | Operations |
-|---|---|
-| Primary | Session lookup, checkpoints, continuations, and other short store operations |
-| Lease | Session advisory locks plus framework-state and `context.session` writes during those leases |
+```ts TypeScript icon="js" expandable
+// Public state (visible in GET /sessions/{id} and AG-UI STATE_DELTA):
+const orderId = await ctx.state.get<string>("activeOrder");      // read single key (or undefined)
+await ctx.state.set("activeOrder", "A-100");                     // write single key
+await ctx.state.update({ step: 2 });                             // merge multiple keys
+await ctx.state.delete("draft");                                 // remove key
 
-Both pools connect to the same DSN and are owned by the store. Size the lease pool for the number of simultaneous session executions you want to admit. Size the primary pool for short-operation concurrency. Omitting `lease_pool_options` preserves one shared pool.
+// Server-private state (omitted from HTTP session responses):
+const entry = await ctx.state.serverGet<{ found: boolean; value?: string }>("reviewDecision");
+const decision = entry.found ? entry.value : undefined;       // unwrap value only when key exists
+await ctx.state.serverSet("reviewDecision", "approved");      // write server-only key
+await ctx.state.serverDelete("reviewDecision");               // remove server-only key
+```
 
-Harnest serializes framework-state and application-data writes within each lease because asyncpg allows only one active command per connection. Pool isolation separates workloads; it does not permit concurrent commands on one leased connection.
+</CodeGroup>
+
+Use server-private state for values such as an internal review decision. Public keys protected from client writes remain readable in public `state`: reserve exact keys with `harnest.Lifecycle.ProtectedStateKeys("owner")` in Go, `configure_app(runtime={"protected_state_keys": ["owner"]})` in Python, or `configureApp({ runtime: { protectedStateKeys: ["owner"] } })` in TypeScript—or reserve prefixes with `server.protectedStatePrefixes` in `config.yaml`. Harnest reserves the `_harnest` prefix.
+
+---
+
+## Set expiry and visibility per session
+
+Set `ttlSeconds` and `hidden` when creating a session. Use the `before_create_session` hook to set defaults from the caller's identity, or `before_list_sessions` to include hidden sessions in listings. A hidden session stays readable by its owner by ID. With built-in session storage, a positive TTL acts as an idle timeout and refreshes on a saved update. An expired session becomes unavailable through normal reads. [Session lifecycle hooks](/harnest/reference/lifecycle#canonical-lifecycle-phases)
+
+Deleting a conversation leaves separately scoped [long-term memories](/harnest/runtime/long-term-memory#delete-stored-memories) in place. [Choose a session backend](/harnest/runtime/checkpoints-and-storage#configure-persistent-storage)
+
+---
 
 ## Register a domain repository
 
-Custom storage is for business data that needs a typed repository. It is not a session store or framework checkpointer.
+Keep business records, such as orders or tickets, in your application's own store—or supply a custom session backend for multi-replica deployments. Register both custom `SessionStore` providers and named `CustomStore` repositories in `lifecycle/` using `harnest.Lifecycle` (Go) or `lifecycle` (Python and TypeScript):
 
-```python lifecycle/users.py
-import os
+<CodeGroup dropdown>
 
-from harnest import lifecycle
-from harnest.lib.users import UsersRepository
+```go lifecycle/stores.go icon="golang"
+// Package lifecycle registers custom session persistence and a named domain repository.
+package lifecycle
 
-@lifecycle.storage.custom("users")
-def users():
-    """Provide the application-owned users repository."""
+import (
+	"fmt"
+	"sync"
 
-    return UsersRepository(os.environ["DATABASE_URL"])
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers a custom SessionStore and a named "orders" CustomStore on the default registry.
+func init() {
+	var sessions sync.Map
+
+	harnest.Lifecycle.SessionStore(harnest.SessionStoreHooks{
+		Put: func(_ *harnest.Ctx, rec *harnest.SessionRecord) error {
+			sessions.Store(rec.ID, rec)
+			return nil
+		},
+		Get: func(_ *harnest.Ctx, sessionID string) (*harnest.SessionRecord, error) {
+			raw, ok := sessions.Load(sessionID)
+			// Return nil cleanly when no session record exists for sessionID.
+			if !ok {
+				return nil, nil
+			}
+			return raw.(*harnest.SessionRecord), nil
+		},
+		Delete: func(_ *harnest.Ctx, sessionID string) error {
+			sessions.Delete(sessionID)
+			return nil
+		},
+	})
+
+	harnest.Lifecycle.CustomStore("orders", func(_ *harnest.Ctx, req harnest.CustomStoreRequest) (any, error) {
+		// Dispatch supported repository methods and reject unknown names explicitly.
+		switch req.Method {
+		case "find":
+			return map[string]any{"order_id": req.Args["order_id"], "status": "shipped"}, nil
+		default:
+			return nil, fmt.Errorf("unknown orders method %q", req.Method)
+		}
+	})
+}
 ```
 
-```python lib/user_profiles.py
-from harnest import context
-from harnest.lib.users import UsersRepository
+```python lifecycle/stores.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
 
-async def current_profile():
-    """Load the current caller through the typed users repository."""
+_sessions: dict[str, dict] = {}
 
-    users = context.storage.resource("users", UsersRepository)
-    return await users.get(user_id=context.user_id)
+
+def _put_session(_ctx: UnitContext, req: dict) -> None:
+    """Persist a session record by ID."""
+    _sessions[req["session"]["id"]] = req["session"]
+
+
+def _get_session(_ctx: UnitContext, req: dict) -> dict | None:
+    """Fetch a stored session record by ID, or None if absent."""
+    return _sessions.get(req["session_id"])
+
+
+def _delete_session(_ctx: UnitContext, req: dict) -> None:
+    """Delete a stored session record by ID."""
+    _sessions.pop(req["session_id"], None)
+
+
+lifecycle.session_store(put=_put_session, get=_get_session, delete=_delete_session)
+
+
+def _find_order(_ctx: UnitContext, args: dict) -> dict:
+    """Look up an order record from your application database."""
+    return {"order_id": args.get("order_id"), "status": "shipped"}
+
+
+lifecycle.custom_store("orders", {"find": _find_order})
 ```
 
-A custom store must provide async `start()` and `close()` methods. Prefer domain methods over exposing a raw connection to agent code. Sessions and checkpoints never appear in [`context.storage`](/harnest/reference/api/context#storagecontext).
+```ts lifecycle/stores.ts icon="js"
+import { lifecycle, type SessionRecord } from "@harnest/sdk";
 
-## Register asset stores
+const sessions = new Map<string, SessionRecord>();
 
-Declare one or more named stores for session-owned media:
+lifecycle.sessionStore({
+  /** Persist a session record by ID. */
+  put(_ctx, { session }) {
+    sessions.set(session.id, session);
+  },
+  /** Fetch a stored session record by ID, or null if absent. */
+  get(_ctx, { session_id }) {
+    return sessions.get(session_id) ?? null;
+  },
+  /** Delete a stored session record by ID. */
+  delete(_ctx, { session_id }) {
+    sessions.delete(session_id);
+  },
+});
 
-```python lifecycle/assets.py
-from harnest import lifecycle
-from harnest.lib.assets import S3AssetStorage
-
-@lifecycle.storage.assets("default")
-def default_assets():
-    """Store user-provided media in the default bucket."""
-
-    return S3AssetStorage(...)
-
-@lifecycle.storage.assets("generated")
-def generated_assets():
-    """Store generated media in its own bucket."""
-
-    return S3AssetStorage(...)
+lifecycle.customStore("orders", {
+  /** Look up an order record from your application database. */
+  find(_ctx, args) {
+    return { order_id: args.order_id, status: "shipped" };
+  },
+});
 ```
 
-[`context.assets`](/harnest/reference/api/context#scopedassets) selects `default`; `context.assets("generated")` selects a named store. An [`AssetRef`](/harnest/reference/api/content#assetref) retains its store and optional domain label, so later reads cannot silently switch backends. See [Store and retrieve media](/harnest/build/models-and-libraries/store-and-retrieve-media).
+</CodeGroup>
 
-<Card title="Configure checkpoints separately" icon="clock-rotate-left" href="/harnest/runtime/checkpoints">
-  Add active-run persistence and recovery without exposing checkpoint state to agent code.
-</Card>
+Call named custom stores from any tool using `ctx.Storage("orders").Call("find", args, &out)` in Go or `await ctx.storage("orders").find(...)` in Python and TypeScript. For native Go interface adapters (including the prebuilt `sdk/go/stores/postgres` and `sdk/go/stores/redis` session adapters), Go also provides `harnest.RegisterSessionStore` and `harnest.RegisterCustomStore`.
+
+Apply your own authorization to domain queries using the trusted caller identity. Use an [application resource](/harnest/runtime/lifecycle/application-resources) to manage the connection or pool lifecycle. For a named key-value store instead, configure `spec.storage.custom` with a `memory` or `sqlite` backend. It exposes `get`, `put`, `search`, and `delete` under the configured name.
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for complete `SessionStore` and `CustomStore` hooks.

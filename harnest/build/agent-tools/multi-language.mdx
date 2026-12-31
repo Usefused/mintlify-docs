@@ -1,108 +1,141 @@
 ---
-title: "Write tools in Go, JavaScript or TypeScript"
-sidebarTitle: "Multi-language tools"
-description: "Add a tool to a managed agent, share schemas with Python and ship only the programs the agent uses."
-icon: "code"
-tag: "Beta"
+title: "Mix languages in one Harnest project"
+sidebarTitle: "Multi-language units"
+description: "Build and run Go, TypeScript, JavaScript, Python, and WASM tools in the same Harnest project."
 ---
 
-**Beta** · You can mix Go, JavaScript and TypeScript tools with [Python tools](/harnest/build/agent-tools/server-tools) in one managed agent. Keep your agent definition in Python. Harnest discovers each tool by filename, supplies the matching SDK and exposes its input schema to the model.
+One Harnest agent can combine tools written in Go, Python, TypeScript, JavaScript, and WebAssembly in the same `tools/` folder. Harnest discovers each file automatically, matches it to its runtime, and lets tools across languages call one another seamlessly.
 
-For another language or a team-specific build, use the [Harnest protocol](/harnest/build/unit-protocol) to register a program such as a Java JAR or native executable. You can supply a prebuilt file or configure a build in a pack.
+---
 
-## Add a tool
+## Mix tools in the same folder
 
-Choose **one** of these files in the root agent’s `tools/` directory. Each defines `quote_shipping`, which charges 500 pence per parcel. For an input of `{"parcels": 3}`, the result is `{"total_pence": 1500}`.
+Give each tool a unique `snake_case` filename stem under `tools/` (Harnest uses that stem as the registered tool name across runtimes). Prefix private helper files with `_` so Harnest skips them during discovery.
 
-<CodeGroup>
-```go tools/quote_shipping.go
+<CodeGroup dropdown>
+
+```go tools/find_order.go icon="golang"
 package tools
 
-import "github.com/usefused/harnest/sdk/go/unit"
+import "github.com/usefused/harnest/sdk/go/harnest"
 
-type QuoteShippingInput struct {
-    Parcels int `json:"parcels" minimum:"1" desc:"Number of parcels"`
+// FindOrderInput defines the order identifier accepted by FindOrder.
+type FindOrderInput struct {
+	OrderID string `json:"order_id" desc:"Exact order ID, for example A-100."`
 }
 
-// Quote shipping in pence for a shipment of one or more parcels.
-var QuoteShipping = unit.Tool(func(ctx *unit.Ctx, in QuoteShippingInput) (any, error) {
-    return map[string]int{"total_pence": 500 * in.Parcels}, nil
+// FindOrder exports a PascalCase variable matching the snake_case filename stem.
+// Its doc comment supplies the description shown to the model.
+var FindOrder = harnest.NewTool(func(_ *harnest.Ctx, in FindOrderInput) (any, error) {
+	return map[string]string{"id": in.OrderID, "status": "shipped"}, nil
 })
 ```
 
-```javascript tools/quote_shipping.js
-import { s, tool } from "@harnest/unit";
+```python tools/find_order.py icon="python"
+from harnest.sdk import tool
 
+
+@tool
+def find_order(order_id: str) -> dict[str, str]:
+    """Define a function matching the filename stem and type-annotate inputs."""
+    return {"id": order_id, "status": "shipped"}
+```
+
+```ts tools/find_order.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+// Default-export tool(...) from @harnest/sdk; works in both .ts and .js units.
 export default tool({
-  description: "Quote shipping in pence for a shipment of one or more parcels.",
-  input: { parcels: s.integer("Number of parcels").min(1) },
-  run(_ctx, input) {
-    return { total_pence: 500 * input.parcels };
+  description: "Look up an order by its identifier.",
+  input: { order_id: s.string("Exact order ID, for example A-100.") },
+  // Return the matching order status payload to the model.
+  async run(_ctx, { order_id }) {
+    return { id: order_id, status: "shipped" };
   },
 });
 ```
 
-```typescript tools/quote_shipping.ts
-import { s, tool } from "@harnest/unit";
-
-export default tool({
-  description: "Quote shipping in pence for a shipment of one or more parcels.",
-  input: { parcels: s.integer("Number of parcels").min(1) },
-  run(_ctx, input): { total_pence: number } {
-    return { total_pence: 500 * input.parcels };
-  },
-});
-```
 </CodeGroup>
 
-Use one lowercase snake_case filename per tool. In Go, match the package to the folder and export the corresponding PascalCase variable. The comment above the variable describes the tool. In JavaScript and TypeScript, default-export the tool definition. Keep names unique across languages within the folder, including Python files.
+For WebAssembly, compile a WASI Preview 1 module and place `<tool_name>.wasm` directly in `tools/` before compiling the agent. See [Write your first tool](/harnest/build/agent-tools#write-your-first-tool) for a full walkthrough.
 
-## Build and run
+---
 
-Install the build tools for the languages you use. From the agent folder, run the usual commands. You can omit `spec.units`.
+## Call another tool from a unit
+
+Any unit can invoke another registered tool by name—even when the caller and target run in different languages:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang"
+// Decode the target tool's JSON output into out and return any error.
+var order map[string]any
+err := ctx.CallTool("find_order", map[string]any{"order_id": "A-100"}, &order)
+```
+
+```python Python icon="python"
+# Await ctx.tools.call inside an async tool handler to invoke any registered tool.
+order = await ctx.tools.call("find_order", {"order_id": "A-100"})
+```
+
+```ts TypeScript icon="js"
+// Await ctx.tools.call in TypeScript or JavaScript to invoke any registered tool.
+const order = await ctx.tools.call<{ id: string; status: string }>("find_order", {
+  order_id: "A-100",
+});
+```
+
+</CodeGroup>
+
+When your code calls a tool directly, apply the access checks required for the operation and request approval where your workflow requires it. See [Human in the loop](/harnest/build/human-in-the-loop).
+
+---
+
+## Scaffold with the CLI
+
+Run `harnest add tool <name>` from your project root to scaffold a tool in the project's default language, or drop a file with another extension directly into `tools/`:
 
 ```bash
-harnest test .
-harnest compile .
+harnest add tool find_order
+harnest units sync                     # Refresh local Go, Python, and Node SDK shims in .harnest/sdk/
+harnest test .                         # Validate schemas and run unit tests
+harnest compile . --output ./dist/agent
 ```
 
-| Source | Build machine | Deployment |
-| --- | --- | --- |
-| Go | Go 1.22 or later. Standalone tools can omit `go.mod`. | Harnest ships a native executable. Build for the deployment platform. The server needs no Go installation. |
-| JavaScript or TypeScript | Node.js 18 or later and esbuild installed locally or on `PATH`. A standalone tool can omit `package.json` if esbuild is on `PATH`. | Harnest ships a JavaScript bundle. Provide Node.js 18 or later on `PATH`. |
+If the project has a Node scaffold, run `npm install` from the project root to install the local SDK dependency and build tools. See [Set up imports and editor tooling](/harnest/build/python-imports).
 
-Harnest builds one program per active language runtime. JavaScript and TypeScript share the Node.js program. An unused language adds no program or toolchain to the deployed agent, even if a pack supplies defaults for it.
+---
 
-### Prepare your editor
+## Requirements
 
-The SDK ships with Harnest. The compiler resolves the imports in the examples automatically. To prepare local SDK files and generate types from the agent’s Pydantic models before the first build, run the following command.
+Choose a file type based on the libraries you want to use and the runtimes available on your target host:
 
-```bash
-harnest units sync
-```
+| Files in `tools/` | What you need to build | What you need to run |
+|---|---|---|
+| `*.go` | Go 1.22+ on your PATH | Harnest links the tool into the agent's Go program. |
+| `*.ts`, `*.js` | Node.js 18+ and `esbuild` (in `node_modules/.bin` or on your PATH) | Node.js 18+ on your PATH. |
+| `*.py` | Python 3.13+ to load the tool and read its schema | Python 3.13+. The bundled SDK uses the Python standard library. |
+| `*.wasm` | A toolchain targeting WASI Preview 1 (place `.wasm` in `tools/` before compiling) | Built into Harnest. |
 
-The command writes `.harnest/sdk/go` and `.harnest/sdk/node` and prints their paths. Import generated models from `github.com/usefused/harnest/sdk/go/models` or `@harnest/unit/models`. Keep shared helpers in `lib/` and manage third-party dependencies in your own module or package.
+Set `HARNEST_PYTHON` to the interpreter path or use a project `.venv` if your Python tools need a specific environment.
 
-## Call another tool
+---
 
-Use Harnest’s tool context to call another root tool by its registered name. This preserves the target’s approval checks across languages. For example, an async TypeScript handler can call a Python tool with `await ctx.tools.call("lookup_order", { order_id: input.order_id })`. In Go, use `err := ctx.CallTool("lookup_order", args, &order)` and handle the returned error.
+## Logging and stdout
 
-Reserve standard output for the protocol. Use the SDK logger for diagnostics. Read configured environment variables and secrets through `os.Getenv` or `process.env`.
+In units that communicate over standard input and output, keep standard output reserved for protocol messages. Use `ctx.Log(level, message)` in Go or `ctx.log(level, message)` in Python, TypeScript, and JavaScript for diagnostics.
 
-## Choose process and replay settings
+---
 
-Go starts a process per call (`exec`). Node.js reuses a process (`serve`). Both default to a 60-second timeout and a concurrency limit of 8 in `serve` mode. Override individual fields in `config.yaml` or share [pack defaults](/harnest/build/project-packs/manifest#compiled-unit-defaults-units).
+## Tasks, schedules, hooks, and durability
 
-```yaml config.yaml
-spec:
-  units:
-    go:
-      mode: serve
-    node:
-      timeoutSeconds: 90
-      maxConcurrency: 4
-```
+Use the matching folder and SDK API for other polyglot unit types. See [Tasks and schedules](/harnest/build/tasks), [Lifecycle](/harnest/runtime/lifecycle), and [Durable execution](/harnest/runtime/durable-execution).
 
-For [durable execution](/harnest/runtime/durable-execution), append `.Durable()` to a Go tool declaration or set `durable: true` on a JavaScript or TypeScript tool. Harnest records the unit reply before applying effects or requesting approval. Protect external writes with an idempotency key because a crash can still happen before that reply is saved.
-
-The same build process supports [queued tasks](/harnest/build/queued-tasks) in `tasks/` and [scheduled jobs](/harnest/build/scheduled-tasks) in `cron/`. Use the SDK’s task or cron declaration for those folders.
+<CardGroup cols={2}>
+  <Card title="Unit protocol reference" icon="plug" href="/harnest/reference/unit-protocol">
+    Implement the standard input and output protocol for your own process-based units.
+  </Card>
+  <Card title="SDK and CLI" icon="code" href="/harnest/reference/api/overview">
+    Look up tool declarations and context methods for each SDK.
+  </Card>
+</CardGroup>

@@ -1,54 +1,86 @@
 ---
-title: "Run an agent locally"
-sidebarTitle: "Run locally"
-icon: "terminal"
-description: "Invoke the compiled root agent without starting an HTTP server."
+title: "Ask one question from the terminal"
+sidebarTitle: "Run in the terminal"
+description: "Use the agent in a script, without starting a server."
 ---
 
-Enable the CLI interface in `config.yaml`:
+Run an agent for a single prompt in a shell script or pipeline without starting a long-lived server. `harnest run` boots the native Harnest agent, prints the answer, and exits.
 
-```yaml
+Enable the CLI interface in `config.yaml`, then pass a prompt or pipe stdin:
+
+<CodeGroup>
+
+```yaml config.yaml
 spec:
   interfaces:
     cli: true
 ```
 
-From the agent folder, run one turn in its compiled runtime:
-
-```bash
-harnest run . "Summarize the open incidents"
+```bash Ask
+harnest run . "Where is order A-101?"
 ```
 
-For multiline or sensitive input, pipe the message. Harnest always sends it to
-the generated runtime through stdin, not process arguments.
-
-```bash
-printf '%s\n' 'Continue the incident review' \
-  | harnest run . --session incident-review
+```bash Send a file
+cat errors.log | harnest run .
 ```
 
-| Option | Behavior |
-|---|---|
-| `--session ID` | Open an existing local-runtime session |
-| `--output text` | Stream assistant text; tool progress goes to stderr |
-| `--output json` | Write one terminal JSON object |
-| `--output ndjson` | Write ordered events and one terminal record |
-
-The command requires that explicit opt-in, compiles to an ephemeral artifact,
-invokes the final ADK or LangGraph runtime pipeline in-process, and exits. It
-can execute queued tasks but does not activate cron schedules.
-
-<Warning>
-  Human approvals and client tools need a connected serving transport. Local
-  invocation fails closed if the model requests either one.
-</Warning>
-
-Run a retained artifact directly with the same contract:
-
-```bash
-harnest compile . --output .harnest/support-agent
-printf '%s\n' 'Hello' | .harnest/support-agent/harnest-agent run
+```bash Use the answer in a script
+answer=$(harnest run . "Which orders are late? Only the numbers." --output text)
+echo "$answer" > late-orders.txt
 ```
 
-Use [Serve a project](/harnest/get-started/serve) when the agent needs HTTP,
-SSE, WebSocket, approvals, client tools, or cron ownership.
+</CodeGroup>
+
+With `text`, only the answer goes to standard output; tool logs go to standard error so piped files stay clean.
+
+```bash title="harnest run — output and session flags" expandable
+harnest run . "Where is order A-101?" \
+  --output text     # default — stream only the final answer text to stdout
+  --output json     # print one JSON object at the end with status and run details
+  --output ndjson   # stream one JSON object per runtime event as it happens
+  --session NAME    # continue a conversation under the given session ID
+```
+
+To continue a conversation across separate commands, configure a persistent [database](/harnest/runtime/session-storage). With in-memory storage, history clears when the command exits.
+
+---
+
+## In a build job or cron
+
+The command works non-interactively. Pass the prompt as an argument or pipe it on stdin, not both:
+
+<CodeGroup>
+
+```bash Message
+harnest run . "Which orders are late?"
+```
+
+```bash Pipe
+echo "Which orders are late?" | harnest run .
+```
+
+</CodeGroup>
+
+If you pass both a prompt argument and a non-empty redirected regular file on stdin, `harnest run` exits with `MESSAGE and stdin are mutually exclusive`. When stdin is an interactive terminal or an open pipe without redirected file input, Harnest uses the prompt argument.
+
+---
+
+## Without the Harnest CLI
+
+The [compiled executable](/harnest/build/compile) supports the same command:
+
+```bash
+harnest compile . --output .harnest/dist/agent --format executable
+./.harnest/dist/agent run "Where is order A-101?"
+```
+
+When compiling an executable inside the agent folder, write the output under `.harnest/` (or write it to a directory outside the agent source tree).
+
+---
+
+## What does not work here
+
+- Tools that pause for [human approval](/harnest/build/human-in-the-loop) or run in the [browser](/harnest/build/agent-tools/client-tools). Because no client can respond, the run stops.
+- [Tasks and schedules](/harnest/build/tasks) that need a process to stay alive after the turn. Start a server for delayed jobs, recurring schedules, and Work status.
+
+For those workflows, [start the server](/harnest/get-started/serve).

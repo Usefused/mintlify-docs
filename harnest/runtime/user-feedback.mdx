@@ -1,0 +1,180 @@
+---
+title: "User feedback"
+sidebarTitle: "Overview"
+description: "Let people rate answers, and use what they tell you."
+---
+
+Scores and metrics tell you whether an agent follows your rules. Only the people who use it can tell you whether an answer helped. Harnest can collect a rating after each reply, with an optional reason and comment, and gives you a review inbox to turn bad answers into evaluations.
+
+Run `harnest serve .`, open the local Playground, send a message, and click the thumbs below the answer. Clicking the same thumb again withdraws the vote.
+
+---
+
+## Configure feedback
+
+Enable feedback collection, customize reason choices under `positive` and `negative`, and set a retention TTL in `lifecycle/` using `harnest.Lifecycle.ConfigureFeedback` (Go), `configure_app` or `@lifecycle.feedback_configure` (Python), or `configureApp` or `lifecycle.feedbackConfigure` (TypeScript):
+
+<CodeGroup dropdown>
+
+```go lifecycle/feedback.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init configures the user feedback form, reason choices, comment limit, and 30-day TTL.
+func init() {
+	harnest.Lifecycle.ConfigureFeedback(harnest.FeedbackConfig{
+		Enabled:    true,
+		TTLSeconds: 30 * 24 * 3600,
+		Form: map[string]any{
+			"prompt": "Did this resolve your issue?",
+			"positive": map[string]any{
+				"label": "Yes",
+				"reasons": []map[string]any{
+					{"code": "helpful", "label": "Helpful"},
+					{"code": "resolved", "label": "Resolved my issue"},
+				},
+				"requireReason": false,
+			},
+			"negative": map[string]any{
+				"label": "No",
+				"reasons": []map[string]any{
+					{"code": "inaccurate", "label": "The answer was incorrect"},
+					{"code": "incomplete", "label": "I still need help"},
+				},
+				"requireReason": true,
+			},
+			"maxCommentLength":    500,
+			"maxCorrectionLength": 0,
+			"playground":          true,
+		},
+	})
+}
+```
+
+```python lifecycle/feedback.py icon="python"
+from harnest.sdk import configure_app
+
+configure_app(runtime={
+    "feedback_config": {
+        "enabled": True,
+        "ttl_seconds": 30 * 24 * 3600,
+        "form": {
+            "prompt": "Did this resolve your issue?",
+            "positive": {
+                "label": "Yes",
+                "reasons": [
+                    {"code": "helpful", "label": "Helpful"},
+                    {"code": "resolved", "label": "Resolved my issue"},
+                ],
+                "requireReason": False,
+            },
+            "negative": {
+                "label": "No",
+                "reasons": [
+                    {"code": "inaccurate", "label": "The answer was incorrect"},
+                    {"code": "incomplete", "label": "I still need help"},
+                ],
+                "requireReason": True,
+            },
+            "maxCommentLength": 500,
+            "maxCorrectionLength": 0,
+            "playground": True,
+        },
+    },
+})
+```
+
+```ts lifecycle/feedback.ts icon="js"
+import { configureApp } from "@harnest/sdk";
+
+configureApp({
+  runtime: {
+    feedbackConfig: {
+      enabled: true,
+      ttlSeconds: 30 * 24 * 3600,
+      form: {
+        prompt: "Did this resolve your issue?",
+        positive: {
+          label: "Yes",
+          reasons: [
+            { code: "helpful", label: "Helpful" },
+            { code: "resolved", label: "Resolved my issue" },
+          ],
+          requireReason: false,
+        },
+        negative: {
+          label: "No",
+          reasons: [
+            { code: "inaccurate", label: "The answer was incorrect" },
+            { code: "incomplete", label: "I still need help" },
+          ],
+          requireReason: true,
+        },
+        maxCommentLength: 500,
+        maxCorrectionLength: 0,
+        playground: true,
+      },
+    },
+  },
+});
+```
+
+</CodeGroup>
+
+To compute feedback settings dynamically at server startup instead of declaring static config, register `@lifecycle.feedback_configure` in Python or `lifecycle.feedbackConfigure` in TypeScript and return `{"ttl_seconds": ..., "payload": {"enabled": true, "form": {...}}}` (using `True` in Python).
+
+Harnest mounts the feedback HTTP endpoints (`/responses/{responseId}/feedback`, `/sessions/{sessionId}/feedback`, and `/feedback/inbox`) by default using an in-memory store and built-in form. You can customize or explicitly enable them using any of the following:
+
+- A feedback configuration via `harnest.Lifecycle.ConfigureFeedback`, `configure_app(runtime={"feedback_config": ...})`, `configureApp({ runtime: { feedbackConfig: ... } })`, or a `feedback_configure` hook.
+- A feedback storage backend in `config.yaml` under `spec.storage.feedback` (for example `sqlite` or `postgres`).
+- Code-first server config with `Feedback: true` (`harnest.Lifecycle.ServerConfig`) or `runtime.server.feedback: true` (`configure_app` / `configureApp`).
+
+To turn feedback off and unmount those endpoints, configure `enabled: false` (without `ttl_seconds`/`ttlSeconds` or `form`).
+
+You also need [authentication](/harnest/runtime/authentication-and-credentials) in production so callers can only rate their own answers.
+
+---
+
+## Design the form
+
+Ask for a reason only on negative ratings (`negative.requireReason: true`). A reason makes a vote actionable: `"incomplete"` tells you where to look, while a bare thumbs-down does not. Keep the list short, and change labels rather than codes so historical votes stay comparable.
+
+Set `maxCommentLength` and `maxCorrectionLength` to positive character counts to allow free-text comments or suggested corrections; setting either to `0` disables that field. Include `"playground": true` (`"playground": True` in Python) in a custom `form` if you want the local Playground UI to render rating controls for that form.
+
+---
+
+## Store feedback durably
+
+In local development, Harnest stores feedback in memory by default. For durable storage across restarts and replicas, declare `spec.storage.feedback` in `config.yaml`:
+
+```yaml config.yaml
+spec:
+  storage:
+    feedback:
+      kind: postgres
+      urlEnv: DATABASE_URL
+```
+
+Supported kinds are `memory`, `sqlite` (with optional `path`), and `postgres` (with `urlEnv`).
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for the complete feedback configuration and hook APIs.
+
+---
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Review feedback" icon="inbox" href="/harnest/runtime/user-feedback/review">
+    Read votes and turn bad answers into evaluations.
+  </Card>
+  <Card title="Add it to your app" icon="display" href="/harnest/runtime/user-feedback/client">
+    Render the form and submit votes from your own UI.
+  </Card>
+  <Card title="React to votes" icon="bolt" href="/harnest/runtime/user-feedback/hooks">
+    Validate votes or notify downstream systems.
+  </Card>
+  <Card title="Lifecycle reference" icon="code" href="/harnest/reference/lifecycle">
+    All feedback phases across Go, Python, and TypeScript.
+  </Card>
+</CardGroup>

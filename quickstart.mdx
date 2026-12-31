@@ -1,167 +1,181 @@
 ---
 title: "Quickstart"
 sidebarTitle: "Quickstart"
-description: "Install the CLI and create one App with SDK, MCP, and REST delivery."
+description: "Install fused-cli, connect a service, create an Execution Grant, sync static types, and call operations through @fused/runtime or /mcp."
 ---
 
-From nothing to one App your code and agents can use through SDK, MCP, or REST. Roughly ten minutes, most of it waiting on a browser tab.
+Go from an empty workspace to calling a provider API through Fused's single HTTP runtime (`POST /v1/execute`) and single workspace MCP endpoint (`POST /mcp`) in about ten minutes—with zero static runtime secrets in your repo.
 
 <Note>
-  You need a Fused workspace. Choose [Fused Cloud](/setup/fused-cloud) for a hosted Engine with a managed database, or [self-host Fused](/setup/self-hosted) in your own infrastructure. PostgreSQL setup is only required for self-hosting.
+  You need a Fused Engine workspace first. Choose [Fused Cloud](/setup/fused-cloud) for a hosted Engine with a managed database, or [self-host Fused](/setup/self-hosted) in your own infrastructure.
 </Note>
 
-## Install
+## 1. Install and sign in
+
+Install `fused-cli` and point it at your Engine HTTP URL (for Fused Cloud, copy the URL from **Open Fused Engine**; for local Docker, use `http://127.0.0.1:8081`):
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/Usefused/cli/main/install.sh | bash
 fused-cli --version
-```
 
-For automated or non-interactive installs, set `ASSUME_YES=1` to skip the confirmation prompt.
-
-## Sign in
-
-Save your workspace's HTTP URL. For Fused Cloud, use the URL from **Open Fused Engine** after signup. For self-hosting, use your Engine's reachable HTTP address (`http://localhost:8081` for a local deployment). Replace the example below with that address:
-
-```bash
 fused-cli config set engine-url https://your-workspace.run.usefused.com
 fused-cli login
-```
-
-This opens your Fused deployment's sign-in page and saves a subject-scoped credential after you approve it. The credential never passes through the browser and is never printed.
-
-```bash
 fused-cli whoami
 ```
 
-<Note>
-  On a headless machine, `fused-cli login --no-browser` prints the URL instead of trying to open one.
-</Note>
+`fused-cli login` opens your Engine sign-in page and stores a subject-scoped CLI credential after you approve it. On headless machines, pass `fused-cli login --no-browser` to print the login URL.
 
-If your App only calls agents, skip service setup and [select a registered agent](/agents/use-from-apps).
+## 2. Enable and connect a service
 
-## Choose your service's authentication
-
-For a supported OAuth integration, [use a Managed service](/workspace/use-managed-service) to connect users without registering your own provider app. Alternatively, [store your own credentials](/bucket/store-credentials). Managed auth is an explicit app configuration choice; init does not automatically choose it when local credentials are missing. Use `--no-apply` while preparing the managed reference, then plan and apply the completed config.
-
-## Create an App
+Enable a service from the Registry (or [bring your own OpenAPI, GraphQL, MCP, or A2A spec](/workspace/bring-your-own-api)) and store its provider credential in the `default` bucket:
 
 ```bash
-fused-cli init support-app --service linear
+fused-cli service add linear --apply
+fused-cli connect linear --bucket default
 ```
 
-Without a method flag, `fused-cli init` creates one App with SDK, MCP, and REST delivery. It searches your workspace and then the Registry, pins a concrete service version, and automatically selects all operations for a bare service such as `linear`.
+`connect` prompts for the authentication scheme declared by the service and stores the secret encrypted inside your Engine bucket. For supported OAuth services, you can alternatively [use a Managed service](/workspace/use-managed-service) without registering your own OAuth app.
 
-Use semicolons to select several services in one quoted value: `--service 'linear;slack'`. To select only specific operations, add `=` after each service and separate its operations with commas:
+## 3. Create an Execution Grant
+
+An **Execution Grant** is an authorization policy that declares allowed flat-catalog operations (`<service>:<operation>` and `<app>:<function>`), binds a credential bucket, and defines trusted workloads:
 
 ```bash
-fused-cli init support-app \
-  --service 'linear=issueUpdate;slack=chatPostMessage,conversationsList'
+fused-cli grant create support-worker \
+  --bucket default \
+  --allow linear:issueUpdate \
+  --allow linear:issuesList \
+  --transport runtime \
+  --transport mcp \
+  --allow-developer-mint
 ```
 
-Choose either initialization command. Quote values containing semicolons so your shell passes them as one argument. The [SDK guide](/app/build-an-sdk#choose-services-and-operations) covers version pins and mixed selections.
-
-If activation is needed, the CLI shows one combined confirmation. It writes separate workspace and App receipts. Missing provider credentials open a review menu: set them up in the terminal, open bucket setup in the browser, recheck readiness, proceed anyway, or cancel creation. Setup and recheck refresh the plan; you can repeat the review while credentials are still missing. Choose **Proceed anyway** to publish with readiness warnings. Cancelling stops before app publication.
-
-When the command succeeds, Fused applies one immutable App version, downloads its typed SDK package, and reports its hosted MCP URLs. REST execution uses that same version ID and token. Init writes one `kind: sdk` config with nested `mcp` delivery, plus a workspace config if service activation was needed.
-
-If no suitable Registry service exists, [import the API yourself](/workspace/bring-your-own-api) from a spec, a GraphQL endpoint, or the provider's documentation.
-
-<Warning>
-  The first successful initialization prints the App execution token **once**. Capture it now — a repeat apply will not show it again.
-</Warning>
+For GitOps reviews and OIDC workload trust bindings, scaffold a declarative Grant with `fused-cli grant init support-worker` (creating `fused/grants/support-worker.ts`) or export an existing Grant with `fused-cli grant export support-worker --format ts --out fused/grants/support-worker.ts`, then deploy it via `fused-cli grant plan` and `fused-cli grant apply`.
 
 <Note>
-  Automating this? Run `fused-cli init support-app --service linear --no-input` for all Linear operations, or use `--service 'linear=issueUpdate'` for only that operation. No method flag is needed for the combined App. Missing credentials are reported as readiness metadata without blocking publication. You may pre-provision them with [`connect` with explicit values and `--no-input`](/bucket/store-credentials#supply-values-for-automation), or let the first affected call return the exact safe setup command. For structured plan and apply output, use the [advanced controlled workflow](/advanced/control-the-workflow).
+  If a service or Fused App declares an `ownerTeam`, a member of that owning team must approve the Grant before tokens can be minted—either via `fused-cli grant approve support-worker` or in the Engine dashboard at `/integrations/grants`.
 </Note>
 
-## Call it
+## 4. Sync local types and install the static Runtime SDK
 
-The SDK, MCP server, and REST endpoint use the same selected operations and execution token.
+Fused ships **one static, zero-dependency Runtime SDK per language** (`@fused/runtime`, `fused-runtime`, `fused-go`). Generate typed local bindings directly from the Execution Grant—no static execution token required:
 
-| Way | Reach for it when | What it needs |
-|---|---|---|
-| `fused-cli app invoke` | Checking the path works, or trying an operation by hand | The CLI and the token |
-| The typed package | Your application calls this for real | The downloaded package and Fused's **gRPC** address |
-| `POST /v1/apps/{id}/executions` | You use a language other than TypeScript, Python, or Go, or prefer calling over HTTP | Fused's **HTTP** address and the version ID from apply |
-| Hosted MCP | An agent discovers and executes selected operations | The stable MCP URL from apply or the App details page |
+<Tabs>
+  <Tab title="TypeScript">
+    ```bash
+    # Download and install the zero-dependency @fused/runtime archive
+    fused-cli app runtime-client --out ./vendor
+    npm install ./vendor/fused-runtime/fused-runtime-0.1.0.tgz
+
+    # Generate TypeScript declarations for this Grant's exact flat catalog
+    fused-cli sync --grant support-worker --language typescript
+    ```
+    By default this writes `fused/generated/index.d.ts`, augmenting `@fused/runtime` with strict autocomplete and input/output types for `linear:issueUpdate` and `linear:issuesList`. Pass `--types-out <path>` to choose another path.
+  </Tab>
+  <Tab title="Python">
+    ```bash
+    # Generate .pyi type stubs for fused-runtime (default: fused/generated/fused_catalog.pyi)
+    fused-cli sync --grant support-worker --language python
+    ```
+  </Tab>
+  <Tab title="Go">
+    ```bash
+    # Generate typed Go wrappers (default: fused/generated/fused_catalog_gen.go)
+    fused-cli sync --grant support-worker --language go --go-package fusedcatalog
+    ```
+  </Tab>
+</Tabs>
+
+## 5. Call an operation
+
+In production, workloads authenticate using OIDC (`auth: oidc({ grant: "support-worker" })`) so Fused mints short-lived Ed25519 JWTs automatically without static secrets. For local development, use `cliDevAuth({ grant })` (which calls `fused-cli grant mint`) or mint a one-off dev JWT:
 
 <CodeGroup>
 
-```bash CLI
-export FUSED_APP_TOKEN='...'
+```typescript TypeScript (@fused/runtime)
+import { createFused, oidc } from "@fused/runtime";
+import "./fused/generated";
 
-fused-cli app invoke support-app@1.0.0 issueUpdate \
-  --params '{"id":"ISS-42","state":"done"}'
-```
-
-```typescript Typed package
-import { FusedSDK } from 'support-app';
-
-const sdk = new FusedSDK({
-  grpcUrl: process.env.FUSED_ENGINE_GRPC_URL,
-  token: process.env.FUSED_APP_TOKEN!,
+// In production, oidc() auto-detects K8s SA, GitHub Actions, GCP, or AWS assertions
+// and exchanges them at POST /v1/tokens/exchange for short-lived Ed25519 JWTs.
+const fused = createFused({
+  engineUrl: process.env.FUSED_ENGINE_URL!,
+  auth: oidc({ grant: "support-worker" }),
 });
 
-const result = await sdk.Linear.issueUpdate({ id: 'ISS-42', state: 'done' });
-if (result.ok) console.log(result.data);
+// Call any flat-catalog operation authorized by the Grant.
+const updated = await fused.call("linear:issueUpdate", {
+  id: "ISS-42",
+  state: "done",
+});
+console.log(updated);
 ```
 
-```bash REST
-curl -X POST "$FUSED_ENGINE_URL/v1/apps/$VERSION_ID/executions" \
-  -H "Authorization: Bearer $FUSED_APP_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"operation":"issueUpdate","input":{"id":"ISS-42","state":"done"}}'
+```bash Local dev JWT + REST
+export FUSED_TOKEN="$(fused-cli grant mint support-worker)"
+
+curl -X POST "$FUSED_ENGINE_URL/v1/execute" \
+  -H "Authorization: Bearer $FUSED_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"operation":"linear:issueUpdate","input":{"id":"ISS-42","state":"done"}}'
+```
+
+```json Single /mcp client config
+{
+  "name": "fused-support",
+  "transport": "http",
+  "url": "https://your-workspace.run.usefused.com/mcp",
+  "headers": {
+    "Authorization": "Bearer <minted-jwt-with-mcp-transport>"
+  }
+}
 ```
 
 </CodeGroup>
 
-A call returns `{ ok, status, data, error }` rather than the payload itself, and services sit on the client in PascalCase with operations following the provider's own grouping — so `issueUpdate` may be `sdk.Linear.issues.update`. [Using it in your app](/app/use-in-your-app) covers the whole shape; your package's generated `README.md` lists the exact paths for the operations *you* selected.
+## 6. Author a Fused App (optional)
 
-Whichever one you used, the receipt is the same:
+When you need reusable multi-step orchestration or guarded write logic hosted inside Engine's isolated WebAssembly sandbox, scaffold a Fused App at `fused/apps/<name>.ts` (pass optional `--owner-team <team-slug>` to require owning-team approval on Grants):
 
 ```bash
-fused-cli app activity support-app@1.0.0
+fused-cli app init support-ops --version 1.0.0 --description "Guard and coordinate support actions"
+fused-cli app plan -f fused/apps/support-ops.ts
+fused-cli app apply -f fused/apps/support-ops.ts
 ```
 
-It shows what ran, how long the provider took, and what came back.
+Apps compose your services without hardcoding environment buckets or credentials. Grant callers `--allow support-ops:run` on an Execution Grant—internal `fused.call(...)` service operations inside `useFunction` stay private to the compiled manifest.
 
-## What you just did
+## What you just set up
 
 ```text
-workspace  →  approved a concrete service version when it was missing
-bucket     →  supplied a credential your code will never see
-app        →  published one immutable version for SDK, MCP, and REST delivery
+Service           →  linear enabled with its upstream contract and policies
+Bucket            →  default bucket holds encrypted provider credentials
+Execution Grant   →  support-worker binds bucket + flat-catalog allowlist + transports
+Runtime           →  one POST /v1/execute and one POST /mcp governed by short-lived minted JWTs
 ```
 
 ## Where to go next
 
 <CardGroup cols={2}>
-  <Card title="Choose SDK-only delivery" icon="cube" href="/app/build-an-sdk">
-    Create a package without hosted MCP when you need one method.
+  <Card title="Execution Grants & OIDC Minting" icon="shield-halved" href="/app/issue-tokens">
+    Configure OIDC providers, trust bindings, team approvals, and depth-1 substitute tokens.
   </Card>
-  <Card title="Deploy an MCP server" icon="robot" href="/mcp/deploy-a-server">
-    Choose MCP-only delivery when you need a server without a package.
+  <Card title="Runtime SDKs & Local Type Sync" icon="cube" href="/app/runtime-sdks">
+    Use `@fused/runtime`, `fused-runtime`, and `fused-go` with CI drift checks (`fused-cli sync --check`).
   </Card>
-  <Card title="Connect user accounts" icon="user-check" href="/bucket/connect-user-accounts">
-    OAuth per end user, with refresh handled by Fused.
+  <Card title="Single /mcp Endpoint" icon="robot" href="/mcp/deploy-a-server">
+    Mint per-user agent tokens and expose dynamically filtered `search_docs` and `execute` tools.
   </Card>
-  <Card title="Share access" icon="users" href="/workspace/share-access">
-    Give a team what it needs without giving it everything.
+  <Card title="Build Fused Apps" icon="code" href="/app/unified-apps">
+    Compose multi-service TypeScript functions with `useFunction`, `fused.call`, and `usePii`.
   </Card>
 </CardGroup>
 
-## Prefer your coding agent to drive this?
+## Coding agent skills
 
-The CLI ships skills that teach Claude Code, Codex, Cursor, Windsurf, and Antigravity the exact workflows above.
+Install the bundled Fused skills so Claude Code, Codex, Cursor, Windsurf, or Antigravity know the exact v1 CLI and authoring conventions:
 
 ```bash
 fused-cli skill list
 fused-cli skill install --for claude
 ```
-
-## Taking this further
-
-You have a working App on a Dev license. The tiers above it are about production licensing, SSO, and support — not about unlocking features you have just been using.
-
-When you need those, [register interest](https://usefused.com/?plan=enterprise#enterprise-interest) and we'll size it with you.

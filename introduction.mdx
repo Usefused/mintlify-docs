@@ -1,41 +1,73 @@
 ---
-title: "APIs and agents with Fused"
+title: "Connect APIs and AI agents with Fused"
 sidebarTitle: "Introduction"
 "og:title": "Fused - Connect Your APIs Once, Use Everywhere"
 "twitter:title": "Fused - Connect Your APIs Once, Use Everywhere"
 "og:image": "https://usefused.com/og-image.png?v=2"
 "twitter:image": "https://usefused.com/og-image.png?v=2"
-description: "Manage which APIs and agents your Apps can call from one workspace."
+description: "Unify internal, partner, and third-party APIs behind one token-centric Engine runtime for SDKs, Fused Apps, and MCP agents."
 ---
 
-Use Fused Cloud or host your own Engine. You can approve internal and partner APIs, share [Unified App templates](/app/unified-apps), and register agents that run on your own infrastructure.
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-Create one **App** to deliver its selected operations as a typed SDK, a Fused REST API, and a hosted MCP server. The three methods share one App identity, immutable version, and execution token. Fused keeps provider credentials out of your application code and agent context.
+Fused separates **capability authoring** from **credentials and runtime access** so your services, backend workloads, and AI agents share one governed integration layer. Run on [Fused Cloud](/setup/fused-cloud) or [self-host Fused Engine](/setup/self-hosted) inside your own infrastructure.
 
-## How it works
+## Four primitives, one runtime
+
+Fused v1 organizes every integration around four primitives behind a single Engine data plane:
+
+| Primitive | Single responsibility | Holds secrets? |
+|---|---|---|
+| **Service** | Upstream contract (OpenAPI, Swagger, GraphQL, Postman, Google Discovery, A2A Agent Card, or MCP), native Engine transport policies (`auth`, `headers`, `cache`, `retry`, `timeout`, rate limits, pagination), and post-call `after() { usePii(...); }` PII tokenization hooks. Authored in `fused/services/*.ts` or enabled from the Registry. | No |
+| **App** | Reusable TypeScript functions (`fused/apps/*.ts`) composing your services with `app(...)`, `useFunction`, `fused.call(...)`, and `usePii(...)`. Compiles into an isolated WebAssembly sandbox with AST-verified private internal operations for strict privilege attenuation. | No |
+| **Bucket** | Concrete environment, project, or tenant boundary holding encrypted outbound credentials and non-secret values, per-user OAuth/OIDC connections, and named inbound webhooks. | Yes (Engine-encrypted at rest) |
+| **Execution Grant** | Team-approvable workspace authority (`fused/grants/*.ts`, `fused-cli grant`, or `/integrations/grants`) declaring allowed flat-catalog operations (`service:op`, `app:fn`), webhook `events`, bound Bucket(s), quotas, and OIDC workload trust rules. Workloads mint short-lived Ed25519 runtime JWTs via `POST /v1/tokens/exchange` instead of storing static secrets. | No (zero secret bytes) |
+
+## Single runtime data plane
+
+Every authorized caller—whether a backend using `@fused/runtime` (TypeScript), `fused-runtime` (Python), or `fused-go` (Go), a direct HTTP caller, or an AI agent—talks to **one Engine HTTP surface** governed entirely by the bearer token:
+
+<ExpandableTable preview={3}>
+
+| Surface | Route | Purpose |
+|---|---|---|
+| **Execute** | `POST /v1/execute` | Runs any flat-catalog operation (`acme-billing:getInvoice` or `billing-ops:refundInvoice`) authorized by the presenting token. |
+| **Catalog** | `GET /v1/catalog` | Returns the exact operations, JSON Schemas, and webhook events visible to the token. Powers `fused-cli sync`. |
+| **Receipts & replay** | `GET /v1/executions/{id}`, `POST /v1/executions/{id}/rerun` | Async polling (`Prefer: respond-async`, `wait=0..30`), durable receipts, and idempotent retries. |
+| **Hosted MCP** | `POST /mcp` | Single workspace Streamable HTTP MCP endpoint whose `search_docs` and `execute` catalog dynamically reflects the presenting token's exact grant. |
+| **Webhook stream** | `GET /v1/events/stream` | Streams verified inbound provider webhooks over SSE matching the token's `events` scope and bound webhook bucket(s). |
+| **Token minting & delegation** | `POST /v1/tokens/exchange`, `POST /v1/tokens/substitute`, `POST /v1/tokens/revoke` | Zero-secret OIDC token exchange (RFC 8693 + JSON), parent-only depth-1 substitute derivation (SDK-only), and instant minted JWT self-revocation. |
+
+</ExpandableTable>
+
+Control-plane reads run on Engine GraphQL (`/engine/graphql`), while control-plane mutations use REST and declarative `fused-cli validate`, `plan`, and `apply` workflows.
+
+## How it fits together
 
 <CardGroup cols={2}>
   <Card title="Registry" icon="cloud">
-    A catalogue of versioned service contracts that describe APIs and how to connect to them.
+    Versioned service contracts describing upstream APIs, authentication schemes, and webhook signatures. Available in Fused Cloud or self-hosted as Enterprise [Local Registry](/enterprise/local-registry).
   </Card>
   <Card title="Fused Engine" icon="server">
-    Your workspace runtime, hosted or self-hosted. It checks access, resolves credentials, calls providers, and records each execution.
+    Your workspace runtime, hosted or self-hosted. Verifies OIDC assertions and minted JWTs, resolves bucket credentials, executes native transport policies and sandboxed Fused Apps, tokenizes PII, and records receipts.
   </Card>
 </CardGroup>
-
-In your workspace, [enable services](/workspace/enable-a-service) and choose which agents each App can call. Store provider credentials in [buckets](/bucket/store-credentials).
 
 ## Get started
 
-Once you [have an Engine](/deploy-an-engine), choose where to start.
+Once you [have an Engine running](/deploy-an-engine), follow one of these paths:
 
 <CardGroup cols={2}>
-  <Card title="Create your first App" icon="cube" href="/quickstart">
-    Install the CLI, select operations once, and use the SDK, MCP, or REST method.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install `fused-cli`, connect a service, create an Execution Grant, sync static types, and call your first operation over HTTP or `/mcp`.
   </Card>
-  <Card title="Connect two agents" icon="robot" href="/agents/register-an-agent">
-    Let Support ask Billing about an invoice and check how Fused handles each call.
+  <Card title="Services & Caching" icon="layer-group" href="/workspace/enable-a-service">
+    Enable Registry services or scaffold `fused/services/*.ts` modules with `cache`, `retry`, `timeout`, `ownerTeam`, and `usePii`.
+  </Card>
+  <Card title="Execution Grants & OIDC" icon="shield-halved" href="/app/issue-tokens">
+    Eliminate static secrets with OIDC token exchange, team approval gates, and depth-1 agent substitute tokens.
+  </Card>
+  <Card title="Apps" icon="code" href="/app/unified-apps">
+    Author reusable TypeScript functions composing your services with `app(...)`, `useFunction`, and privilege-attenuated `fused.call(...)`.
   </Card>
 </CardGroup>
-
-Need only one method? Follow the [SDK-only](/app/build-an-sdk) or [MCP-only](/mcp/deploy-a-server) guide. For HTTP without a generated package, use the [REST-only setup](/app/build-an-sdk#skip-the-package).

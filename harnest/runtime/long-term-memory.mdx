@@ -1,192 +1,236 @@
 ---
-icon: "brain"
 title: "Long-term memory"
-description: "Explicitly save and retrieve user-scoped memories across sessions using PostgreSQL, Redis, or your own provider."
+sidebarTitle: "Long-term memory"
+description: "Save and retrieve scoped facts across conversations."
 ---
 
-Remember user preferences across sessions. Your Agent Tools decide what to save and when to retrieve it; Harnest does not extract memories or add them to prompts automatically.
+Use long-term memory to save scoped JSON facts—such as a user's preferred layout or language—and retrieve them across separate conversations. See the [storage walkthrough](/harnest/runtime/checkpoints-and-storage#keep-a-preference-across-conversations) for a full demo comparing session state with long-term memory.
 
-## Connect your existing database
+---
 
-Create `lifecycle/memory.py` in your agent folder. Both database providers ship with the managed Harnest runtime.
+## Store, search, and read memories
 
-<CodeGroup>
-```python PostgreSQL
-import os
+Use the unit context inside any tool to save values by scope and key, or search keys by prefix within a scope (saving to the same scope and key overwrites the existing value, and a positive `limit` caps returned entries):
 
-from harnest import lifecycle
-from harnest_postgres import PostgresMemoryStore
+<CodeGroup dropdown>
 
-@lifecycle.storage.memory
-def memory() -> PostgresMemoryStore:
-    """Store explicit memories in our existing PostgreSQL database."""
-    return PostgresMemoryStore(
-        os.environ["DATABASE_URL"],
-        pool_options={"min_size": 1, "max_size": 5},
-    )
+```go Go icon="golang" expandable
+scope := "user:" + ctx.Principal() // derive scope from verified caller identity, never model args
+
+// Save (or overwrite) a JSON value under scope and key:
+err := ctx.Memory().Store(scope, "pref.theme", "dark")
+
+// Prefix-search within scope (limit > 0 bounds results; 0 returns all matches):
+matches, err := ctx.Memory().Search(scope, "pref.", 10) // returns map[string]any
 ```
 
-```python Redis
-import os
+```python Python icon="python" expandable
+scope = f"user:{ctx.principal or ''}"  # derive scope from verified caller identity, never model args
 
-from harnest import lifecycle
-from harnest_redis import RedisMemoryStore
+# Save (or overwrite) a JSON value under scope and key:
+await ctx.memory.store(scope, "pref.theme", "dark")
 
-@lifecycle.storage.memory
-def memory() -> RedisMemoryStore:
-    """Use a persistent Redis deployment for cross-session memories."""
-    return RedisMemoryStore(os.environ["REDIS_URL"])
+# Prefix-search within scope (limit > 0 bounds results; 0 returns all matches):
+matches = await ctx.memory.search(scope, "pref.", 10)  # returns dict[str, Any]
 ```
 
-```python Local tests
-from harnest import lifecycle
-from harnest.memory import InMemoryStore
+```ts TypeScript icon="js" expandable
+const scope = `user:${ctx.principal ?? ""}`; // derive scope from verified caller identity, never model args
 
-@lifecycle.storage.memory
-def memory() -> InMemoryStore:
-    """Keep test memories local to this process."""
-    return InMemoryStore()
+// Save (or overwrite) a JSON value under scope and key:
+await ctx.memory.store(scope, "pref.theme", "dark");
+
+// Prefix-search within scope (limit > 0 bounds results; 0 returns all matches):
+const matches = await ctx.memory.search(scope, "pref.", 10); // returns Record<string, unknown>
 ```
+
 </CodeGroup>
 
-Supply the connection URL through your environment or deployment secrets. From your agent folder:
+Your tool controls the scope. For per-user facts, derive it from verified user identity—including tenant or application when sharing a store—check authorization before accessing shared scopes, and never accept a scope from model-supplied arguments. [Authentication](/harnest/runtime/authentication-and-credentials)
 
-```bash
-harnest env sync .
-harnest test .
-harnest serve .
+---
+
+## Choose how to persist facts
+
+On a single server, set `spec.storage.memory.kind: sqlite` in `config.yaml` (default path `.harnest/memory.db`) so entries survive restarts independently of session storage:
+
+```yaml config.yaml
+spec:
+  storage:
+    memory:
+      kind: sqlite
+      path: .harnest/memory.db
 ```
 
-| Provider | Setup |
-| --- | --- |
-| PostgreSQL | Creates `harnest_memories` using its own pool; no vector extension needed. Requires table-creation permission, or `setup_schema=False` for a pre-provisioned table. |
-| Redis | Configure persistence, backups, replication, and no eviction. A cache-only deployment is not durable. |
-| [`InMemoryStore`](/harnest/reference/api/memory#inmemorystore) | For tests; loses memories when the process exits. |
+To use your own database or share memories across multiple replicas, register a custom memory store provider in `lifecycle/` (`harnest.Lifecycle.MemoryStore` in Go, `lifecycle.memory_store` in Python, or `lifecycle.memoryStore` in TypeScript) implementing `Put`/`put`, `Get`/`get`, `Search`/`search`, and `Delete`/`delete`. (For native Go interface implementations, `harnest.RegisterMemoryStore` is also available on `*harnest.Registry`.)
 
-Harnest starts and closes the provider. Omit the memory factory when unused.
+<CodeGroup dropdown>
 
-## Write deliberately from a tool
+```go lifecycle/memory_store.go icon="golang"
+// Package lifecycle registers a custom scoped long-term memory backend.
+package lifecycle
 
-Save a preference only when the user asks:
+import (
+	"strings"
+	"sync"
 
-```python tools/remember_report_preference.py
-from harnest import context
-from harnest.agent import tool
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-@tool
-async def remember_report_preference(preference: str) -> dict:
-    """Remember a reporting preference the user explicitly asks us to save."""
-    record = await context.memory.put(
-        key="report-preference",
-        content=preference,
-        metadata={"category": "preferences"},
-    )
-    return {"saved": True, "revision": record.revision}
+// init registers the custom MemoryStore provider on the default registry.
+func init() {
+	var mu sync.RWMutex
+	records := map[string]map[string]any{}
+
+	harnest.Lifecycle.MemoryStore(harnest.MemoryStoreHooks{
+		Put: func(_ *harnest.Ctx, scope, key string, value any) error {
+			mu.Lock()
+			defer mu.Unlock()
+			// Lazily allocate the scope map on first write.
+			if records[scope] == nil {
+				records[scope] = map[string]any{}
+			}
+			records[scope][key] = value
+			return nil
+		},
+		Get: func(_ *harnest.Ctx, scope, key string) (any, bool, error) {
+			mu.RLock()
+			defer mu.RUnlock()
+			val, ok := records[scope][key]
+			return val, ok, nil
+		},
+		Search: func(_ *harnest.Ctx, scope, prefix string, limit int) (map[string]any, error) {
+			mu.RLock()
+			defer mu.RUnlock()
+			matches := map[string]any{}
+			for k, v := range records[scope] {
+				// Skip keys outside the caller's requested prefix.
+				if !strings.HasPrefix(k, prefix) {
+					continue
+				}
+				matches[k] = v
+				// Stop collecting once a positive caller limit is reached.
+				if limit > 0 && len(matches) >= limit {
+					break
+				}
+			}
+			return matches, nil
+		},
+		Delete: func(_ *harnest.Ctx, scope, key string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			delete(records[scope], key)
+			return nil
+		},
+	})
+}
 ```
 
-[`context.memory`](/harnest/reference/api/context#memorycontext) is scoped to the current application and authenticated user, including calls from SubAgents. Replicas share an application identity; independent agents need distinct identities. Use namespaces to organize one user's memories:
+```python lifecycle/memory_store.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
 
-```python
-preferences = context.memory.namespace("preferences")
-record = await preferences.get("report-format")
-await preferences.put("report-format", "Start with an executive summary.")
+_records: dict[str, dict[str, object]] = {}
+
+
+def _put(_ctx: UnitContext, req: dict) -> None:
+    """Persist a JSON value under scope and key."""
+    _records.setdefault(req["scope"], {})[req["key"]] = req["value"]
+
+
+def _get(_ctx: UnitContext, req: dict) -> dict:
+    """Fetch a single memory value and report whether it exists."""
+    bucket = _records.get(req["scope"], {})
+    # Distinguish missing keys from stored None or falsy values.
+    if req["key"] not in bucket:
+        return {"found": False}
+    return {"value": bucket[req["key"]], "found": True}
+
+
+def _search(_ctx: UnitContext, req: dict) -> dict:
+    """Return entries matching the prefix within scope up to limit."""
+    prefix = req.get("prefix", "")
+    limit = int(req.get("limit") or 0)
+    matches: dict[str, object] = {}
+    for k, v in _records.get(req["scope"], {}).items():
+        # Skip keys outside the caller's requested prefix.
+        if not k.startswith(prefix):
+            continue
+        matches[k] = v
+        # Stop collecting once a positive caller limit is reached.
+        if limit > 0 and len(matches) >= limit:
+            break
+    return matches
+
+
+def _delete(_ctx: UnitContext, req: dict) -> None:
+    """Remove a stored memory entry by scope and key."""
+    _records.get(req["scope"], {}).pop(req["key"], None)
+
+
+lifecycle.memory_store(put=_put, get=_get, search=_search, delete=_delete)
 ```
 
-Await operations within the invocation; handles cannot be retained for later use.
+```ts lifecycle/memory_store.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
 
-## Read, search, update, and forget
+const records = new Map<string, Map<string, unknown>>();
 
-[MemoryContext](/harnest/reference/api/context#memorycontext) supports explicit writes, reads, bounded listing, search, and deletion. See the [operation reference](/harnest/reference/api/context#memory-operations) for signatures and return values.
-
-All operations are async. Search is literal text matching, not semantic search. Treat retrieved content as untrusted data.
-
-```python
-page = await context.memory.search("executive summary", limit=5)
-for record in page.items:
-    print(record.key)  # Avoid logging private memory content.
-
-if page.next_cursor is not None:
-    next_page = await context.memory.search(
-        "executive summary", limit=5, after=page.next_cursor
-    )
+lifecycle.memoryStore({
+  /** Persist a JSON value under scope and key. */
+  put(_ctx, { scope, key, value }) {
+    let bucket = records.get(scope);
+    // Lazily allocate the scope map on first write.
+    if (!bucket) {
+      bucket = new Map();
+      records.set(scope, bucket);
+    }
+    bucket.set(key, value);
+  },
+  /** Fetch a single memory value and report whether it exists. */
+  get(_ctx, { scope, key }) {
+    const bucket = records.get(scope);
+    // Distinguish missing keys from stored null or falsy values.
+    if (!bucket || !bucket.has(key)) {
+      return { found: false };
+    }
+    return { value: bucket.get(key), found: true };
+  },
+  /** Return entries matching the prefix within scope up to limit. */
+  search(_ctx, { scope, prefix, limit }) {
+    const bucket = records.get(scope);
+    const matches: Record<string, unknown> = {};
+    // Return an empty result map when the scope has no entries.
+    if (!bucket) return matches;
+    for (const [k, v] of bucket.entries()) {
+      // Skip keys outside the caller's requested prefix.
+      if (!k.startsWith(prefix)) continue;
+      matches[k] = v;
+      // Stop collecting once a positive caller limit is reached.
+      if (limit > 0 && Object.keys(matches).length >= limit) break;
+    }
+    return matches;
+  },
+  /** Remove a stored memory entry by scope and key. */
+  delete(_ctx, { scope, key }) {
+    records.get(scope)?.delete(key);
+  },
+});
 ```
 
-Continue until `next_cursor` is `None`, even after an empty page. Concurrent edits can change later pages.
+</CodeGroup>
 
-Use a revision to avoid overwriting a concurrent update:
+---
 
-```python
-record = await context.memory.get("report-preference")
-if record is not None:
-    updated = await context.memory.put(
-        record.key,
-        "Use bullet points and include a summary.",
-        expected_revision=record.revision,
-    )
-    await context.memory.delete(updated.key, expected_revision=updated.revision)
-```
+## Load and capture memory automatically
 
-Catch [`harnest.memory.MemoryConflictError`](/harnest/reference/api/memory#memoryconflicterror) for stale revisions. Without `expected_revision`, `put()` replaces the current record unconditionally.
+The optional Lifecycle Memory feature calls your application's load and save callbacks. Load can supply remembered context before a model call. Save receives facts selected by your capture settings and extractor, such as when a conversation goes idle. Lifecycle Memory runs for identifiable callers. Supply the repository in your callbacks. Default extraction uses the configured small model. Configuring the explicit tool key-value store alone leaves capture and loading up to your tools.
 
-## Retention and limits
+Use `harnest.Lifecycle.Memory` in Go or `lifecycle.memory` in the Python and Node SDKs. [Lifecycle feature reference](/harnest/reference/lifecycle#typed-runtime-providers-and-lifecycle-features)
 
-Set `expires_at` to hide expired memories, then purge them for physical deletion. Session deletion does not erase memory. See [record and pagination limits](/harnest/reference/api/memory#retention-and-limits).
+---
 
-Use a separate database for evaluations that write memories.
+## Delete stored memories
 
-## Run trusted storage maintenance
+When a user removes a remembered preference or closes an account, use your backend to remove the relevant scope and keys. Custom memory store providers expose a delete hook across all three languages (`Delete` on `harnest.MemoryStoreHooks` in Go, `delete` on `lifecycle.memory_store` in Python, and `delete` on `lifecycle.memoryStore` in TypeScript). Apply your application's retention and deletion rules to memories independently of session expiry.
 
-These Python provider methods are for trusted application code—not built-in HTTP endpoints or generated Agent Tools. Any route you add must enforce authentication and authorization.
-
-Use [MemoryStore.delete_all](/harnest/reference/api/memory#memorystore-delete_all) for one namespace or [delete_user](/harnest/reference/api/memory#memorystore-delete_user) for account erasure. Use [purge_expired](/harnest/reference/api/memory#memorystore-purge_expired) for bounded cleanup sweeps.
-
-Sweep expired records using your configured provider:
-
-```python
-from harnest.memory import MemoryScope, MemoryStore
-
-async def purge_namespace(store: MemoryStore, scope: MemoryScope) -> int:
-    """Sweep expired records in an application-authorized namespace."""
-    cursor, removed = None, 0
-    while True:
-        page = await store.purge_expired(scope, limit=100, after=cursor)
-        removed += page.deleted
-        cursor = page.next_cursor
-        if cursor is None:
-            return removed
-```
-
-Schedule repeated sweeps with your maintenance worker or [Harnest cron](/harnest/build/scheduled-tasks).
-
-Before account erasure, authorize the owner and revoke writes to prevent new memories. Redis deletes namespaces in batches; retry after a partial failure. Deletion does not erase backups, database logs, transcripts, or previously returned copies.
-
-## Handle connection failures
-
-[`MemoryStorageError`](/harnest/reference/api/memory#memorystorageerror) can mean the database committed but its acknowledgement was lost. Read the key again before retrying, and use revision checks to avoid overwriting a later update. Harnest does not automatically replay Redis writes after a lost acknowledgement.
-
-## Implement a custom provider
-
-Implement the [MemoryStore contract](/harnest/reference/api/memory#memorystore) and its associated record, scope, and error types.
-
-Register your provider with [`@lifecycle.storage.memory`](/harnest/reference/api/lifecycle#storage-memory). Follow [`MemoryStore`](/harnest/reference/api/memory#memorystore) for isolation, atomic revisions, and detached results; subclassing is optional. Keep explicit [`MemoryScope`](/harnest/reference/api/memory#memoryscope) values in trusted code.
-
-Run the bundled conformance suite against an isolated real database:
-
-```python
-import unittest
-
-from harnest.testing import MemoryStoreConformanceMixin
-from my_storage import MyMemoryStore
-
-class CustomMemoryTests(MemoryStoreConformanceMixin,
-                        unittest.IsolatedAsyncioTestCase):
-    async def make_store(self):
-        """Return an unstarted provider for an isolated test database."""
-        return MyMemoryStore(...)
-```
-
-The mixin uses a unique application scope per test. Add test-data cleanup and provider-specific crash, rollback, and connection-loss checks; also verify your deployment's persistence settings.
-
-## API reference
-
-See `harnest_postgres`, `harnest_redis` for signatures, options, and return values.
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for full memory store signatures.

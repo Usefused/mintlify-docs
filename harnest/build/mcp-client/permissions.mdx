@@ -1,0 +1,368 @@
+---
+title: "Limit which MCP tools the agent can use"
+sidebarTitle: "Permissions"
+description: "Hide tools from everyone, ask before dangerous ones, or decide for each user."
+---
+
+By default, an agent sees every tool exposed by a connected MCP server—including destructive operations or new tools added upstream later. Restrict access globally with `allowTools` and `denyTools`, grant tools per signed-in user with `permission` and `toolPermissions`, or pause for human confirmation with `approval`.
+
+---
+
+## Hide tools from everyone
+
+List the exact remote tool names in `allowTools` (and optionally block specific ones with `denyTools`). The agent never sees unlisted tools, even if the server adds new ones later.
+
+In declarative YAML (`mcp/catalog.yaml`):
+
+```yaml mcp/catalog.yaml
+transport: streamable_http
+url: https://mcp.example.com/mcp
+headersEnv:
+  Authorization: "Bearer ${CATALOG_MCP_TOKEN}"
+allowTools:
+  - search_products
+  - get_product
+denyTools:
+  - delete_product
+```
+
+Folder projects in Go, Python, and TypeScript all discover `mcp/catalog.yaml` automatically. To configure the same allowlist and denylist in code—via `mcp/catalog.go` in Go, or in `agent.py` / `agent.ts` for code-only or embedded apps without an `mcp/` folder:
+
+<CodeGroup dropdown>
+
+```go mcp/catalog.go icon="golang"
+package mcp
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Catalog exposes only read-only product lookup tools from the catalog MCP server.
+var Catalog = harnest.NewMCP(harnest.MCPConfig{
+	Transport:  "streamable_http",
+	URL:        "https://mcp.example.com/mcp",
+	HeadersEnv: map[string]string{"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+	AllowTools: []string{"search_products", "get_product"},
+	DenyTools:  []string{"delete_product"},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model, configure_app
+
+configure_app(
+    mcp_servers={
+        "catalog": {
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/mcp",
+            "headersEnv": {"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+            "allowTools": ["search_products", "get_product"],
+            "denyTools": ["delete_product"],
+        }
+    }
+)
+
+root_agent = Agent("support", instructions="Help customers find products.", model=Model(), mcp_servers=["catalog"])
+```
+
+```ts agent.ts icon="js"
+import { agent, configureApp, model } from "@harnest/sdk";
+
+configureApp({
+  mcpServers: {
+    catalog: {
+      transport: "streamable_http",
+      url: "https://mcp.example.com/mcp",
+      headersEnv: { Authorization: "Bearer ${CATALOG_MCP_TOKEN}" },
+      allowTools: ["search_products", "get_product"],
+      denyTools: ["delete_product"],
+    },
+  },
+});
+
+export default agent({
+  name: "support",
+  instructions: "Help customers find products.",
+  model: model(),
+  mcpServers: ["catalog"],
+});
+```
+
+</CodeGroup>
+
+Run `harnest mcp inspect catalog` to see every remote tool name. `denyTools` always takes precedence over `allowTools`. If an entry in `allowTools` does not exist on the server, Harnest refuses the connection at startup so a typo never goes unnoticed.
+
+---
+
+## Decide for each user
+
+To let everyone search products while allowing only managers to update them, assign permission names on the MCP connection (`permission` for a server-wide default and `toolPermissions` for per-tool overrides), and issue an `AgentRuntimePrincipal` per HTTP request in `http_agent_principal`.
+
+First, declare permissions on the MCP server in `mcp/catalog.yaml`:
+
+```yaml mcp/catalog.yaml
+transport: streamable_http
+url: https://mcp.example.com/mcp
+headersEnv:
+  Authorization: "Bearer ${CATALOG_MCP_TOKEN}"
+permission: catalog.use
+toolPermissions:
+  search_products: catalog.read
+  get_product: catalog.read
+  update_product: catalog.write
+```
+
+Folder projects in all three languages discover `mcp/catalog.yaml` automatically. To declare `Permission` / `ToolPermissions` in code (`mcp/catalog.go` in Go, or `agent.py` / `agent.ts` for code-only or embedded apps):
+
+<CodeGroup dropdown>
+
+```go mcp/catalog.go icon="golang"
+package mcp
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Catalog maps each MCP tool to the permission required to invoke it.
+var Catalog = harnest.NewMCP(harnest.MCPConfig{
+	Transport:  "streamable_http",
+	URL:        "https://mcp.example.com/mcp",
+	HeadersEnv: map[string]string{"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+	Permission: "catalog.use",
+	ToolPermissions: map[string]string{
+		"search_products": "catalog.read",
+		"get_product":     "catalog.read",
+		"update_product":  "catalog.write",
+	},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model, configure_app
+
+configure_app(
+    mcp_servers={
+        "catalog": {
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/mcp",
+            "headersEnv": {"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+            "permission": "catalog.use",
+            "toolPermissions": {
+                "search_products": "catalog.read",
+                "get_product": "catalog.read",
+                "update_product": "catalog.write",
+            },
+        }
+    }
+)
+
+root_agent = Agent("support", instructions="Help manage the catalog.", model=Model(), mcp_servers=["catalog"])
+```
+
+```ts agent.ts icon="js"
+import { agent, configureApp, model } from "@harnest/sdk";
+
+configureApp({
+  mcpServers: {
+    catalog: {
+      transport: "streamable_http",
+      url: "https://mcp.example.com/mcp",
+      headersEnv: { Authorization: "Bearer ${CATALOG_MCP_TOKEN}" },
+      permission: "catalog.use",
+      toolPermissions: {
+        search_products: "catalog.read",
+        get_product: "catalog.read",
+        update_product: "catalog.write",
+      },
+    },
+  },
+});
+
+export default agent({
+  name: "support",
+  instructions: "Help manage the catalog.",
+  model: model(),
+  mcpServers: ["catalog"],
+});
+```
+
+</CodeGroup>
+
+Next, grant permissions for each authenticated caller in `lifecycle/permissions.*`:
+
+<CodeGroup dropdown>
+
+```go lifecycle/permissions.go icon="golang"
+package lifecycle
+
+import (
+	"context"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers the HTTP agent runtime principal hook for per-user MCP permissions.
+func init() {
+	harnest.Lifecycle.HTTPAgentRuntimePrincipal(func(_ context.Context, hc *harnest.HTTPHookContext) (*harnest.AgentRuntimePrincipal, error) {
+		perms := []string{"catalog.read"}
+		// Grant write permission only to callers carrying the manager role claim.
+		if hc.Principal.Claims["role"] == "manager" {
+			perms = append(perms, "catalog.write")
+		}
+		return &harnest.AgentRuntimePrincipal{
+			Subject:     hc.Principal.UserID,
+			Permissions: perms,
+		}, nil
+	})
+}
+```
+
+```python lifecycle/permissions.py icon="python"
+from harnest.sdk import lifecycle
+
+
+@lifecycle.http_agent_principal
+def grant_catalog_permissions(_ctx, req):
+    """Grant catalog read access to everyone and write access to managers."""
+    principal = req.get("principal") or {}
+    claims = principal.get("claims") or {}
+    permissions = ["catalog.read"]
+    # Grant write permission only to callers carrying the manager role claim.
+    if claims.get("role") == "manager":
+        permissions.append("catalog.write")
+    return {
+        "agent_principal": {
+            "subject": principal.get("user_id", ""),
+            "permissions": permissions,
+        }
+    }
+```
+
+```ts lifecycle/permissions.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.httpAgentPrincipal((_ctx, req) => {
+  const principal = (req.principal ?? {}) as { user_id?: string; claims?: Record<string, unknown> };
+  const permissions = ["catalog.read"];
+  // Grant write permission only to callers carrying the manager role claim.
+  if (principal.claims?.role === "manager") {
+    permissions.push("catalog.write");
+  }
+  return {
+    agent_principal: {
+      subject: principal.user_id ?? "",
+      permissions,
+    },
+  };
+});
+```
+
+</CodeGroup>
+
+Harnest checks `toolPermissions` first (matching either the prefixed or unprefixed remote name) and falls back to the server-wide `permission`. When an active `AgentRuntimePrincipal` is enforced, any MCP tool with neither a `toolPermissions` entry nor a server-wide `permission` is unavailable to every caller—protecting you if the remote server introduces new tools later.
+
+Your own local tools in `tools/` also participate in the same permission check. See [Limit permissions](/harnest/runtime/agent-runtime-principals) for full principal enforcement setup (including `server.agentPrincipal: required`).
+
+---
+
+## Ask a person first
+
+Require human approval before specific remote tools run by adding an `approval` policy.
+
+In `mcp/catalog.yaml`:
+
+```yaml mcp/catalog.yaml
+transport: streamable_http
+url: https://mcp.example.com/mcp
+headersEnv:
+  Authorization: "Bearer ${CATALOG_MCP_TOKEN}"
+approval:
+  required: true
+  message: "Change the product catalog?"
+  tools:
+    - update_product
+    - delete_product
+  onDeny: tell_model
+```
+
+Folder projects in all three languages discover `mcp/catalog.yaml` automatically. To configure approval in code (`mcp/catalog.go` in Go, or `agent.py` / `agent.ts` for code-only or embedded apps):
+
+<CodeGroup dropdown>
+
+```go mcp/catalog.go icon="golang"
+package mcp
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Catalog requires human approval before modifying or deleting products.
+var Catalog = harnest.NewMCP(harnest.MCPConfig{
+	Transport:  "streamable_http",
+	URL:        "https://mcp.example.com/mcp",
+	HeadersEnv: map[string]string{"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+	ApprovalSpec: &harnest.IRApprovalSpec{
+		Required: true,
+		Message:  harnest.String("Change the product catalog?"),
+		Tools:    []string{"update_product", "delete_product"},
+		OnDeny:   harnest.String("tell_model"),
+	},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model, configure_app
+
+configure_app(
+    mcp_servers={
+        "catalog": {
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/mcp",
+            "headersEnv": {"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+            "approval": {
+                "required": True,
+                "message": "Change the product catalog?",
+                "tools": ["update_product", "delete_product"],
+                "onDeny": "tell_model",
+            },
+        }
+    }
+)
+
+root_agent = Agent("support", instructions="Help manage the catalog.", model=Model(), mcp_servers=["catalog"])
+```
+
+```ts agent.ts icon="js"
+import { agent, configureApp, model } from "@harnest/sdk";
+
+configureApp({
+  mcpServers: {
+    catalog: {
+      transport: "streamable_http",
+      url: "https://mcp.example.com/mcp",
+      headersEnv: { Authorization: "Bearer ${CATALOG_MCP_TOKEN}" },
+      approval: {
+        required: true,
+        message: "Change the product catalog?",
+        tools: ["update_product", "delete_product"],
+        onDeny: "tell_model",
+      },
+    },
+  },
+});
+
+export default agent({
+  name: "support",
+  instructions: "Help manage the catalog.",
+  model: model(),
+  mcpServers: ["catalog"],
+});
+```
+
+</CodeGroup>
+
+The agent searches freely, and pauses for human confirmation before running `update_product` or `delete_product`. See [Human in the loop](/harnest/build/human-in-the-loop) for how your app receives and answers approval requests.
+
+- Omit `tools` inside `approval` to require confirmation before *every* tool on that MCP server.
+- Set `onDeny` to `"tell_model"` (default—returns the denial to the model as a tool error so the turn can continue) or `"end_run"` (stops the run immediately with a denied status).
+- If any tool named in `approval.tools` does not exist on the server, the connection fails at startup so a typo cannot silently disable approval.
+
+---
+
+## The server has the last word
+
+All of these controls decide what *your agent* is allowed to call. Your remote MCP server must still authenticate and authorize incoming requests itself. To forward per-caller tokens instead of a shared secret, see [use the caller's own account](/harnest/build/mcp-client#use-the-callers-own-account).

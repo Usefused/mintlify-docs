@@ -1,0 +1,687 @@
+---
+title: "Python SDK reference"
+sidebarTitle: "Python SDK"
+description: "API reference for the zero-dependency Python harnest.sdk package: Agent, Graph, Model, decorators, lifecycle, decide, UnitContext, and Runtime."
+---
+
+The Python SDK (`harnest.sdk`) has zero third-party dependencies and installs offline from the `harnest` binary with `harnest sdk install python`. Import authoring, unit, lifecycle, decision, and embedded runtime APIs from `harnest.sdk` (framework governance adapters live in `harnest.adk` and `harnest.langgraph` — see [Pack governance reference](/harnest/reference/api/governance)).
+
+```python title="Imports"
+from harnest.sdk import (
+    Agent, Graph, Model, configure_app, START, END, # Authoring & app config
+    tool, task, cron, hook,                         # Folder & inline units
+    UnitContext, Suspension, ResumeDecision,        # Execution & HITL
+    Credential, RetryableError, HostError,          # Secrets & errors
+    lifecycle, decide, predicate, choice, score,    # Lifecycle & typed decisions
+    Runtime, RunResult,                             # Embedded runtime
+)
+```
+
+---
+
+## Embedded Runtime and RunResult
+
+Run a native Harnest `Agent` or `Graph` with live Python closures inside your process, open a compiled bundle with `Runtime.from_bundle(directory, **options)`, or govern an existing Google ADK / LangGraph app with `pack=...` (see [Pack governance reference](/harnest/reference/api/governance)).
+
+### Runtime
+
+Boot an embedded runtime, execute or stream turns, resume suspended waits, evaluate offline suites, or expose its HTTP server.
+
+```python title="Runtime, from_bundle & all Runtime methods" expandable
+# Run inside an async entrypoint; start from a native Agent/Graph
+# (or Runtime.from_bundle("./dist/support-agent", ...)):
+async def run_example(root_agent, eval_set):
+    """Demonstrate embedded Runtime lifecycle, execution, streaming, and resumption."""
+    async with Runtime(
+        root_agent,                     # required — Agent, Graph, or ADK/LangGraph target (with pack=)
+        workspace=None,                 # optional — directory enabling local Playground / workspace endpoints
+        editable=False,                 # optional — allow workspace edits when workspace is set
+        units=(),                       # optional — extra UnitDefinition objects to expose
+        pack=None,                      # optional — company Pack CLI/path when governing ADK or LangGraph
+        approval_handler=None,          # optional — callback handling Pack approvals in governed apps
+        binary=None,                    # optional — explicit path to the harnest binary
+        cwd=None,                       # optional — working directory for relative instructions/skills/TLS files
+        env=None,                       # optional — extra environment variables passed to the runtime
+    ) as rt:
+        # Or manually call await rt.start() ... await rt.close()
+
+        # Execute a single turn (returns RunResult):
+        res = await rt.run(
+            "Where is order A-101?",    # required — prompt string or structured input payload
+            session_id="sess-1",        # optional — conversation session ID
+            run_id="",                  # optional — caller-supplied run ID (auto-generated if omitted)
+            user_id="user-1",           # optional — authenticated user scoping sessions & approvals
+            claims=None,                # optional — verified auth claims dict
+            state=None,                 # optional — initial public session state patch
+            metadata=None,              # optional — additional per-turn metadata
+            config=None,                # optional — framework run config (governed ADK/LangGraph)
+            on_event=None,              # optional — callback receiving live event dicts
+        )
+
+        # Stream live event frames ({"type", "data"}) ending with "turn.done":
+        async for event in rt.stream("Check order A-101", session_id="sess-1", user_id="user-1"):
+            ...
+
+        # Resume a suspended human-approval or client-tool turn (returns RunResult):
+        res = await rt.resume(
+            res.suspend["continuation_id"],  # required — from RunResult.suspend
+            session_id="sess-1",             # optional — owning session ID
+            run_id="",                       # optional — run ID
+            user_id="user-1",                # optional — owning user ID
+            claims=None,                     # optional — verified auth claims
+            reason="approval",               # optional — "approval" (default) or "client_tool"
+            approved=True,                   # optional — bool for human-approval waits
+            state=None,                      # optional — state patch on resume
+            payload=None,                    # optional — tool output payload for client-hosted tool waits
+            on_event=None,                   # optional — live event callback
+        )
+
+        # HTTP serving, CLI-formatted output, offline evals & governed properties:
+        base_url = await rt.serve(host="127.0.0.1", port=0, allow_remote=False)
+        eval_res = await rt.evaluate(eval_set, user_id="", config=None)
+        await rt.run_to("Hello", write=print, format="text", session_id="sess-1") # "text", "json", or "ndjson"
+        # Attributes: rt.framework ("harnest" | "adk" | "langgraph"), rt.governed, rt.core (GovernanceCore)
+```
+
+### RunResult
+
+Structured result object returned by `await rt.run(...)` and `await rt.resume(...)`.
+
+```python title="RunResult — all fields"
+RunResult(
+    status="done",        # required — "done", "suspend", or "failed"
+    text="",              # optional — final assistant reply text
+    output=None,          # optional — structured output value when output_schema is set
+    state_delta={},       # optional — public session state mutations produced by the turn
+    suspend=None,         # optional — dict (continuation_id, message, ...) when status == "suspend"
+    error_code="",        # optional — machine-readable error code when status == "failed"
+    error_message="",     # optional — human-readable error detail when status == "failed"
+    metadata={},          # optional — additional response metadata
+)
+```
+
+For low-level sidecar RPC access (`SidecarClient`, `SidecarError`, `resolve_sidecar_binary`), see [Pack governance reference](/harnest/reference/api/governance#sidecarprotocol-v1).
+
+---
+
+## Agents and graphs
+
+Define single agents, delegated subagents, multi-step workflows, and top-level app configuration in `agent.py` or embedded Python applications.
+
+### Agent
+
+Construct a root or delegated subagent with inline tools, MCP servers, skills, policies, and portable loop controls.
+
+```python title="Agent & PortableAgentOptions — all parameters" expandable
+root_agent = Agent(
+    "support",                                # required — agent identifier
+    instructions="Answer order questions.",   # optional — inline system instructions (mutually exclusive with instruction_file)
+    instruction_file=None,                    # optional — Markdown instruction file path (e.g. "instructions.md")
+    model=default_model,                      # optional — Model instance or model ID string (default: "default")
+    description="Handles order support.",     # optional — shown in A2A cards & subagent routing
+    tools=[lookup_order],                     # optional — tool names, UnitDefinitions, or plain callables
+    subagents=[billing_agent],                # optional — delegated child Agent instances or agent IDs
+    mcp_servers=["catalog"],                  # optional — attached MCP server names
+    skills=["refund-policy"],                 # optional — allowed progressive-disclosure skill IDs
+    sandboxes=["py"],                         # optional — named sandbox profiles
+    permissions=["orders.read"],              # optional — required Agent Runtime Principal permissions
+    hooks={"before_model": [audit_hook]},     # optional — per-agent phase hooks (names, UnitDefinitions, callables)
+    output_schema=None,                       # optional — JSON Schema dict enforcing structured output
+
+    # PortableAgentOptions (**options):
+    history="session",                        # optional — "session" (default), "turn", or "none"
+    input_schema=None,                        # optional — JSON Schema dict validating input
+    output_key=None,                          # optional — session state key receiving output
+    max_steps=None,                           # optional — max model/tool loop iterations
+    max_tokens=None,                          # optional — turn token cap
+    max_tool_concurrency=None,                # optional — max parallel tool calls per step
+    doom_loop_threshold=None,                 # optional — repeated identical tool-call cutoff
+    skill_selection={                         # optional — SkillSelection TypedDict
+        "mode": "decision",                   # "all", "decision", or "keyword"
+        "max_skills": 3,
+        "threshold": 0.5,
+        "instructions": "",
+        "timeout_seconds": 10,
+        "fallback": "keyword",
+        "max_candidates": 20,
+    },
+    compaction={                              # optional — Compaction TypedDict
+        "enabled": True,
+        "trigger_ratio": 0.8,
+    },
+    token_policy={                            # optional — TokenPolicy TypedDict
+        "enabled": True,
+        "observe": True,
+        "enforce": True,
+        "max_input_tokens": 0,
+        "max_output_tokens": 0,
+        "max_total_tokens": 0,
+        "max_model_calls": 0,
+        "context_window": 0,
+        "reserve_output_tokens": 0,
+        "output_token_parameter": "max_tokens", # "max_tokens", "max_completion_tokens", or "max_output_tokens"
+        "keep_recent_turns": 0,
+        "max_tool_result_chars": 0,
+        "on_exceed": "compact",                 # "error", "compact", "truncate", or "warn"
+        "dry_run": False,
+    },
+    output_policy={                           # optional — OutputPolicy TypedDict
+        "tool_activity": True,
+        "subagent_messages": False,
+        "thinking": False,
+        "decision_results": False,
+        "agent_metadata": False,
+        "agent_metadata_mode": "",
+        "persist_raw_agent_metadata": False,
+    },
+)
+```
+
+### Graph
+
+Compose agents, tool units, and fan-in joins into a deterministic directed workflow graph.
+
+```python title="Graph — constructor and fluent builder methods" expandable
+workflow = (
+    Graph(
+        "triage_flow",               # required — graph identifier
+        description="Triage flow",   # optional — workflow summary
+        max_concurrency=4,           # optional — max parallel fan-out branches
+        output_schema=None,          # optional — JSON Schema dict for final graph output
+    )
+    .add_agent("triage", triage_agent)               # add an inline Agent node
+    .add_agent("billing", "billing")                 # reference subagents/billing/ by folder name
+    .add_unit("enrich", enrich_tool)                 # add a tool/unit node (UnitDefinition, callable, or name)
+    .add_join("merge")                               # add a fan-in join barrier
+    .add_edge(START, "triage")                       # unconditional edge from START
+    .add_edge("triage", "billing", route="invoice")  # optional typed route guard (str, bool, int, float, or list)
+    .add_edge("triage", "enrich", route=True)
+    .add_edge("billing", "merge")
+    .add_edge("enrich", "merge")
+    .add_edge("merge", END)
+)
+```
+
+### App configuration
+
+Declare top-level runtime settings, MCP servers, sandboxes, skills, remote agents, extensions, data models, and scheduled crons without replacing live units.
+
+```python title="configure_app — all sections and RuntimeOptions" expandable
+configure_app(
+    runtime={                                # optional — RuntimeOptions TypedDict
+        "server": {"a2a": True, "agui": True, "live": True, "feedback": True},
+        "storage": {},
+        "telemetry": {},
+        "permissions": {},
+        "secrets": [],
+        "auth": {},
+        "agent_card": {},
+        "output_policy": {"tool_activity": True, "thinking": False},
+        "protected_state_keys": ["_internal", "_auth"], # exact session state keys clients cannot overwrite (use runtime["server"]["protectedStatePrefixes"] for prefixes)
+        "feedback_config": {                 # FeedbackConfig TypedDict
+            "enabled": True,
+            "ttl_seconds": 86400,
+            "playground": True,
+            "store": "",
+            "retention_days": 30,
+            "prompt": "",
+            "form": {},
+        },
+        "decisions": {                       # dict[str, DecisionTemplate]
+            "safe": {"kind": "predicate", "prompt": "Is this read-only?"},
+        },
+    },
+    mcp_servers={                                                                                    # optional — streamable_http, sse, stdio, openapi; supports oauth: MCPOAuth
+        "catalog": {"transport": "streamable_http", "url": "https://mcp.example.com/mcp", "oauth": {"enabled": True, "scopes": ["read"]}},
+    },
+    sandboxes={"py": {"provider": "docker", "language": "python"}},                                  # optional
+    remote_agents={"billing": {"url": "https://billing.example.com"}},                               # optional
+    skills={},                                                                                       # optional
+    extensions={},                                                                                   # optional
+    data_models={},                                                                                  # optional
+    crons={"nightly": {"schedule": "0 9 * * *", "task": "send_receipt"}},                            # optional
+)
+```
+
+### Configuration types
+
+Exported `TypedDict` and `Literal` helpers in `harnest.sdk` for static type checking: `Compaction`, `Retry`, `MCPOAuth`, `TokenPolicy`, `OutputPolicy`, `SkillSelection`, `FeedbackConfig`, `RuntimeOptions`, and `ProviderKind`. Additional portable option types (`DecisionTemplate`, `PortableAgentOptions`, `PortableModelOptions`) can be imported from `harnest.sdk.portable`.
+
+Constants: `START = "START"`, `END = "END"`, `LIFECYCLE_PHASES`, `REDACTED_CREDENTIAL_VALUE = "[REDACTED]"`.
+
+---
+
+## Models
+
+Configure built-in HTTP models (OpenAI, OpenAI-compatible gateways, Ollama, Anthropic, Gemini) and private TLS certificates. For cloud SDKs (AWS Bedrock, Vertex AI, Azure OpenAI) or custom packages like LiteLLM, plug your client in through `@lifecycle.model_provider`.
+
+### Model
+
+Stores environment-variable names only (never raw secrets). `base_url_env`, `api_key_env`, and `model_env` default to `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL` only when `provider` is `"openai"`, `"openai_compatible"`, or `"openai-compatible"`; other providers must name their environment variables explicitly.
+
+```python title="Model & PortableModelOptions — all parameters" expandable
+default_model = Model(
+    "default",                         # optional — stable IR model ID (default: "default")
+    provider="openai_compatible",      # optional — "openai", "openai_compatible", "anthropic", "gemini", "ollama", or a @lifecycle.model_provider name
+    model="gpt-4o",                    # optional — literal fallback model slug (default: "gpt-4o")
+    api_style="chat_completions",      # optional — "chat_completions" (default), "responses", "anthropic_messages", or "gemini"
+    base_url=None,                     # optional — literal endpoint URL (or set base_url_env)
+    base_url_env="OPENAI_BASE_URL",    # optional — env var overriding base_url
+    api_key_env="OPENAI_API_KEY",      # optional — env var holding API key (never pass raw secrets)
+    model_env="OPENAI_MODEL",          # optional — env var overriding model
+    headers_env={"X-Tenant": "TENANT_ID"}, # optional — env-expanded HTTP headers ("VAR" or "${VAR}")
+    temperature=0.2,                   # optional — sampling temperature
+    max_output_tokens=2048,            # optional — max completion tokens
+    ca_file="certs/ca.pem",            # optional — private CA certificate path
+    cert_file="certs/client.pem",      # optional — mutual TLS client certificate path
+    key_file="certs/client.key",       # optional — mutual TLS client private key path
+
+    # PortableModelOptions (**options):
+    top_p=0.9,                         # optional — nucleus sampling
+    thinking=False,                    # optional — enable provider thinking/reasoning
+    thinking_enabled=False,            # optional — tri-state thinking toggle (overrides thinking)
+    thinking_budget=1024,              # optional — reasoning token budget
+    reasoning_effort="medium",         # optional — reasoning effort level
+    prompt_cache=True,                 # optional — opt-in prompt caching
+    retry={                            # optional — Retry TypedDict
+        "max_attempts": 3,
+        "initial_backoff_ms": 250,
+    },
+)
+```
+
+---
+
+## Unit decorators (tool, task, cron, hook)
+
+Each decorator works bare (`@tool`), as a factory (`@tool(description="...")`), or as a direct call (`tool(fn, ...)`), returning a `UnitDefinition`.
+
+### Decorators and options
+
+All keyword arguments for `@tool`, `@task`, `@cron`, and `@hook`.
+
+```python title="@tool, @task, @cron & @hook — all arguments" expandable
+# Server tool (tools/refund_order.py):
+@tool(
+    name="refund_order",                   # optional — defaults to function / file name
+    description="Refund a customer order.",# optional — defaults to docstring
+    input={"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}, # optional — inferred from type hints if omitted
+    on_resume=resume_refund,               # optional — handler(ctx, decision: ResumeDecision) for mid-call ctx.request_approval
+    approval="Refund order {order_id}?",   # optional — pre-call human confirmation ({field} placeholders)
+    on_deny="tell_model",                  # optional — "tell_model" (default) or "end_run"
+    approval_timeout_seconds=600,          # optional — approval wait TTL in seconds
+    client_tool=False,                     # optional — True for schema-only client-executed tool
+    client_tool_timeout_seconds=120,       # optional — client tool wait TTL in seconds
+    permission="orders.refund",            # optional — required Agent Runtime Principal permission
+    private_input=False,                   # optional — True implies client_tool=True; one-shot client input excluded from history/telemetry
+    private_input_response=None,           # optional — confirmation text returned to model (non-empty string implies private_input=True and client_tool=True)
+    output_schema=None,                    # optional — JSON Schema dict for tool output
+    durable=False,                         # optional — True to journal result for crash replay
+    timeout_seconds=30,                    # optional — per-call execution deadline
+)
+async def refund_order(ctx: UnitContext, order_id: str) -> dict:
+    return {"status": "refunded", "order_id": order_id}
+
+# Queued background task (tasks/send_receipt.py):
+@task(
+    name="send_receipt",                   # optional — defaults to function / file name
+    description="Send an order receipt.",  # optional — defaults to docstring
+    input=None,                            # optional — JSON Schema dict (inferred from type hints if omitted)
+    queue="default",                       # optional — queue name (default: "default")
+    max_retries=3,                         # optional — 0..100 (default: 3)
+    durable=False,                         # optional — journal task execution
+    timeout_seconds=60,                    # optional — execution deadline
+)
+async def send_receipt(ctx: UnitContext, order_id: str) -> dict:
+    return {"sent": order_id}
+
+# Scheduled or dynamic cron job (cron/daily_report.py):
+@cron(
+    name="daily_report",                   # optional — defaults to function / file name
+    description="Daily summary report.",   # optional — defaults to docstring
+    schedule="0 9 * * 1-5",                # optional — five-field UTC cron schedule (omit if dynamic=True)
+    dynamic=False,                         # optional — True for dynamically created schedules
+    agent_managed=False,                   # optional — True to let the agent create/manage schedules
+    queue="default",                       # optional — default: "default"
+    max_retries=3,                         # optional — default: 3
+    durable=False,                         # optional
+    timeout_seconds=60,                    # optional
+)
+async def daily_report(ctx: UnitContext) -> str:
+    return "ok"
+
+# Private host-invoked hook unit (never exposed to models):
+@hook(
+    name="audit_hook",                     # optional
+    description="Audit hook.",             # optional
+    input=None,                            # optional — JSON Schema dict
+    durable=False,                         # optional
+    timeout_seconds=30,                    # optional
+)
+async def audit_hook(ctx: UnitContext, payload: dict) -> dict:
+    return {}
+```
+
+### Errors, suspension, and credentials
+
+Control human-in-the-loop pauses, retryable failures, host callback errors, and redacted secrets.
+
+```python title="Suspension, ResumeDecision, Credential & error helpers"
+# Return Suspension (or ctx.request_approval(...)) from a tool handler to suspend for human approval;
+# Suspension is a return value, not an exception (raising it causes a TypeError):
+suspension = Suspension("Approve refund?", state={"order_id": "A-1"})
+# Passed to on_resume(ctx, decision: ResumeDecision):
+# decision.approved (bool), decision.reason (str), decision.state (dict) — also dict-accessible
+
+cred = Credential("sk-secret")          # str(cred) and repr(cred) emit "[REDACTED]"
+raw_value = cred.reveal()               # returns raw secret string
+
+raise RetryableError("upstream 503")    # marks error transient (retryable=True) for task/cron backoff
+err = retryable(RuntimeError("timeout"))# wraps an existing exception as retryable
+# HostError(message, kind="error", op="") is raised when a host callback fails
+```
+
+---
+
+## Execution context (UnitContext)
+
+Every tool, task, cron, and hook handler receives `ctx: UnitContext` along with the parsed input dict (or typed arguments inferred from your function signature).
+
+```python title="All attributes and methods on UnitContext" expandable
+async def inspect_context(ctx: UnitContext, send_receipt, payload: dict):
+    """Show every metadata attribute and host-service helper exposed on UnitContext."""
+    # Identity, metadata & logging:
+    ctx.unit               # executing unit name
+    ctx.invocation_id      # shared ID across one agent run
+    ctx.call_id            # unique ID for this tool/task call
+    ctx.session_id         # owning conversation session ID
+    ctx.idempotency_key    # replay-stable key for external writes
+    ctx.framework          # executing runtime name
+    ctx.agent_name         # active agent name
+    ctx.parent_agent_name  # delegating parent agent name (empty for root)
+    ctx.depth              # subagent nesting depth (0 for root)
+    ctx.is_root            # True when running in the root agent
+    ctx.principal          # authenticated caller ID (str | None)
+    ctx.metadata           # invocation metadata dict
+    ctx.deadline_ms        # remaining deadline in milliseconds (or None)
+    ctx.cancelled          # True when the call has been cancelled
+    ctx.log("info", "msg")                              # structured log line to stderr
+    await ctx.model_delta("chunk", type="text.delta")   # stream "text.delta" or "reasoning.delta" from @lifecycle.model_provider
+
+    # Tools, approvals, client tools, subagents, tasks, crons & UI:
+    await ctx.tools.call("lookup_order", {"id": "A-1"})                      # call another tool (approvals apply)
+    ctx.request_approval("Approve refund?", state={"id": "A-1"})             # suspend for durable human approval
+    await ctx.request_approval_live("Approve?", input=payload, state={})     # inline approval decision (keyword-only input/state)
+    await ctx.client_tool("browser_open", {"url": "..."})                    # call client-hosted tool
+    child = await ctx.start_subagent("billing", timeout_seconds=60)          # turn-local ChildAgent (run, resume, close)
+    ctx.defer_task("send_receipt", {"id": "A-1"}, queue=None, delay_ms=None) # enqueue after tool succeeds
+    await ctx.tasks.defer("send_receipt", payload, queue="default", delay_ms=0) # enqueue immediately
+    handle = await ctx.tasks.create(name="...", target=send_receipt, arguments=payload)
+    out = await handle.run()
+    await ctx.cron.create(name="...", target=handle, schedule="0 9 * * *")   # dynamic schedule
+    await ctx.ui.emit({"type": "progress", "pct": 50})                       # immediate UI event (<= 64 KiB)
+    ctx.emit_ui({"type": "progress", "pct": 100})                            # synchronous deferred ui_event effect applied on done
+
+    # State, lease, journal, credentials, assets, memory, skills & host services:
+    ctx.state              # namespace, get, set, update, delete, server_get, server_set, server_delete, server_snapshot
+    ctx.lease              # SessionLease: snapshot, patch_state, replace_state, replace_application_data, patch_server_state, replace_server_state
+    ctx.journal            # durable key-value: await ctx.journal.get(key), await ctx.journal.put(key, value)
+    ctx.credentials        # await ctx.credentials.get(name, scopes=...), await ctx.credentials.resolve(name, scopes=...) -> Credential
+    ctx.assets             # get, put(data, mime_type=..., filename="", id=""), stat, delete, url(asset_id, ttl_seconds=0)
+    ctx.memory             # await ctx.memory.search(scope, prefix="", limit=0), await ctx.memory.store(scope, key, value)
+    ctx.skills             # list, load, load_resource, record_outcome, propose
+    ctx.mcp("catalog")     # call, read_resource, get_prompt
+    ctx.sandboxes["py"]    # await ctx.sandboxes["py"].run(code, files=None)
+    ctx.storage("orders")  # dynamic proxy for custom store methods
+    await ctx.resource("db") # fetch named managed resource projection
+```
+
+---
+
+## Unified lifecycle
+
+`lifecycle` is the single entry point for phase hooks, background features, and runtime providers inside `lifecycle/*.py` or embedded apps. See the [Lifecycle reference](/harnest/reference/lifecycle) for cross-language signatures.
+
+### Phase hooks
+
+Decorate sync or async functions with `@lifecycle.<phase>` or `@lifecycle.on(phase, ...)` across all 27 canonical phases.
+
+```python title="27 phase hooks & decorator options" expandable
+from harnest.sdk import UnitContext, lifecycle
+
+# Use @lifecycle.<phase> on its own function (or pass a callable directly with lifecycle.<phase>(fn)).
+# Optional kwargs: order=0 (ascending), name=None, description=None, timeout_seconds=None.
+# Or pass the phase name explicitly: @lifecycle.on("before_model", order=-10).
+@lifecycle.before_model(order=-10)
+async def inspect_model(ctx: UnitContext, payload: dict) -> dict:
+    """Inspect or modify outgoing model requests before dispatch."""
+    return {}
+
+async def fn(ctx: UnitContext, payload: dict) -> dict:
+    """Handle one lifecycle phase invocation."""
+    return {}
+
+# Auth & HTTP:
+lifecycle.authenticate(fn)              # verify caller credentials
+lifecycle.http_scope(fn)                # HTTP scope check
+lifecycle.before_http(fn)               # inspect/rewrite incoming HTTP request
+lifecycle.after_http(fn)                # inspect/modify HTTP response
+lifecycle.on_http_error(fn)             # observe HTTP error
+lifecycle.http_agent_principal(fn)      # grant AgentRuntimePrincipal permissions
+
+# Agent & Model:
+lifecycle.before_invoke(fn)             # before agent run starts
+lifecycle.after_invoke(fn)              # after agent run completes
+lifecycle.on_event(fn)                  # observe or drop streamed events
+lifecycle.on_error(fn)                  # observe agent error
+lifecycle.before_model(fn)              # inspect/modify messages, model, tools, or short-circuit
+lifecycle.after_model(fn)               # inspect/modify model response
+lifecycle.on_model_error(fn)            # observe model error
+
+# Tool & MCP:
+lifecycle.before_tool(fn)               # inspect/rewrite tool input or block execution
+lifecycle.after_tool(fn)                # inspect/rewrite tool output
+lifecycle.on_tool_error(fn)             # observe tool error
+lifecycle.before_mcp(fn)                # inspect/modify MCP call
+lifecycle.after_mcp(fn)                 # inspect/modify MCP result
+lifecycle.on_mcp_error(fn)              # observe MCP error
+
+# Sessions, Feedback & Online Eval:
+lifecycle.before_create_session(fn)     # customize session visibility or TTL
+lifecycle.before_list_sessions(fn)      # filter/include hidden sessions
+lifecycle.session_created(fn)           # observe new session
+lifecycle.feedback_configure(fn)        # configure runtime feedback
+lifecycle.feedback_before(fn)           # validate/rewrite incoming feedback
+lifecycle.feedback_after(fn)            # observe saved feedback
+lifecycle.feedback_on_error(fn)         # observe feedback error
+lifecycle.online_eval(fn)               # score completed run
+```
+
+### Background features and output policy
+
+Configure background models, long-term memory, compaction, online evaluation, skill learning, and client output visibility.
+
+```python title="6 lifecycle features & output_policy — all parameters" expandable
+from harnest.sdk import (
+    Model,
+    capture_workflow,
+    decide_skill,
+    draft_skill,
+    every_turns,
+    extract_memory,
+    judge_run,
+    lifecycle,
+    near_context_limit,
+    record_scores,
+    sample_runs,
+    save_proposal,
+    summarize_history,
+)
+
+# Background models (small for memory/compaction/drafts; decision for evals/decisions):
+lifecycle.small_model(Model("small", model_env="SMALL_MODEL", base_url_env="SMALL_MODEL_BASE_URL"))
+lifecycle.decision_model(Model("decision", model_env="DECISION_MODEL", base_url_env="DECISION_MODEL_BASE_URL"))
+
+# Long-term memory (every step accepts a callable, UnitDefinition, or cross-language hook name):
+lifecycle.memory(
+    capture={"preferences": "Lasting user preferences"}, # required with save unless custom extract
+    idle_minutes=30,                # optional — idle window before reading remaining turns (default: 30)
+    max_bytes=4000,                 # optional — max bytes injected by load (default: 4000)
+    when=every_turns(10),           # optional — default: every_turns(10)
+    extract=extract_memory,         # optional — default: extract_memory (small model)
+    save=my_save_fn,                # optional — persist snapshot to your store (off without save)
+    load=my_load_fn,                # optional — load user facts before answering
+)
+
+# History compaction:
+lifecycle.compaction(
+    keep_messages=4,                # optional — recent messages kept verbatim (default: 4)
+    when=near_context_limit(0.8),   # optional — trigger condition (default: near_context_limit(0.8))
+    summarize=summarize_history,    # optional — default: summarize_history (small model)
+)
+
+# Online evaluation & improvement:
+lifecycle.evals_improvement(
+    checks={"helpful": "Did the agent answer the user clearly?"}, # yes/no rubric checks
+    pass_score=0.5,                 # optional — pass threshold for `harnest test --evals` (default: 0.5)
+    daily_limit=None,               # optional — max live evaluator calls/day UTC (None/0 = unlimited)
+    version=None,                   # optional — bump when custom evaluator logic changes
+    select=sample_runs(0.1),        # optional — sampling filter (default: sample_runs(0.1))
+    judge=judge_run,                # optional — default: judge_run (decision model)
+    on_result=record_scores,        # optional — default: record_scores
+)
+
+# Learned skills from repeated workflows:
+lifecycle.skills_improvement(
+    scope="agent",                  # optional — "agent" (default) or "user"
+    capture=capture_workflow,       # optional — extract workflow from finished run
+    decide=decide_skill(5),         # optional — or same_tool_sequence(5) (no decision model)
+    draft=draft_skill,              # optional — draft skill markdown (small model)
+    on_proposal=save_proposal,      # optional — save_proposal (human review) or release_skill (auto-publish)
+)
+
+# Output visibility policy:
+lifecycle.output_policy({
+    "tool_activity": True,          # optional — expose tool calls/results to clients
+    "subagent_messages": False,     # optional — default: False
+    "thinking": False,              # optional — default: False
+    "decision_results": False,      # optional — default: False
+    "agent_metadata": False,        # optional — default: False
+    "agent_metadata_mode": "",      # optional
+    "persist_raw_agent_metadata": False, # optional — default: False
+})
+```
+
+### Portable runtime providers
+
+Plug in custom LLM SDKs (Bedrock, Vertex, Azure, LiteLLM, company wrappers), stores, token controls, credentials, routes, sandboxes, telemetry, and evaluators through `lifecycle`.
+
+```python title="22 typed runtime providers on lifecycle" expandable
+# Models (2):
+@lifecycle.model_provider("company") # async (ctx, req) -> {"text", "reasoning", "tool_calls", "usage"}; call await ctx.model_delta(...)
+async def company_llm(ctx: UnitContext, req: dict) -> dict: ...
+
+lifecycle.model_lifecycle("default", before=..., after=..., on_error=..., close=...) # accepts object, dict, or kwargs
+
+# Storage & durability (6) — each accepts an object, dict, or keyword hooks:
+lifecycle.session_store(get=..., put=..., list=..., delete=..., get_journal=..., put_journal=...)
+lifecycle.asset_store(get=..., put=..., delete=...)
+lifecycle.memory_store(get=..., put=..., search=..., delete=...)
+lifecycle.durability_store(
+    save_run_status=..., get_run_status=..., list_run_statuses=...,
+    save_wait=..., get_wait=..., list_waits=..., delete_wait=...,
+    acquire_lease=..., release_lease=...,
+    save_a2a_task=..., get_a2a_task=..., list_a2a_tasks=...,
+)
+lifecycle.durability_codec(encode=..., decode=...) # both encode and decode required
+lifecycle.custom_store("orders", orders_repo)      # callable/decorator, method dict, or object for ctx.storage("orders")
+
+# Token & request policy (5) — decorator or direct call:
+@lifecycle.token_counter("default")      # (ctx, data) -> {"tokens": int, "estimated": bool}
+async def count_tokens(ctx: UnitContext, data: dict) -> dict: ...
+
+@lifecycle.token_observer("default")     # (ctx, report) -> None
+async def observe_tokens(ctx: UnitContext, report: dict) -> None: ...
+
+@lifecycle.tool_selector("default")      # (ctx, data) -> list[tool_schema]
+async def select_tools(ctx: UnitContext, data: dict) -> list: ...
+
+@lifecycle.request_transform("default")  # (ctx, data) -> {"messages": ..., "tools": ...} or None
+async def transform_request(ctx: UnitContext, data: dict) -> dict | None: ...
+
+@lifecycle.token_scope("default")        # (ctx, req) -> TokenPolicy patch dict
+async def resolve_token_scope(ctx: UnitContext, req: dict) -> dict: ...
+
+# Capabilities & runtime infra (5):
+@lifecycle.credentials                   # (ctx, req) -> str | Credential
+async def resolve_credential(ctx: UnitContext, req: dict) -> str: ...
+
+lifecycle.skill_source("internal", list=..., load=..., resource=...)
+
+@lifecycle.sandbox_provider("docker")    # (ctx, req) -> {"stdout", "stderr", "exit_code", ...}
+async def run_sandbox(ctx: UnitContext, req: dict) -> dict: ...
+
+@lifecycle.http_route("/custom/health")  # (ctx, req) -> {"status", "headers", "body"} (bytes auto-base64)
+async def custom_health(ctx: UnitContext, req: dict) -> dict: ...
+
+lifecycle.resource("db", start=..., close=..., get=...)
+
+# Telemetry, interaction & evals (4):
+lifecycle.telemetry(export=..., shutdown=...)      # or @lifecycle.telemetry bare decorator
+lifecycle.interaction(approve=..., client_tool=...)
+
+@lifecycle.online_evaluator                        # (ctx, lease) -> scores dict
+async def evaluate_run(ctx: UnitContext, lease: dict) -> dict: ...
+
+@lifecycle.eval_exporter                           # (ctx, event) -> None
+async def export_eval(ctx: UnitContext, event: dict) -> None: ...
+```
+
+### Built-in feature steps
+
+Use built-in step helpers directly or `await` them inside your own wrapper function to customize part of a pipeline.
+
+```python title="Built-in feature step helpers"
+# Memory:     every_turns(n), await extract_memory(ctx, data)
+# Compaction: near_context_limit(ratio), await summarize_history(ctx, data)
+# Evals:      sample_runs(rate), await judge_run(ctx, run), await record_scores(ctx, result)
+# Skills:     await capture_workflow(ctx, run), decide_skill(runs=5), same_tool_sequence(runs=5),
+#             await draft_skill(ctx, data), await save_proposal(ctx, proposal), await release_skill(ctx, proposal)
+```
+
+### Typed decisions (decide)
+
+Ask the connected decision model multiple structured questions in one call from any tool or lifecycle hook.
+
+```python title="decide, predicate, choice, score & reusable judges/policies" expandable
+from harnest.sdk import (
+    BoundJudge,
+    ChoicePolicy,
+    DailyBudget,
+    ThresholdPolicy,
+    UnitContext,
+    choice,
+    decide,
+    predicate,
+    score,
+)
+
+async def evaluate_decision(ctx: UnitContext, payload: dict, provider_fn):
+    """Query the connected decision model and apply reusable verdict policies."""
+    # Ask the connected decision model multiple questions in one call:
+    answers = await decide(
+        ctx,
+        payload,                                                         # data passed separately from question text
+        predicate("safe", "Is this action read-only?"),                  # answers["safe"]["predicate"] -> bool
+        choice("route", "Which team should handle this?", "billing", "support"), # variadic choices -> answers["route"]["choice"]
+        score("quality", "Rate helpfulness", min_score=0.0, max_score=1.0),      # answers["quality"]["score"] -> float
+    )
+
+    # Reusable policies & budgeted judges:
+    threshold = ThresholdPolicy(minimum=0.8, inclusive=False)            # threshold.allows(score) -> bool
+    policy    = ChoicePolicy(allowed=("billing", "support"), fallback="support") # policy.resolve(raw) -> str
+    budget    = DailyBudget(max_calls=500)                               # budget.allow() -> bool, budget.remaining() -> int
+    judge     = BoundJudge(provider_fn, predicate("safe", "Read-only?"), budget=budget)
+    result    = await judge.evaluate(payload)                            # or await judge.decide({"input": payload, ...})
+    return answers, threshold, policy, result
+```

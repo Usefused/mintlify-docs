@@ -1,115 +1,148 @@
 ---
-title: "Call from an SDK, MCP, or another app"
-sidebarTitle: "SDK, MCP, and app calls"
-description: "Reuse a deployed Unified App in another Fused app."
+title: "Call from Runtime SDKs, /mcp, or another app"
+sidebarTitle: "SDK, /mcp, and app calls"
+description: "Invoke Fused App functions through the single flat-catalog runtime alongside native service operations."
 ---
 
-Your Unified App can be called directly over REST, or selected by another Fused app. This page covers the second option. For a direct call, follow the [quickstart](/app/unified-apps).
+In Fused v1, Fused App functions live in the exact same flat catalog (`<app-slug>:<function-name>`) as native service operations (`<service-slug>:<operation-key>`). Authorize the function on an **Execution Grant** and call it directly from any Runtime SDK, `POST /v1/execute`, or `POST /mcp`.
 
-## 1. Select the deployed app
+## 1. Authorize the function on an Execution Grant
 
-Add `unified_apps` to the config of the SDK or MCP server that will call it. Choose a name for the call, such as `customer_lookup`, and select the deployed app by name and version:
+Grant callers `<app-slug>:<function-name>` plus the environment's target credential bucket:
 
-```yaml
-apiVersion: fused/v1
-kind: sdk
-name: customer-portal
-version: "1.0.0"
-language: typescript
-bucket: default
-unified_apps:
-  customer_lookup:
-    name: customer-app
-    version: "1.0.0"
+```typescript fused/grants/billing-workload.ts
+import { grant, trust } from "@fused/runtime";
+
+export default grant("billing-workload", {
+  ownerTeam: "team-billing",
+  bucket: "billing-prod",
+  allow: [
+    "acme-billing:getInvoice",
+    "billing-ops:refundInvoice",
+  ],
+  transports: ["runtime", "mcp"],
+  trust: [
+    trust.k8s({
+      name: "prod-worker",
+      provider: "eks-prod",
+      namespace: "billing",
+      serviceAccount: "billing-worker",
+    }),
+  ],
+});
 ```
 
-## 2. Deploy the calling app
+Callers using this Grant can invoke `billing-ops:refundInvoice`, while raw `acme-billing:createRefund` stays strictly private inside `billing-ops`.
 
-Run plan and apply on that SDK or MCP config:
-
-```bash
-fused-cli app plan -f .fused/sdks/customer-portal.yaml --json
-fused-cli app apply -f .fused/sdks/customer-portal.yaml --json
-```
-
-For an existing SDK or MCP, keep its existing config and add `unified_apps`, then increment the consumer's `version`. For MCP, use `kind: mcp`, omit SDK-only `language`, provide the server's `description`, and run the same `app plan` / `app apply` commands with `-f` pointing to that MCP config. Selecting the consumer file keeps deployment scoped when the Unified App's own config is in the same project. Physical `services` can remain alongside these references; they are optional for a consumer containing only hosted apps.
-
-Use the SDK or MCP server's execution token to call it. You do not copy the Unified App's token into this config. The Unified App continues to use its own credential bucket.
-
-## 3. Call the selected app
+## 2. Call through any runtime surface
 
 <Tabs>
-  <Tab title="TypeScript">
-    With your generated SDK client:
-
+  <Tab title="TypeScript (@fused/runtime)">
     ```typescript
-    const result = await sdk.unifiedApps.customer_lookup({ name: "Jane" });
-    ```
+    import { createFused, oidc } from "@fused/runtime";
+    import "./fused/generated";
 
-    Configure `FusedSDK` with your Engine's HTTP origin as `engineUrl` and the SDK execution token as `token`.
+    const fused = createFused({
+      engineUrl: process.env.FUSED_ENGINE_URL!,
+      auth: oidc({ grant: "billing-workload" }),
+    });
+
+    // Identical calling convention for native service ops and Fused App functions.
+    const receipt = await fused.call("billing-ops:refundInvoice", {
+      invoiceId: "inv_123",
+      reason: "duplicate_charge",
+    });
+    ```
   </Tab>
-  <Tab title="Python">
+  <Tab title="Python (fused-runtime)">
     ```python
-    result = await sdk.unified_apps.customer_lookup({"name": "Jane"})
-    ```
+    import os
+    from fused_runtime import create_fused, oidc
 
-    Use `engine_url` and `token` in the client config. A synchronous client can use `sdk.unified_apps.customer_lookup_sync(...)`.
+    fused = create_fused(
+        engine_url=os.environ["FUSED_ENGINE_URL"],
+        auth=oidc(grant="billing-workload"),
+    )
+
+    receipt = fused.call(
+        "billing-ops:refundInvoice",
+        {"invoiceId": "inv_123", "reason": "duplicate_charge"},
+    )
+    ```
   </Tab>
-  <Tab title="MCP">
-    Call the server's `execute` tool:
+  <Tab title="Go (fused-go)">
+    ```go
+    package main
+
+    import (
+    	"context"
+    	"log"
+    	"os"
+
+    	fused "github.com/Usefused/fused-go"
+    )
+
+    // refundInvoice calls the billing-ops:refundInvoice Fused App via the static Go runtime SDK.
+    func refundInvoice(ctx context.Context) error {
+    	client, err := fused.New(fused.Config{
+    		EngineURL: os.Getenv("FUSED_ENGINE_URL"),
+    		Auth:      fused.OIDC(fused.OIDCConfig{Grant: "billing-workload"}),
+    	})
+    	// Fail fast if origin validation or OIDC auth configuration is invalid.
+    	if err != nil {
+    		return err
+    	}
+    	out, err := fused.Call[map[string]any, map[string]any](ctx, client, "billing-ops:refundInvoice", map[string]any{
+    		"invoiceId": "inv_123",
+    		"reason":    "duplicate_charge",
+    	})
+    	if err != nil {
+    		return err
+    	}
+    	log.Printf("refund status: %v", out["status"])
+    	return nil
+    }
+    ```
+  </Tab>
+  <Tab title="Single /mcp">
+    Present a minted JWT with `transports: ["mcp"]` to `POST /mcp`. Agents discover `billing-ops:refundInvoice` via `search_docs` and invoke it via `execute`:
 
     ```json
     {
       "name": "execute",
       "arguments": {
-        "operation": "unified_app:customer_lookup",
-        "input": { "name": "Jane" }
+        "operation": "billing-ops:refundInvoice",
+        "input": { "invoiceId": "inv_123", "reason": "duplicate_charge" }
       }
     }
     ```
   </Tab>
-  <Tab title="REST">
-    POST the following body to `/v1/apps/<consumer-version-id>/executions`, using the SDK or MCP app's token:
-
-    ```json
-    {
-      "operation": "unified_app:customer_lookup",
-      "input": { "name": "Jane" }
-    }
+  <Tab title="Direct REST">
+    ```bash
+    curl -X POST "$FUSED_ENGINE_URL/v1/execute" \
+      -H "Authorization: Bearer $FUSED_TOKEN" \
+      -H "Content-Type: application/json" \
+      -H "Idempotency-Key: $(uuidgen)" \
+      -d '{"operation":"billing-ops:refundInvoice","input":{"invoiceId":"inv_123","reason":"duplicate_charge"}}'
     ```
   </Tab>
 </Tabs>
 
-Check the returned `status` before using `output`. Calls wait for the hosted action and do not retry automatically.
+## 3. Call from another Fused App
 
-## When you deploy a new version
-
-These selections stay on the exact version you chose. When you switch the Unified App's traffic, update this config to select that version and publish a new SDK or MCP version. Otherwise, promote the previously selected Unified App version back.
-
-## Call from another Unified App
-
-Add this entry to the calling Unified App's `fusedConfig` object:
+Inside another App's `useFunction`, invoke `billing-ops:refundInvoice` using the exact same host bridge:
 
 ```typescript
-"unified_apps": {
-  "customer_lookup": { "name": "customer-app", "version": "1.0.0" }
-}
+const receipt = await fused.call("billing-ops:refundInvoice", {
+  invoiceId: ticket.invoiceId,
+  reason: "approved_escalation",
+});
 ```
 
-In its TypeScript, import `fused` from `@fused/unified-app` and call:
+- Engine statically captures `"billing-ops:refundInvoice"` in the calling function's AST manifest at `app plan` time.
+- Both parent and child apps resolve credentials from the caller's presenting Execution Token / Grant buckets—keeping every App environment-agnostic.
+- Nested calls cannot recurse, run synchronously within the parent's deadline, and propagate PII taint values and `usePii(...)` marks back up to the root response boundary.
 
-```typescript
-const result = await fused.callApp("customer_lookup", { name: "Jane" });
-```
-
-Check `result.status` before using `result.output`. Each app uses its own credentials and execution data. Pass any connected-user reference explicitly in the input.
-
-<Accordion title="Permissions and limits">
-  - The actor and owner need `app.unified_app.use` on the selected app, alongside the calling app's normal permissions.
-  - Restricted execution tokens must allow `unified_app:customer_lookup`.
-  - The selected version must be receiving traffic during plan, apply, and execution.
-  - Each config can select up to 16 hosted apps. Call names use lowercase letters, digits, and underscores, start with a letter, and cannot be reserved language names or conflict with another call's `_sync` method.
-  - Execution records belong to the hosted app. Calling it does not grant access to unrelated execution history.
-  - Nested calls cannot recurse. A root execution permits eight app levels and 32 nested calls. Each waiting parent occupies a worker slot, so the Engine needs capacity for the whole chain; a child fails immediately when capacity is unavailable.
-  - Nested calls are synchronous, are not automatically retried, and remain bounded by parent cancellation and deadlines. Replay uses recorded child responses.
-</Accordion>
+<Card title="Attach triggers and schedules" icon="clock" href="/app/unified-apps/schedules">
+  Run Fused Apps automatically from bucket webhooks or cron schedules via `/v1/triggers`.
+</Card>

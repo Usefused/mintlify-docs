@@ -1,183 +1,311 @@
 ---
-title: "Studio in your pack"
-description: "Bundle company components, templates, skills, and service connections into a local Harnest Studio distribution."
+title: "Make a company version of Studio"
+sidebarTitle: "Studio in your Pack"
+description: "Add custom components, skills, services, starter templates, config profiles, bundles, and assistant defaults to Harnest Studio."
 ---
 
-A Harnest pack can combine project hooks with a `studio:` section for a shared component catalog, builder defaults, and UI. Agents and editing sessions remain on each teammate’s device. Load the pack folder during development, then build its branded command for distribution.
+To add your own custom components to Harnest Studio—such as approved tools, Agent Skills, MCP service definitions, starter templates, configuration profiles, or guidance for Studio's assistant—declare them in `studio/studio.yaml` inside your [Pack's original agent](/harnest/build/project-packs/create). When you compile the Pack into a company CLI, Studio ships your catalog alongside the original agent and shows your components at the top of the **Components** sidebar and in **Studio Packs**.
 
-Packs can also [customize Studio's themes, layouts, and views](/harnest/studio/mods). The default Fused interface is itself a bundled Harnest pack. UI contributions are loaded by Studio and remain separate from resources installed into agent projects.
+When you scaffold a Pack with `harnest init support-agent --pack --lang go` (or `--lang python` / `--lang ts`), Harnest automatically creates a commented starter file at `support-agent/studio/studio.yaml` (unless you pass `--minimal`).
 
-[Add a Studio section to a pack](/harnest/build/project-packs/cli#include-your-companys-studio) to launch its UI with `acme studio` and use its project hooks with `acme init`.
+<Frame caption="A Pack's welcome page and company components at the top of Studio's sidebar.">
+  <img src="/images/harnest/studio/company-welcome.png" alt="Studio showing a company welcome page and a catalog of Acme components" />
+</Frame>
 
-Studio catalog loading reads only the manifest and referenced files. **Create agent** invokes Harnest with the loaded packs and runs their project hooks in that command; installing a template resource from the catalog uses the separate reviewed resource-installation flow.
+---
 
-## Choose a resource type
+## Offer a component
 
-| Kind | Contribution |
-| --- | --- |
-| `component` | Native tools, subagents, workflows, or other source files |
-| `extension` | A complete native Harnest Extension directory |
-| `template` | A starting agent containing `agent.py` and `config.yaml` |
-| `agent-skill` | Agent Skills copied into the agent project |
-| `builder-skill` | Markdown guidance supplied to Studio's builder, without copying it into the agent |
-| `service` | Internal MCP or Fused connection source using credential references |
-| `profile` | A reviewed configuration overlay, optionally accompanied by source files |
-| `bundle` | An ordered collection of resources, including resources from other loaded packs |
+This walkthrough adds a custom tool component (`ticket-reference`), an Agent Skill (`tone`), an MCP service definition (`crm-mcp`), a configuration profile (`no-agui`), a starter template (`support-template`), a bundle (`support-kit`), and assistant guidance (`builder-conventions`) to a Pack created with `harnest init support-agent --pack --lang go` (or `--lang python` / `--lang ts`).
 
-The component library and AI builder share a catalog. Selecting a resource by ID prepares a diff from its packaged source.
+<Steps>
+  <Step title="Add the component files and declare them in studio/studio.yaml">
+    Create the source files under `support-agent/studio/` and declare each resource in `support-agent/studio/studio.yaml`. Every `files` entry maps **destination path in the team agent** to **source path relative to `studio/`**.
 
-## Author a pack
+    <CodeGroup>
 
-Create a `pack.yaml` manifest and the text files it references:
+    ```yaml studio/studio.yaml
+    resources:
+      - id: ticket-reference
+        kind: component
+        title: Ticket reference
+        description: Format an internal support ticket reference.
+        files:
+          # Match .go, .py, or .ts to your Pack's language.
+          tools/ticket_reference.go: components/ticket_reference.go
 
-```text
-company-pack/
-├── pack.yaml
-├── components/
-│   └── ticket_reference.py
-└── skills/
-    └── builder.md
+      - id: tone
+        kind: agent-skill
+        title: Support tone
+        description: Match Acme's support tone in customer replies.
+        files:
+          skills/tone/SKILL.md: skills/tone.md
+
+      - id: crm-mcp
+        kind: service
+        title: Acme CRM MCP
+        description: Connect to the internal CRM MCP server.
+        files:
+          mcp/crm.yaml: mcp/crm.yaml
+
+      - id: no-agui
+        kind: profile
+        title: Disable AG-UI endpoint
+        description: Turn off the AG-UI endpoint in config.yaml.
+        config:
+          server:
+            agui: false
+
+      - id: support-template
+        kind: template
+        title: Support agent with ticket references
+        description: Start a support agent with the ticket reference tool.
+        files:
+          # Match .go, .py, or .ts to your Pack's language.
+          tools/ticket_reference.go: components/ticket_reference.go
+
+      - id: support-kit
+        kind: bundle
+        title: Support kit
+        description: Start a support agent with ticket references and tone guidance.
+        includes:
+          - support-template
+          - tone
+
+      - id: builder-conventions
+        kind: builder-skill
+        title: Acme conventions
+        files:
+          conventions.md: components/conventions.md
+    ```
+
+    ```markdown studio/skills/tone.md
+    ---
+    name: tone
+    description: Use when writing customer replies so every answer matches Acme's support tone.
+    ---
+
+    Be clear, concise, and avoid promising delivery dates that are not confirmed by a tool.
+    ```
+
+    ```yaml studio/mcp/crm.yaml
+    transport: streamable_http
+    url: https://crm-mcp.acme.example/mcp
+    headersEnv:
+      Authorization: "Bearer ${CRM_MCP_TOKEN}"
+    allowTools: []
+    denyTools: []
+    ```
+
+    ```markdown studio/components/conventions.md
+    Prefer our ticket reference component when building support agents.
+    Read credentials from environment variables.
+    ```
+
+    </CodeGroup>
+
+    Add the `ticket_reference` tool component in the language matching your Pack (`--lang go`, `--lang python`, or `--lang ts`):
+
+    <CodeGroup dropdown>
+
+    ```go studio/components/ticket_reference.go icon="golang"
+    // Package tools formats internal support ticket references.
+    package tools
+
+    import (
+    	"strings"
+
+    	"github.com/usefused/harnest/sdk/go/harnest"
+    )
+
+    // TicketReferenceInput carries the raw ticket identifier supplied by the model.
+    type TicketReferenceInput struct {
+    	TicketID string `json:"ticket_id" desc:"Internal support ticket identifier"`
+    }
+
+    // TicketReference formats an internal support ticket reference.
+    var TicketReference = harnest.NewTool(func(_ *harnest.Ctx, in TicketReferenceInput) (any, error) {
+    	return map[string]string{
+    		"reference": "SUP-" + strings.ToUpper(strings.TrimSpace(in.TicketID)),
+    	}, nil
+    })
+    ```
+
+    ```python studio/components/ticket_reference.py icon="python"
+    """Format internal support ticket references for team agents."""
+
+    from harnest.sdk import tool
+
+
+    @tool
+    def ticket_reference(ticket_id: str) -> dict[str, str]:
+        """Format an internal support ticket reference."""
+        return {"reference": "SUP-" + ticket_id.strip().upper()}
+    ```
+
+    ```ts studio/components/ticket_reference.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
+
+    // Format an internal support ticket reference for team agents.
+    export default tool({
+      description: "Format an internal support ticket reference.",
+      input: {
+        ticket_id: s.string("Internal support ticket identifier"),
+      },
+      /** Return the normalized SUP-prefixed ticket reference. */
+      async run(_ctx, input) {
+        return { reference: "SUP-" + input.ticket_id.trim().toUpperCase() };
+      },
+    });
+    ```
+
+    </CodeGroup>
+  </Step>
+  <Step title="Preview the catalog as the Pack author">
+    Start Studio against the Pack agent's directory to check your `studio/studio.yaml` and inspect the catalog:
+
+    ```bash
+    harnest studio --workspace ./support-agent
+    ```
+
+    Studio validates `studio/studio.yaml` on startup and prints any error to the terminal without preventing Studio from opening. Restart Studio after editing `studio/studio.yaml` or adding files.
+
+    <Note>
+      Author preview lets you inspect your catalog, themes, layouts, and isolated frames right away. Creating a new agent from a `template` (**Create agent…**) requires the compiled company CLI from the next step, because standard `harnest` does not have the embedded original Pack agent to scaffold from.
+    </Note>
+  </Step>
+  <Step title="Compile the company CLI">
+    [Compile the Pack into a company CLI](/harnest/build/project-packs/cli):
+
+    ```bash
+    harnest compile support-agent --output ./dist/acme
+    ```
+
+    Compilation validates `studio/studio.yaml` strictly (rejecting unknown fields, missing files, symlinks, and paths outside `studio/`), checks every bundle and `builder` setting, and trial-installs every resource (except `builder-skill`) onto a fresh agent created from the original to verify there are no conflicts or invalid settings. Only files explicitly declared in `studio/studio.yaml` are embedded in the binary—build inputs such as `src/` and `node_modules/` stay on your machine.
+  </Step>
+  <Step title="Open Studio with the company CLI and install components">
+    Distribute `./dist/acme` to your team and open Studio in any workspace folder:
+
+    ```bash
+    mkdir -p ./agents
+    ./dist/acme studio --workspace ./agents
+    ```
+
+    Engineers can install your custom components from two places:
+    - **Components sidebar**: company components, skills, services, profiles, templates, and bundles appear at the top under your Pack's name. Click a component to review its diff into the open agent, or click a template (or bundle containing a template) to create a new agent.
+    - **Studio Packs** (in the **Workspace** sidebar menu): opens **Company resources**, where engineers can search the catalog, view active `builder-skill` entries, click **Review installation…** on installable resources, or click **Create agent…** / **Add to this agent…** on templates and bundles that include a template.
+
+    Studio's **Build agent** assistant also receives your catalog and `builder-skill` guidance, so it can recommend and prepare reviewed installations of your company resources during a chat. Every installation shows a diff first and writes files only after you click **Apply changes** (or **Apply to project** from **Build agent**).
+  </Step>
+</Steps>
+
+---
+
+## What you can offer
+
+Declare any combination of components, [Agent Skills](/harnest/build/agent-skills), services, templates, config profiles, bundles, and builder guidance under `resources:` in `studio/studio.yaml`. Studio namespaces every resource ID with the Pack's `metadata.name` (for example, `support-agent/ticket-reference`).
+
+```yaml title="studio/studio.yaml — all 7 supported resource kinds" expandable
+resources:
+  - id: ticket-reference
+    kind: component                 # Key field: files — single capability (tool, SubAgent, task, or schedule)
+    title: Ticket reference
+    files:
+      tools/ticket_reference.go: components/ticket_reference.go
+
+  - id: tone
+    kind: agent-skill               # Key field: files — Agent Skill installed into the agent's skills/ directory
+    title: Support tone
+    files:
+      skills/tone/SKILL.md: skills/tone.md
+
+  - id: crm-mcp
+    kind: service                   # Key field: files — connection files (e.g. mcp/<name>.yaml referencing an env var)
+    title: Acme CRM MCP
+    files:
+      mcp/crm.yaml: mcp/crm.yaml
+
+  - id: support-template
+    kind: template                  # Key field: files — starter files (and optional config.yaml) for new or existing agents
+    title: Support agent template
+    files:
+      tools/ticket_reference.go: components/ticket_reference.go
+
+  - id: no-agui
+    kind: profile                   # Key field: config — YAML mapping overlay merged into config.yaml (preserves comments)
+    title: Disable AG-UI endpoint
+    config:
+      server:
+        agui: false
+
+  - id: support-kit
+    kind: bundle                    # Key field: includes — resource IDs installed together in declaration order
+    title: Support kit
+    includes:                       # Short IDs resolve within the same Pack
+      - support-template
+      - tone
+
+  - id: builder-conventions
+    kind: builder-skill             # Key field: files — Markdown guidance for Build agent (never installed into agent folder)
+    title: Acme conventions
+    files:
+      conventions.md: components/conventions.md
 ```
 
-```yaml pack.yaml
-apiVersion: harnest.dev/pack/v1
-name: acme-support
-version: 1.0.0
-title: Acme support
-requires:
-  studio: ">=0.1,<0.2"
-  harnest: ">=0.3.1,<1"
-studio:
-  resources:
-    - id: ticket-reference
-      kind: component
-      title: Ticket reference
-      description: Format an internal support ticket reference.
-      files:
-        tools/ticket_reference.py: components/ticket_reference.py
-    - id: builder-conventions
-      kind: builder-skill
-      title: Acme builder conventions
-      files:
-        skills/acme-builder/SKILL.md: skills/builder.md
-    - id: team-profile
-      kind: profile
-      title: Team configuration
-      config:
-        server:
-          agui: true
-    - id: support-tools
-      kind: bundle
-      title: Support tools
-      includes:
-        - ticket-reference
-        - team-profile
+### Rules and limits
+
+Resources obey the same [Pack inheritance rules](/harnest/build/project-packs/migrations) as team-authored files, checked automatically by `harnest compile`:
+
+- **No overriding Pack-owned areas**: a resource cannot add `instructions.md`, root agent code files (`.go`, `.py`, `.ts`, `.js`, `.mts`, `.mjs`), `lifecycle/*`, `extensions/*`, starter files (`agent-card.yaml` or package lists), or any file or resource name already defined by the Pack's original agent.
+- **Safe `config.yaml` merging**: a `profile` (`config:`) or `template` (`files: { config.yaml: ... }`) merges nested mappings into `config.yaml` while keeping the team agent's `apiVersion`, `kind`, `metadata`, and `pack` fields intact. It can only fill settings that the Pack's original agent left open.
+- **No secrets in `studio/`**: keep API keys and tokens in environment variables or a secret store—everyone who receives the company CLI can inspect files packaged in it.
+
+---
+
+## Set up the assistant
+
+Add a `builder` block to `studio/studio.yaml` so engineers inherit your company's coding model, gateway URL, CA bundle, and limits automatically:
+
+```yaml title="studio/studio.yaml — shared builder defaults" expandable
+builder:
+  model: openai/company-coding-model    # Default coding model for Build agent
+  api_base: https://ai.acme.example/v1  # Optional OpenAI-compatible gateway URL
+  api_key_env: ACME_AI_KEY              # Env var name engineers set locally (not ${ACME_AI_KEY}; never the secret)
+  ca_bundle: certificates/acme-ca.pem   # Optional PEM CA file relative to studio/ (embedded; no private keys)
+  timeout: 240                          # Optional per-call timeout in seconds (1–1800)
+  max_tokens: 16000                     # Optional max output tokens per call (1–131072)
 ```
 
-Each `files` key is a destination inside the agent project. Its value is a path inside the pack. Paths must refer to supported UTF-8 source files; linked files, path traversal, hidden files, and environment directories are excluded. Studio resource installation does not run `pack.py` hooks or substitute template expressions. Project initialization and upgrades can run explicitly selected pack hooks.
+Local [`HARNEST_BUILDER_*` environment variables](/harnest/studio/builder-configuration) and browser **Configure** settings override Pack defaults.
 
-```python components/ticket_reference.py
-from harnest.agent import tool
-
-
-@tool
-def ticket_reference(ticket_id: str) -> str:
-    """Format an internal support ticket reference."""
-    return "SUP-" + ticket_id.strip().upper()
-```
-
-```markdown skills/builder.md
-Prefer Acme support components for internal ticket handling.
-Use environment references for credentials.
-Review source changes before applying them.
-```
-
-Profiles merge their keys into the existing `config.yaml`; the complete resulting diff is reviewed before application. Put a template before its profile in a bundle to compose a new agent with team defaults. Conflicting file contributions are rejected. Template resources must include `agent.py` and `config.yaml`; add dependency and instruction files as needed.
-
-Use `pack-name/resource-id` to reference another loaded pack. Unqualified bundle members refer to resources in the same pack. Unknown references and cycles fail validation.
-
-For extensions, include the manifest, implementation, and supporting files under `extensions/<name>/`. Use the normal [Harnest Extension contract](/harnest/build/extensions/create). Declare agent dependencies in its dependency file and synchronize the environment before running it; Studio does not install arbitrary packages while loading the catalog.
-
-## Configure the Studio builder for your team
-
-One company pack can contain every component, template, and skill alongside the settings for Studio's own builder agent. Add builder defaults under `studio.builder` in `pack.yaml`:
-
-```yaml
-studio:
-  builder:
-    model: openai/company-coding-model
-    api_base: https://ai.company.example/v1
-    api_key_env: COMPANY_AI_KEY
-    ca_bundle: certificates/company-ca.pem
-    timeout: 240
-    max_tokens: 12000
-```
-
-`model` is a LiteLLM provider/model identifier. `api_base` is the model service's base URL, without embedded credentials or query parameters. `api_key_env` names an environment variable resolved on the employee's device; its value is never included in the company wheel. Standard provider credential variables still work when no builder-specific key is supplied.
-
-`ca_bundle` points to a PEM certificate bundle relative to the pack directory. Put your organization's trusted CA certificates there. Studio validates and snapshots the file, includes it in the company wheel, and passes its trust configuration to the builder's provider client while retaining certificate and hostname verification. Linked files, paths outside the pack, invalid certificates, and private keys are rejected. A CA bundle configures server trust; it does not configure an mTLS client certificate or private key.
-
-`timeout` is the per-call limit in seconds (1–1800); `max_tokens` is the output token budget (1–131072). Omitted fields retain Studio's defaults: 120 seconds and 12000 tokens. A settings-only pack can omit `studio.resources`.
-
-These defaults apply automatically when launching with `--pack` or the packaged company launcher. They configure the **Studio builder**, independently of the model settings inside the agents it creates. Credentials must be available through the device's launch environment.
-
-Local settings take precedence:
-
-| Pack field | Local override |
-| --- | --- |
-| `model` | `HARNEST_BUILDER_MODEL` |
-| `api_base` | `HARNEST_BUILDER_API_BASE` |
-| `api_key_env` lookup | `HARNEST_BUILDER_API_KEY` (the actual key) |
-| `ca_bundle` | `HARNEST_BUILDER_CA_BUNDLE` (a local PEM path) |
-| `timeout` | `HARNEST_BUILDER_TIMEOUT_SECONDS` |
-| `max_tokens` | `HARNEST_BUILDER_MAX_TOKENS` |
-
-Model and budget choices saved in the Studio UI override launch defaults for subsequent requests. Restart Studio after changing its launch environment or pack contents. A local CA override replaces the bundled trust file; include every required CA in the selected bundle.
-
-Multiple packs overlay their declared fields in `--pack` order. Pack names must be unique.
-
-## Validate and try locally
+Because `builder` settings control where source code and API keys are sent, author preview enables them only when you pass `--trust-ui`:
 
 ```bash
-harnest pack validate ./company-pack
-harnest studio --workspace ./agents --pack ./company-pack
+harnest studio --workspace ./support-agent --trust-ui
 ```
 
-Repeat `--pack` to load multiple catalogs. Supply required project-hook options with `--option`, for example `--option team=support`, or use defaults in the pack’s options model. You can also use the standalone `harnest-studio` command from the `harnest-agent-builder` Python package. Both launchers require the Harnest CLI on the device.
+The compiled company CLI (`./dist/acme studio`) always trusts its own embedded settings and does not accept `--trust-ui`.
 
-In Studio, open **Studio Packs** or choose a company resource in the component library. Templates and bundles containing templates offer **Create agent**. Other installable resources offer a reviewed change to the selected agent. Builder skills are active authoring guidance and do not grant permission to execute commands or expose credentials.
+---
 
-Loading a pack freezes its referenced content for that Studio session. Restart Studio to load publisher changes. Catalog discovery and preview do not execute contribution code; installed Python components execute through the agent's normal runtime when used.
+## Update a component later
 
-## Package for your team
+Edit the files under `support-agent/studio/` and [recompile the company CLI](/harnest/build/project-packs/cli):
 
-Set `command: acme-studio` in the example's `pack.yaml`, then build the standalone branded binary:
+- **Studio-only changes**: updating files under `studio/` does **not** change the original agent's digest, so engineers do not need to run `acme upgrade` on existing projects. They restart Studio with the new company CLI and re-run **Review installation…** to pull updated resource files.
+- **Original agent changes**: if you also changed the original agent itself, follow the [Pack upgrade workflow](/harnest/build/project-packs/migrations#upgrade-to-a-new-version).
 
-```bash
-harnest pack build ./company-pack --output ./dist
-./dist/acme-studio studio --workspace ./agents
-```
+Studio records each installed resource's version and file SHA-256 digests in `harnest-studio.lock` inside the team agent. If an engineer modified an installed file locally, Studio refuses to overwrite it and asks them to merge the change manually or delete the file and reinstall. Settings merged into `config.yaml` remain freely editable by the team, and files removed from a later version of a resource stay in projects that already installed them.
 
-By default (`--format binary`), `harnest pack build` embeds Harnest and the pack folder into a single `./dist/acme-studio` executable so teammates do not need to install Harnest separately. It excludes caches, build output, virtual environments, `.env` files, and `node_modules/`. The executable attaches the embedded pack to `init`, `upgrade`, and `studio` automatically.
+---
 
-Pass `--format wheel` if you prefer the lightweight `harnest-pack-acme-support` Python launcher wheel instead:
+## Next steps
 
-```bash
-harnest pack build ./company-pack --format wheel --output ./dist
-python -m pip install ./dist/harnest_pack_acme_support-1.0.0-py3-none-any.whl
-acme-studio studio --workspace ./agents
-```
-
-<Note>
-When using `--format wheel`, pack wheels declare no Python dependencies and do not embed Python, Harnest, or Studio—install Harnest separately. Both formats prepare the bundled Studio runtime on first launch; standalone Python integrations need Studio installed in their environment. Manifest `requires` ranges are checked before loading; they do not install software. For offline installation, supply the required packages in a wheelhouse for the target operating system and Python version.
-</Note>
-
-Keep credentials out of packs. Internal service definitions should reference values such as `${COMPANY_MCP_URL}` and `${COMPANY_MCP_TOKEN}`, supplied through the employee's trusted launch environment or connection system.
-
-## Update agents without replacing team edits
-
-Installing a resource records its pack version, content digest, and installed file hashes under `resources` in `harnest-packs.lock`. Publish a new pack version to make updates available for review in Studio. See [versions and ownership](/harnest/build/project-packs/plans-and-recovery#track-versions-and-ownership).
-
-Studio rechecks source revisions when applying. Conflicting local edits block the update. Files omitted from an updated resource remain in the agent. Commit the installation receipt alongside the source.
-
-Enforce organization policy in your services and CI. Pack settings apply to the local authoring environment; trusted UI modules use the [Studio UI contract](/harnest/studio/mods).
+<CardGroup cols={2}>
+  <Card title="Change how Studio looks" icon="brush" href="/harnest/studio/mods">
+    Add company themes, panel layouts, and custom welcome or tab frames.
+  </Card>
+  <Card title="Add behavior to Studio" icon="code" href="/harnest/studio/modules">
+    Write trusted JavaScript or TypeScript panels, commands, and custom shells.
+  </Card>
+</CardGroup>

@@ -1,132 +1,115 @@
 ---
-icon: "diagram-project"
 title: "Architecture"
 sidebarTitle: "Architecture"
-description: "Understand how Harnest turns agent source into a framework-specific, portable server."
+description: "How Harnest compiles your agent files into agent-ir.json and runs them with goruntime, polyglot units, and SidecarProtocol v1."
 ---
 
-Harnest validates your source, lowers it to ADK or LangGraph, and serves it through one neutral runtime.
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-## The path from source to server
+You do not need this page to build an agent. Read it if you want to understand how the pure-Go Harnest compiler turns your folder into a running agent, how polyglot units talk to the host runtime, or how embedded apps communicate over `SidecarProtocol v1`.
 
-```text
-agent source → validate → compile for ADK or LangGraph → artifact → neutral server
+---
+
+## From files to a running server
+
+```mermaid
+flowchart LR
+  A["Agent folder or SDK code"] --> B["Go compiler"]
+  B --> C["agent-ir.json"]
+  C --> D["goruntime"]
+  D --> E["HTTP / SSE / WS / A2A / AG-UI"]
+  D <--> F["Polyglot units (Go, JS/TS, Python, WASM)"]
 ```
 
-| Stage | Input | Output |
-|---|---|---|
-| Plan | `orchestrator.py` | Deployment plan JSON |
-| Discover | Agent directories | Validated resources and source digest |
-| Compile | Source plus framework selection | Self-contained artifact under `.harnest/` |
-| Serve | Compiled artifact plus `server.yaml` | HTTP, SSE, WebSocket, and playground surfaces |
-| Deploy | Deployment plan plus artifact | Fused-managed process |
+1. **Discover and validate.** The Go compiler reads `config.yaml`, `instructions.md`, `agent-card.yaml`, declarative manifests (`mcp/`, `skills/`, `agent-plugins/`, `extensions/`), and any Go (including `sandbox/*.go`), TypeScript/JavaScript, Python, or WebAssembly unit files. Unknown fields, invalid names, or broken schemas stop the build before anything runs.
+2. **Emit `agent-ir.json`.** Every authoring style — zero-code `config.yaml` + Markdown, Go SDK (`sdk/go/harnest`), Python SDK (`harnest.sdk`), or Node SDK (`@harnest/sdk`) — compiles into the same canonical `harnest.dev/ir/v1` intermediate representation (`agent-ir.json`).
+3. **Package.** `harnest compile` writes a standalone artifact directory (or a single self-contained binary with `--format executable`). `harnest serve` and `harnest run` run the same compile step automatically.
+4. **Execute in `goruntime`.** The native Go runtime runs the agent loop, workflow graphs, session and durability state, approvals, background tasks, cron schedules, authentication, pack governance, and HTTP/SSE/WebSocket/A2A/AG-UI endpoints in one process.
 
-<Note>
-  `orchestrator.py` is trusted project code. Rendering a plan imports it. In CI, you can inspect or store the JSON plan before deployment.
-</Note>
+---
 
-## Ownership
+## What happens with a message
 
-| Owner | What it controls |
-|---|---|
-| Your source | Agent behavior and capabilities |
-| `config.yaml` | Framework, mode, entrypoint, runtime environment, and optional `server` overrides |
-| `harnest-deployment.yaml` | Workload resource limits, replicas, backing services, and deployment environment |
-| Compiled `server.yaml` | Generated operational copy of bind, limits, timeout, concurrency, and playground settings |
-| Compiler | Validation, adapters, manifest, digest, and launchers |
-| Runtime | Sessions, checkpoints, auth, telemetry, and transports |
-| Deployment engine | Process lifecycle and deployment environment |
-
-Treat `.harnest/` as generated output. Commit your source, `harnest.lock`, and
-`harnest-runtime.lock`; regenerate artifacts when the source, Harnest release,
-or selected framework changes.
-
-## Framework boundary
-
-The framework choice is explicit:
-
-```yaml
-spec:
-  entrypoint: agent:root_agent
-  framework:
-    name: adk          # adk | langgraph
-    mode: managed      # managed | advanced
+```mermaid
+sequenceDiagram
+  participant App as Your app
+  participant S as goruntime HTTP server
+  participant P as Governance & lifecycle hooks
+  participant A as Agent or graph loop
+  participant U as Unit worker or in-process tool
+  App->>S: POST /responses
+  S->>P: Authenticate, http_scope, before_http
+  S->>A: Load session and start turn
+  A->>P: before_model
+  A->>U: Call tool after before_tool and approval rules
+  U-->>A: Result (or SuspendInfo)
+  A->>P: after_tool and after_model
+  A-->>S: Answer or requires_action
+  S->>S: Save session, journal, and response status
+  S-->>App: JSON, SSE, or WebSocket frames
 ```
 
-| Mode | Harnest owns | You own |
-|---|---|---|
-| Managed | Discovery, wiring, framework adapters, and portable runtime behavior | Agent intent and portable source |
-| Advanced | Validation, packaging, and neutral serving | Native framework graph, middleware, state, and framework-specific behavior |
+Only one active turn writes to a given conversation at a time, so concurrent requests cannot corrupt session history.
 
-The manifest records the framework, mode, versions, and source digest. The runtime rejects mismatches.
+---
 
-<Card title="Compare ADK and LangGraph" icon="arrows-left-right" href="/harnest/runtime/adk-and-langgraph">
-  See what moves between frameworks unchanged and what remains framework-specific.
-</Card>
+## Polyglot units and `SidecarProtocol v1`
 
-## Filesystem composition
+Harnest separates the core runtime from user-supplied code with two small, versioned NDJSON protocols over `stdin`/`stdout`:
 
-Harnest uses location to discover capabilities. Public filenames define Python resource identity; Agent Plugins use the `name` in `plugin.json`.
+| Protocol | Direction | Used for |
+| --- | --- | --- |
+| Unit protocol v1 | `goruntime` → unit worker (with reverse host callbacks) | Running `tool`, `task`, `cron`, and `hook` units written in Go, JavaScript/TypeScript, Python (stdlib-only), or WASM. Workers support `describe`, `describe.app`, `invoke`, and `resume`, and can call back into the host for tools, state, journal, memory, assets, credentials, skills, MCP, sandboxes, custom stores, tasks, UI events, client tools, and inline approvals. |
+| `SidecarProtocol v1` | Host SDK ↔ Harnest CLI or company CLI | Embedding the native Go loop runtime inside a Python or Node process while keeping user closures live in memory (`loop.init`, `loop.serve`, `loop.evaluate`, `loop.run`, `loop.resume`, `loop.cancel`, `loop.close`, `loop.host_call`, and reverse `unit.invoke`/`unit.resume` callbacks), or applying Pack governance from a company CLI to existing Google ADK and LangGraph apps (`policy.before_tool`, `policy.after_tool`, `policy.before_model`, `policy.after_model`, `policy.before_invoke`, `policy.after_invoke`, `pack.tool_call`). |
 
-| Source | Discovered as |
-|---|---|
-| `agent.py` | Root agent or graph |
-| `tools/*.py` | Agent Tools |
-| `tasks/*.py` | Queued application tasks |
-| `cron/*.py` | Fixed schedules and dynamic targets |
-| `subagents/` | SubAgents |
-| `mcp/*.py` | MCP connections |
-| `agent-plugins/<folder>/plugin.json` | Agent Plugins 1.0 packages with optional skills and MCP servers |
-| `extensions/<name>/extension.yaml` | Same-process Harnest Extensions |
-| `skills/` | Agent Skills |
-| `lifecycle/**/*.py` | Lifecycle hooks, providers and [online evaluations](/harnest/build/evaluations/online-evaluation) |
-| `models/` | Pydantic contracts |
-| `lib/` | Shared Python |
-| `tests/unit/`, `tests/smoke/`, `tests/evals/` | Unit tests, smoke tests and offline suites |
+Go applications can also embed `goruntime` directly in-process via `harnest.dev/harnest/embedded` with no subprocesses or TCP sockets.
 
-Optional directories may be absent. Invalid or duplicate authored resources fail compilation. Portable Agent Plugins use component-level diagnostics so a bad skill or MCP entry does not disable valid siblings.
+Because `SidecarProtocol v1` uses isolated `stdin`/`stdout` pipes with JSON-lines envelopes (`v: 1`), logging to `stderr` never corrupts protocol framing. See the [Governance and SidecarProtocol reference](/harnest/reference/api/governance) for every RPC frame and envelope field.
 
-## Runtime boundary
+---
 
-The neutral runtime keeps common product behavior consistent across ADK and LangGraph.
+## Who does what
 
-| Concern | Neutral behavior |
-|---|---|
-| Identity | One agent card and stable route set |
-| Sessions | User-scoped session state and transcript |
-| Execution | JSON responses, polling, SSE and live WebSockets |
-| Runtime SubAgents | Private sessions, up to three nested levels and [independent recovery](/harnest/build/subagents/runtime-subagents#recover-a-runtime-subagent) |
-| Tools | Server tools, client-hosted tools, MCP tools, and approvals |
-| Storage | Sessions, checkpoints, named assets, and domain repositories |
-| Security | Request principal and invocation-scoped credentials |
-| Observability | Structured logs, traces, and privacy-safe audit events |
+| Layer | Responsibility |
+| --- | --- |
+| **You** | Instructions, tools, tasks, cron jobs, lifecycle hooks, model choices, and storage backends. |
+| **Harnest (`goruntime`)** | Compilation to `agent-ir.json`, loop and graph execution, sessions, durability, authentication, pack governance, approvals, background work, telemetry, and protocol endpoints. |
+| **Polyglot SDKs** | Authoring units and apps in Go (`sdk/go/harnest`), Python (`harnest.sdk`), or TypeScript/JavaScript (`@harnest/sdk`), plus in-app ADK/LangGraph governance. |
+| **Your platform** | TLS termination (or configuring `server.tls`), process restarts, horizontal scaling, and managed databases such as PostgreSQL or Redis. |
 
-Use neutral routes for portable behavior. Native routes remain framework-owned.
+---
 
-## Deployment plan
+## Safe defaults
 
-Deployment execution requires the process opt-in `HARNEST_ENABLE_DEPLOYMENT=true`; it is disabled by default. See [Enable deployment](/harnest/runtime/serving/provisioning#enable-deployment). Rendering a plan remains available without the flag.
+<ExpandableTable title="Safe defaults" preview={3}>
 
-An orchestrator selects agent folders and deployment settings. The Go engine receives the JSON plan, compiles each agent, and starts its artifact.
+| Default | Why it matters |
+| --- | --- |
+| Loopback bind (`127.0.0.1:1907`) | The server refuses remote binds unless you set `server.http.allowRemote: true` or pass `--allow-remote`. |
+| Strict config validation | Unknown fields, bad types, and out-of-range values fail during compilation instead of silently disabling safeguards. |
+| Inherited Pack governance | Agents built from a Pack inherit the original’s rules and hooks. Harnest evaluates tool and model rules before running hooks. |
+| Redacted secrets and credentials | `Credential` wrappers in Go, Python, and Node always format and serialize as `[REDACTED]`; only `reveal()` returns the raw value. |
+| Bounded requests and events | Request bodies default to 1 MiB, asset uploads to 10 MiB, and custom UI events to 64 KiB. |
+| Scoped approvals and ownership | Every session, asset, wait, and response belongs to one authenticated user ID. Missing and cross-user IDs both return `404`. |
 
-The digest covers agent-owned inputs. A pre-rendered plan lets CI inspect the deployment without executing authored Python later.
+</ExpandableTable>
 
-## Safety defaults
+---
 
-| Default | Why it exists |
-|---|---|
-| Local-only server bind | Avoid accidental network exposure |
-| Strict schemas and unknown-field rejection | Catch configuration drift early |
-| Redacted diagnostics | Keep secrets and payloads out of errors |
-| Bounded requests and pagination | Limit memory and transport abuse |
-| Explicit approval suspension | Bind approval to one operation. Protect earlier writes with [recorded steps](/harnest/runtime/durable-execution#record-work-and-wait-for-a-signal) |
-| Content-free runtime telemetry | Keep prompts, responses, credentials, and raw identifiers out of default traces |
+## Files Harnest creates
 
-<CardGroup cols={2}>
-  <Card title="Build an agent" icon="diagram-project" href="/harnest/build/agent-concepts">
-    Follow each source concept from authoring to discovery.
-  </Card>
-  <Card title="Serve an agent" icon="server" href="/harnest/runtime/serving">
-    See the neutral API and production boundary.
-  </Card>
-</CardGroup>
+| Path | Purpose |
+| --- | --- |
+| `agent-ir.json` | Compiled `harnest.dev/ir/v1` document emitted into the `--output` directory by `harnest compile`. |
+| `.harnest/sdk/` | Version-matched unit SDK libraries written by `harnest units sync`. |
+| `spec.storage.skills` database | Persistent store for learned skill candidates reviewed with `harnest skills learning` (defaults to the sessions database when `spec.storage.skills` is omitted). |
+| `./dist/acme` | An example output path for a [company CLI](/harnest/build/project-packs/cli) produced by compiling a Pack original. |
+
+---
+
+## Related references
+
+- [SDK and CLI reference overview](/harnest/reference/api/overview)
+- [Governance and SidecarProtocol v1](/harnest/reference/api/governance)
+- [HTTP API reference](/harnest/reference/http-api)
+- [Server configuration reference](/harnest/reference/server-configuration)

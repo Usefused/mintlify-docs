@@ -1,0 +1,159 @@
+---
+title: "Pack governance reference"
+sidebarTitle: "Governance & Sidecar"
+description: "Reference for spec.rules, Python Pack adapters, GovernanceCore, and SidecarProtocol v1."
+---
+
+Use this reference to look up Pack rule fields or to integrate an existing app with a company CLI. For a walkthrough, see [Set Pack governance rules](/harnest/build/project-packs/governance) or [Govern existing ADK and LangGraph apps](/harnest/runtime/adk-and-langgraph).
+
+---
+
+## Rule fields
+
+Declare these fields under `spec.rules` in any Harnest agent's `config.yaml`. When an agent marked `pack: true` is compiled into a company CLI, its rules are inherited automatically by derived Harnest agents and enforced on governed ADK and LangGraph apps.
+
+```yaml title="config.yaml spec.rules — all governance fields" expandable
+spec:
+  rules:
+    tools:
+      # Nonempty list limits execution to matching tool names; omitted or empty permits any tool not denied:
+      allow:
+        - "lookup_*"
+        - "refund_order"
+
+      # Blocks matching tools; takes precedence over allow and requireApproval.
+      # Each entry can be a single pattern string (e.g. "wipe_*") or a rule object:
+      deny:
+        - "wipe_*"
+        - tools: ["delete_*", "drop_*"] # required (nonempty list of tool name patterns)
+          message: "Destructive tools are disabled." # optional refusal text
+          onDeny: end_run                            # optional — "tell_model" (default) or "end_run"
+
+      # Requires human approval before executing matching tools that pass deny and allow checks:
+      requireApproval:
+        - "refund_*"
+        - tools: ["issue_credit"]                    # required (nonempty list of tool name patterns)
+          message: "Approve credit issuance?"        # optional approval prompt
+          onDeny: tell_model                         # optional — "tell_model" (default) or "end_run"
+
+    models:
+      allowedProviders: ["openai", "openai_compatible"] # optional — restrict available provider names
+      allowedModels: ["gpt-5*", "claude-sonnet-*"]      # optional — restrict available model names
+      tokenBudget:
+        maxInputTokens: 32000                           # optional positive int — per-run input token cap
+        maxOutputTokens: 4096                           # optional positive int — per-run output token cap
+        maxTotalTokens: 36000                           # optional positive int — per-run combined token cap
+```
+
+Name patterns are case-sensitive and can use `*` and `?`. Match provider names as reported by the runtime or adapter. A declarative OpenAI-compatible model in the native runtime uses `openai_compatible`. Quote patterns with a leading `*` in YAML. If multiple deny rules match, `end_run` takes precedence. If multiple approval rules match, Harnest uses the first match.
+
+---
+
+## Python SDK
+
+Use `from harnest.sdk import govern, run_governed, GovernanceCore, Runtime`. For each adapter, `pack` accepts the company CLI's command name or executable path as a string or path-like object.
+
+```python title="govern, ADK/LangGraph adapters, Runtime, run_governed & approval types" expandable
+from harnest.sdk import (
+    govern,
+    run_governed,
+    GovernanceCore,
+    Runtime,
+    ApprovalRequest,
+    ApprovalRequiredError,
+    PolicyDeniedError,
+)
+import harnest.adk
+import harnest.langgraph
+
+# Framework adapters (pack accepts a company CLI command name or executable path):
+governed = govern(target, pack="acme", approval_handler=None)                  # auto-dispatches to Google ADK or LangGraph adapter
+adk_app  = harnest.adk.govern(target, pack="acme", approval_handler=None)      # wraps ADK App/Runner/LlmAgent (registers HarnestPlugin first)
+lg_app   = harnest.langgraph.govern(target, pack="acme", approval_handler=None)# wraps compiled graph or StateGraph builder (applied at compile)
+
+# Unified Runtime wrapper & tool-level helper:
+rt = Runtime(target, pack="acme", approval_handler=None) # shared async run(); exposes rt.governed and rt.core (GovernanceCore)
+
+async def call_governed_app(ctx, factory, prompt):
+    """Run one governed turn from a Python tool or task, forwarding session and user identity."""
+    return await run_governed(ctx, factory, prompt, pack="acme", approval_handler=None)
+
+# Approval callbacks & errors:
+# ApprovalHandler: (request: ApprovalRequest) -> bool | Awaitable[bool]
+# ApprovalRequest fields: tool, args, prompt, call_id, agent_name, framework, on_deny
+# ApprovalRequiredError: raised with .request and .continuation_id when approval is required with no confirmation path
+# PolicyDeniedError:     raised when a matching deny rule specifies on_deny="end_run"
+#                        (for on_deny="tell_model", the refusal returns {"error": ..., "denied_by_policy": True})
+```
+
+### GovernanceCore
+
+`GovernanceCore(pack, *, framework="custom", agent_name="", approval_handler=None, cwd=None, env=None)` connects to the company CLI and reads the Pack description. Use `Turn` from `harnest.governance` to retain the same `run_id`, `session_id`, and `user_id` across a run.
+
+```python title="GovernanceCore — constructor, properties & all 11 methods" expandable
+from harnest.governance import GovernanceCore, Turn
+
+core = GovernanceCore(
+    "acme",                 # required — company CLI command name or executable path
+    framework="custom",     # optional — framework label forwarded on policy.* RPCs
+    agent_name="",          # optional — agent name forwarded on policy.* RPCs
+    approval_handler=None,  # optional — ApprovalHandler callback
+    cwd=None,               # optional — working directory for sidecar process
+    env=None,               # optional — extra environment variables
+)
+
+# Read-only Pack metadata properties:
+# core.pack_name, core.instructions, core.tools, core.holds_answers, core.framework, core.agent_name
+
+async def run_custom_governed_turn(names: list[str], user_input: str, tool: str, args: dict):
+    """Exercise all 11 GovernanceCore lifecycle methods for one custom-framework turn."""
+    # Raises ValueError if any app tool name collides with a Pack tool:
+    core.check_names(names)
+    turn = Turn(session_id="sess-1", user_id="user-1")
+    reply        = await core.before_invoke(user_input, turn)                                                 # policy reply (may supply replacement input or direct output)
+    model_chg    = await core.before_model(turn, provider="", model="", tools=None, messages=None)            # model-call overrides or short-circuit result
+    answer       = await core.after_model(turn, provider="", model="", input_tokens=0, output_tokens=0, tool_calls=0, text="") # report usage; optional replacement answer
+    skipped      = await core.before_tool(tool, args, turn=turn, call_id="")                                  # mutates args in place; None proceeds, else skips tool with result
+    tool_out     = await core.call_pack_tool(tool, args=args, turn=turn, call_id="")                          # execute a Pack tool (wrap with before_tool/after_tool)
+    changed, res = await core.after_tool(tool, args, tool_out, turn=turn, call_id="")                         # returns (changed, result_to_use)
+    await core.tool_failed(tool, RuntimeError("failed"), turn, call_id="")                                    # report a tool failure to Pack hooks
+    final_text   = await core.after_invoke("done", turn)                                                      # final answer after Pack processing
+    await core.end_run(turn, error=None)                                                                      # release per-run token tracking & report optional error
+    await core.close()                                                                                        # stop company CLI asynchronously (or core.close_now() synchronously)
+    return reply, model_chg, answer, skipped, changed, res, final_text
+```
+
+---
+
+## SidecarProtocol v1
+
+Only needed if you are building a custom framework adapter (outside ADK, LangGraph, or `GovernanceCore`). The company CLI speaks newline-delimited JSON over stdin and stdout where each frame carries `v: 1`, `id`, `op`, optional `params`, and returns `result` or `error` (`code`, `message`).
+
+### Operations
+
+Every `policy.*` request also accepts `framework`, `agent_name`, `run_id`, `session_id`, `call_id`, and `principal`, and returns `decision` (`"allow"`, `"deny"`, or `"require_approval"`) alongside optional overrides (`reason`, `on_deny`, `approval_prompt`, `input`, `output`, `model_override`, `hide_tools`, `allowed_tools`, `system_directives`).
+
+```jsonc title="SidecarProtocol v1 — all 13 control, policy & pack operations (request params & results)" expandable
+{
+  // Handshake, health & shutdown:
+  "sidecar.hello":         { "params": {}, "result": { "version": 1, "cli_version": "...", "pack": { "name": "...", "version": "...", "command": "...", "instructions": "...", "tools": [], "holds_answers": false } } },
+  "sidecar.ping":          { "params": {}, "result": { "ok": true } },
+  "sidecar.shutdown":      { "params": {}, "result": { "ok": true } },
+
+  // Invocation & model policy hooks:
+  "policy.before_invoke":  { "params": { "input": "..." }, "result": { "decision": "allow", "input": "...", "output": "..." } },
+  "policy.after_invoke":   { "params": { "text": "..." },  "result": { "decision": "allow", "output": "..." } },
+  "policy.before_model":   { "params": { "provider": "...", "model": "...", "tools": [], "messages": [] }, "result": { "decision": "allow", "model_override": "...", "hide_tools": [], "allowed_tools": [], "system_directives": [], "output": "..." } },
+  "policy.after_model":    { "params": { "provider": "...", "model": "...", "text": "...", "input_tokens": 0, "output_tokens": 0, "tool_calls": 0 }, "result": { "decision": "allow", "output": "..." } },
+
+  // Tool policy & error hooks:
+  "policy.before_tool":    { "params": { "tool": "...", "args": {} }, "result": { "decision": "allow | deny | require_approval", "input": {}, "output": {}, "approval_prompt": "...", "on_deny": "tell_model | end_run" } },
+  "policy.after_tool":     { "params": { "tool": "...", "args": {}, "result": {} }, "result": { "decision": "allow", "output": {} } },
+  "policy.on_tool_error":  { "params": { "tool": "...", "error": "..." }, "result": { "decision": "allow" } },
+  "policy.on_error":       { "params": { "error": "..." }, "result": { "decision": "allow" } },
+
+  // Pack tool execution & run cleanup:
+  "pack.tool_call":        { "params": { "name": "...", "args": {}, "run_id": "...", "session_id": "...", "call_id": "...", "principal": {} }, "result": { "output": {}, "error": "..." } },
+  "pack.end_run":          { "params": { "run_id": "..." }, "result": { "ok": true } }
+}
+```

@@ -1,84 +1,77 @@
 ---
-title: "Migrate company configuration"
-sidebarTitle: "@pack.migration"
-description: "Use consecutive versioned migrations to evolve existing agents without rerunning initialization."
+title: "Use and update a Pack"
+sidebarTitle: "Use and update"
+description: "Create a team agent, inspect what it inherits, and upgrade or restore its Pack release."
 ---
 
-Use `@pack.migration` to change an existing project's company configuration. Harnest tracks the applied pack schema in `harnest-packs.lock` and runs only the migration steps needed to reach the installed pack's target version.
+Use your team's company CLI to initialize a project from the Pack, inspect inherited files, and safely upgrade or roll back Pack releases. The examples below use `./dist/acme` from the [company CLI build guide](/harnest/build/project-packs/cli), run from the workspace containing `dist/`.
 
-A migration advances one consecutive schema version and returns proposed changes. See [ProjectPack.migration](/harnest/reference/api/authoring#projectpack-migration) and the [migration contract](/harnest/reference/api/authoring#migration-contract) for registration rules.
+---
 
-## Rename a company property
+## Create a team project
 
-The [first pack release](/harnest/build/project-packs/hooks#persist-and-validate-company-config) writes an `owner` property. Replace its `pack.py` with this second release to use `team` instead, and increase `version` in `pack.yaml` when publishing the new pack release:
+Initialize the project, inspect what it inherits, and run the test suite:
 
-```python pack.py
-from enum import Enum
-from pydantic import BaseModel, Field
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
-
-class Environment(str, Enum):
-    DEVELOPMENT = "development"
-    PRODUCTION = "production"
-
-class Options(BaseModel):
-    team: str = Field(min_length=1)
-    environment: Environment = Environment.DEVELOPMENT
-
-class Settings(BaseModel):
-    team: str = Field(min_length=1)
-    environment: Environment
-
-pack = ProjectPack(
-    schema_version=2,
-    options=Options,
-    config_file="acme-agent.yaml",
-    config_model=Settings,
-)
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.yaml.set(
-            "acme-agent.yaml", key=("team",), value=context.options.team,
-        ),
-        context.yaml.set(
-            "acme-agent.yaml",
-            key=("environment",),
-            value=context.options.environment.value,
-        ),
-    )
-
-@pack.migration(from_version=1, to_version=2)
-def migrate_ownership(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.yaml.rename_key(
-            "acme-agent.yaml", source=("owner",), destination=("team",),
-        ),
-    )
+```bash
+./dist/acme init sales-agent
+./dist/acme show sales-agent
+./dist/acme show sales-agent instructions.md
+./dist/acme test sales-agent
 ```
 
-The rename preserves the user's current value and unrelated properties. An occupied `team` destination blocks the migration rather than overwriting it. If `owner` is absent, the rename makes no change; the final `Settings` validation still requires a valid `team`.
+`init` writes the project's configuration, agent card, inherited package lists, and `harnest-pack.lock` (commit the lock file so everyone loads the exact same Pack release). `show` lists every file and its owner, and passing a filename prints the combined version.
 
-```sh
-harnest upgrade support-bot --pack ./acme-pack
-harnest upgrade support-bot --pack ./acme-pack --apply
+Use the company CLI for `add`, `run`, `test`, `serve`, and `compile` when developing the source project—for example, adding and testing a team tool:
+
+```bash
+./dist/acme add tool sales-summary --project sales-agent
+./dist/acme test sales-agent
 ```
 
-With the [branded command](/harnest/build/project-packs/cli#build-the-branded-command) installed, `acme-agent upgrade support-bot --apply` uses the same pack.
+- **Ownership boundaries:** Teams can add tools, tasks, schedules, skills, SubAgents, MCP connections, and tests under new names and fill in settings left open by the Pack. The Pack owns the root instructions, entrypoint, lifecycle hooks, extensions, and populated settings.
+- **Cross-language naming:** Resource names are shared across languages, so a team Python tool named `order_status` conflicts with an inherited Go tool of the same name.
+- **Toolchains:** Go code precompiled into the company CLI works without installing Go unless your team adds new Go code. Python and TypeScript units require their respective runtimes and dependencies (see [Multi-language units](/harnest/build/agent-tools/multi-language)).
 
-After a successful apply, the lock records pack schema version `2`. A subsequent upgrade does not rerun this migration.
+---
 
-## Keep the migration chain complete
+## Compile for deployment
 
-For an installed pack at schema `3`, a project at schema `1` needs both `1 → 2` and `2 → 3`. Each callback sees the earlier step's staged results. Configuration validation runs after all required steps for that pack, so intermediate schemas can differ from the final model.
+Package the combined agent into a deployable directory:
 
-A missing step, a project version newer than the installed pack, or a project pack recorded in the lock but omitted from the selected packs blocks upgrade. Retain older migrations while you support projects created by those releases.
+```bash
+./dist/acme compile sales-agent --output ./dist/sales-agent
+```
 
-Upgrades do not automatically adopt new packs. An existing project without that pack's version requires a separately designed adoption workflow; there is no built-in adoption decorator or command.
+The output directory contains the complete agent. On the build platform, a standard Harnest CLI can run that directory while reusing the compiled Go binary; standard prerequisites for Python and JavaScript units still apply (see [Compile and package](/harnest/build/compile)).
 
-## Read existing settings
+---
 
-During upgrades, `context.options` is `None` unless the caller supplied options for that pack. Read persisted choices through [`context.yaml.read("acme-agent.yaml")`](/harnest/reference/api/authoring#projectcontext-yaml-read) instead of requiring users to repeat init inputs. If upgrade options are supplied, the same options model validates them, including its required fields.
+## Upgrade to a new version
 
-For generated-file updates, use `WritePolicy.MANAGED` and handle local edits as blockers. See [files and YAML changes](/harnest/build/project-packs/changes) and [conflict recovery](/harnest/build/project-packs/plans-and-recovery#resolve-blockers).
+When Pack authors bump the version in `agent-card.yaml` and distribute a new company CLI (for example, `1.1.0` at `./dist/v1.1.0/acme`), preview the merge before applying it:
+
+```bash
+./dist/v1.1.0/acme upgrade sales-agent --dry-run
+./dist/v1.1.0/acme upgrade sales-agent
+./dist/v1.1.0/acme test sales-agent
+```
+
+`--dry-run` checks whether the updated Pack combines cleanly with your team files. Applying the upgrade updates `harnest-pack.lock` without overwriting team-authored files—commit the updated lock after tests pass and rebuild deployment artifacts with the new CLI.
+
+---
+
+## Resolve conflicts or restore a release
+
+| What the CLI reports | What to do |
+| --- | --- |
+| The project uses another Pack version | Run the company CLI that matches the project's lock, or preview an upgrade with the intended release |
+| A file or resource conflicts with the original | Use the reported path or name to resolve the conflict before upgrading or rebuilding (for example, rename a team tool and update its callers) |
+| The original now sets a value that the team already sets | Coordinate the setting with the Pack author or remove the team's conflicting setting |
+
+To restore an earlier Pack release, run the same preview and upgrade flow with that release's CLI:
+
+```bash
+./dist/acme upgrade sales-agent --dry-run
+./dist/acme upgrade sales-agent
+./dist/acme test sales-agent
+```

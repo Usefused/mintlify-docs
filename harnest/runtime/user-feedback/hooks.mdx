@@ -1,0 +1,198 @@
+---
+title: "React to feedback"
+sidebarTitle: "React to votes"
+description: "Refuse a vote that breaks your rules, or notify another system about negative feedback."
+---
+
+When a customer reports a bad answer, your support team should hear about it promptly rather than waiting for someone to check the inbox. Register feedback lifecycle hooks in `lifecycle/` to validate incoming votes, trigger alerts, and record errors.
+
+---
+
+## Example
+
+<CodeGroup dropdown>
+
+```go lifecycle/feedback_hooks.go icon="golang"
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"log"
+	"strings"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers feedback validation, post-save alerting, and error logging hooks.
+func init() {
+	// Reject comments containing email addresses before persistence.
+	harnest.Lifecycle.BeforeFeedback(func(_ context.Context, fc *harnest.FeedbackHookContext) error {
+		// Prevent personal email addresses from being stored in feedback comments.
+		if strings.Contains(fc.Comment, "@") {
+			return errors.New("please remove email addresses from feedback comments")
+		}
+		return nil
+	})
+
+	// Open a ticket after a negative vote is saved.
+	harnest.Lifecycle.AfterFeedback(func(ctx context.Context, fc *harnest.FeedbackHookContext) error {
+		// Escalate only negative ratings using structured fields (comment is already stripped).
+		if fc.Vote == "negative" {
+			return openTicket(ctx, fc.ResponseID, fc.Reason)
+		}
+		return nil
+	})
+
+	// Log errors without swallowing them.
+	harnest.Lifecycle.OnFeedbackError(func(_ context.Context, fc *harnest.FeedbackHookContext, err error) error {
+		log.Printf("feedback.failed response=%s err=%v", fc.ResponseID, err)
+		return nil
+	})
+}
+```
+
+```python lifecycle/feedback_hooks.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
+
+
+@lifecycle.feedback_before
+async def reject_emails_in_comments(ctx: UnitContext, request: dict) -> dict:
+    """Reject feedback comments that contain an email address before persistence."""
+    payload = request.get("payload") or {}
+    comment = str(payload.get("comment") or "")
+    # Refuse comments containing '@' so personal emails are not persisted.
+    if "@" in comment:
+        return {
+            "status_code": 400,
+            "error": "please remove email addresses from feedback comments",
+        }
+    return {}
+
+
+@lifecycle.feedback_after
+async def notify_on_negative(ctx: UnitContext, request: dict) -> dict:
+    """Open an idempotent support ticket after a negative rating is saved."""
+    payload = request.get("payload") or {}
+    # Escalate only negative ratings using redacted structured metadata.
+    if payload.get("rating") == "negative":
+        await open_ticket(str(payload.get("response_id") or ""), str(payload.get("reason") or ""))
+    return {}
+
+
+@lifecycle.feedback_on_error
+async def log_feedback_error(ctx: UnitContext, request: dict) -> dict:
+    """Log feedback submission or storage errors without masking them."""
+    payload = request.get("payload") or {}
+    ctx.log("error", f"feedback.failed response={payload.get('response_id', '')}")
+    return {}
+```
+
+```ts lifecycle/feedback_hooks.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.feedbackBefore({
+  description: "Reject feedback comments containing email addresses.",
+  /** Block comments containing '@' before persistence. */
+  async run(_ctx, request) {
+    const payload = (request.payload as Record<string, unknown> | undefined) ?? {};
+    const comment = String(payload.comment ?? "");
+    // Refuse comments containing '@' so personal emails are not persisted.
+    if (comment.includes("@")) {
+      return {
+        status_code: 400,
+        error: "please remove email addresses from feedback comments",
+      };
+    }
+    return {};
+  },
+});
+
+lifecycle.feedbackAfter({
+  description: "Notify support after a negative rating is saved.",
+  /** Open an idempotent support ticket for negative feedback using redacted fields. */
+  async run(_ctx, request) {
+    const payload = (request.payload as Record<string, unknown> | undefined) ?? {};
+    // Escalate only negative ratings (comment and correction are already stripped).
+    if (payload.rating === "negative") {
+      await openTicket(String(payload.response_id ?? ""), String(payload.reason ?? ""));
+    }
+    return {};
+  },
+});
+
+lifecycle.feedbackOnError({
+  description: "Log feedback submission errors.",
+  /** Record feedback errors without swallowing them. */
+  async run(ctx, request) {
+    const payload = (request.payload as Record<string, unknown> | undefined) ?? {};
+    ctx.log("error", `feedback.failed response=${String(payload.response_id ?? "")}`);
+    return {};
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Feedback hook phases
+
+All four feedback lifecycle phases across Go, Python, and TypeScript:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// Register inside func init() on harnest.Lifecycle (or reg.Lifecycle() for isolated registries):
+harnest.Lifecycle.ConfigureFeedback(cfg) // supply feedback form schema, eligibility, and retention TTL
+harnest.Lifecycle.BeforeFeedback(fn)     // runs before a vote is saved; return an error to reject invalid votes
+harnest.Lifecycle.AfterFeedback(fn)      // runs after a vote is saved or withdrawn; open tickets or send analytics
+harnest.Lifecycle.OnFeedbackError(fn)    // runs when saving or a feedback hook fails; log or alert on failures
+```
+
+```python Python icon="python" expandable
+from harnest.sdk import UnitContext, lifecycle
+
+
+@lifecycle.feedback_configure
+async def configure_feedback(ctx: UnitContext, request: dict) -> dict:
+    """Compute feedback form schema, eligibility, and TTL dynamically at startup."""
+    return {}
+
+
+@lifecycle.feedback_before
+async def validate_feedback(ctx: UnitContext, request: dict) -> dict:
+    """Run before a vote is saved; return status_code and error to reject invalid votes."""
+    return {}
+
+
+@lifecycle.feedback_after
+async def handle_feedback(ctx: UnitContext, request: dict) -> dict:
+    """Run after a vote is saved or withdrawn; open tickets or send analytics."""
+    return {}
+
+
+@lifecycle.feedback_on_error
+async def handle_feedback_error(ctx: UnitContext, request: dict) -> dict:
+    """Run when saving or a feedback hook fails; log or alert on failures."""
+    return {}
+```
+
+```ts TypeScript icon="js" expandable
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.feedbackConfigure(fn); // compute feedback form schema, eligibility, and TTL dynamically at startup
+lifecycle.feedbackBefore(fn);    // runs before a vote is saved; return status_code/error to reject invalid votes
+lifecycle.feedbackAfter(fn);     // runs after a vote is saved or withdrawn; open tickets or send analytics
+lifecycle.feedbackOnError(fn);   // runs when saving or a feedback hook fails; log or alert on failures
+```
+
+</CodeGroup>
+
+---
+
+## Idempotency and privacy
+
+- Because `feedback_after` runs after persistence, make downstream calls idempotent using `response_id` (and `revision`) so retries do not create duplicate tickets.
+- Harnest strips free-text `comment` and `correction` fields before invoking `feedback_after`, passing only structured fields (`action`, `response_id`, `session_id`, `rating`, `reason`, and `revision`). Review free-text comments inside the authenticated [feedback inbox](/harnest/runtime/user-feedback/review) instead.
+- Check `fc.Vote` (Go) or `payload["rating"]` / `payload.rating` (Python and TypeScript) against `"positive"` and `"negative"`.

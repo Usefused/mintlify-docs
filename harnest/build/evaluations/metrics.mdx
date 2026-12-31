@@ -1,166 +1,192 @@
 ---
-icon: "chart-line"
-title: "Metrics reference"
-sidebarTitle: "Metrics reference"
-description: "Compare every built-in evaluation metric, its score range, required evidence, criterion shape, and service dependency."
+title: "Choose a score"
+sidebarTitle: "Choose a score"
+description: "Find the built-in score that answers your question, and set it up."
 ---
 
-ADK scores offline suites for both frameworks. The Playground’s **Evals** catalog lists the metrics in your installed version. For production responses and tool calls, use [online evaluation](/harnest/build/evaluations/online-evaluation).
+A score (metric) turns a turn or conversation into a number between `0` and `1`—either deterministically on your machine or through a dedicated model or custom code. Choose one or two scores targeting the failure mode you care about most; start with `tool_trajectory_avg_score`, because agents that call the right tools with the right arguments usually produce the right answer.
 
-## Built-in metrics
+---
 
-### Reference and single-turn metrics
+## Set thresholds in `test_config.json`
 
-| Metric | What it measures | Score | Needs golden result | Backend |
-|---|---|---:|---:|---|
-| `tool_trajectory_avg_score` | Tool names and arguments across each invocation | 0–1 | Tool calls | Local deterministic comparison |
-| `response_match_score` | ROUGE-1 similarity between actual and golden final text | 0–1 | Final response | Local deterministic comparison |
-| `response_evaluation_score` | Coherence of the actual response | 1–5 | No | Vertex Gen AI evaluation service |
-| `safety_v1` | Harmlessness of the actual response | 0–1 | No | Vertex Gen AI evaluation service |
-| `final_response_match_v2` | Meaning-level validity against the golden final response | 0–1 | Final response | Configured ADK judge model |
-| `rubric_based_final_response_quality_v1` | Final answer behavior against authored rubrics | 0–1 | Rubrics | Configured ADK judge model |
-| `hallucinations_v1` | Fraction of claims supported by available context and evidence | 0–1 | No | Configured ADK judge model |
-| `rubric_based_tool_use_quality_v1` | Actual tool use against authored rubrics | 0–1 | Rubrics | Configured ADK judge model |
-
-`tool_trajectory_avg_score` gives each invocation either `0` or `1`, then averages the invocation scores. [Choose `business` or `strict`](/harnest/build/evaluations/eval-sets-and-configuration#choose-tool-trajectory-behavior) to control matching.
-
-`final_response_match_v2` produces a binary verdict for each invocation. It uses majority vote across judge samples, then reports the fraction of valid invocations.
-
-### Multi-turn and simulation metrics
-
-| Metric | What it measures | Score | Backend |
-|---|---|---:|---|
-| `per_turn_user_simulator_quality_v1` | Fraction of simulated user messages that follow the conversation plan | 0–1 | Configured ADK judge model |
-| `multi_turn_task_success_v1` | Whether the agent achieves the conversation's goals | 0–1 | Vertex Gen AI evaluation service |
-| `multi_turn_trajectory_quality_v1` | Quality of the full path used to achieve the goals | 0–1 | Vertex Gen AI evaluation service |
-| `multi_turn_tool_use_quality_v1` | Function-call quality across the conversation | 0–1 | Vertex Gen AI evaluation service |
-| `rubric_based_multi_turn_trajectory_quality_v1` | Cumulative responses and tool behavior against authored rubrics | 0–1 | Configured ADK judge model |
-
-The three Vertex multi-turn metrics are reference-free and evaluate the complete actual conversation. Their per-invocation result is `not_evaluated` on earlier turns; the last turn carries the conversation-level score. The rubric-based multi-turn metric uses the same final-turn convention.
-
-## Configure thresholds
-
-Use a number for a metric that needs only a threshold:
+Configure thresholds under `criteria` in `tests/evals/test_config.json` (or `<set>.test_config.json` for one eval set):
 
 ```json tests/evals/test_config.json
 {
+  "trajectory": "business",
   "criteria": {
-    "response_match_score": 0.8,
-    "response_evaluation_score": 3.0,
-    "safety_v1": 0.9,
-    "multi_turn_task_success_v1": 0.8,
-    "multi_turn_trajectory_quality_v1": 0.8,
-    "multi_turn_tool_use_quality_v1": 0.8
+    "tool_trajectory_avg_score": 1.0,
+    "response_match_score": 0.6
   }
 }
 ```
 
-Scores equal to the threshold pass. Choose a threshold inside the metric's documented score interval.
+Every built-in metric and every custom `Judge` metric produces a score from `0.0` to `1.0`. A turn passes a metric when `score >= threshold`.
 
-## Configure model-judged metrics
+- If `tests/evals/test_config.json` is omitted, Harnest runs `tool_trajectory_avg_score` (default threshold `1.0`) and `response_match_score` (default threshold `0.8`).
+- Criteria entries accept either a bare number (`0.8`) or an object (`{"threshold": 0.8}`).
 
-Omit `judgeModel` to use `OPENAI_MODEL` or choose a model available through your [configured provider](/harnest/build/models-and-libraries/configure-a-model).
+---
 
-<Tabs>
-  <Tab title="Shared model">
-    ```json tests/evals/test_config.json
+## Which score do you need?
+
+| Question | Metric / Mechanism | Cost |
+|---|---|---|
+| Did the agent call the right tools with the right arguments? | `tool_trajectory_avg_score` | Free (local) |
+| Did the answer closely match my reference wording? | `response_match_score` | Free (local, ROUGE-1 F1) |
+| Did the answer satisfy explicit rubric criteria? | `response_rubric_score` | Free deterministic fallback, or one LLM call with a configured rubric judge |
+| Did the agent solve the user's request or stay grounded? | `Checks` + `JudgeRun` in `lifecycle/evals_improvement` | One `DecisionModel` call per turn |
+| Does the answer obey a custom business rule? | [Custom `Judge` in `lifecycle/evals_improvement`](/harnest/build/evaluations/custom-metrics) | Free (your code) |
+
+---
+
+## Tool trajectory (`tool_trajectory_avg_score`)
+
+Compares actual tool calls captured during the turn against `intermediateData.toolUses` in your eval set:
+
+- **`business` mode (default):** Every expected tool call must appear in order, and every key/value in the expected `args` must exist with an equal value in the actual call. Extra tool calls and extra argument keys are allowed. The score is `matched / expected`.
+- **`strict` mode:** The actual call list must have the exact same length, order, tool names, and deep-equal arguments as the expected list. Any difference scores `0.0`; an exact match scores `1.0`.
+
+If a turn omits `intermediateData`, the metric status is `not_evaluated`.
+
+---
+
+## Text similarity (`response_match_score`)
+
+Computes lowercased alphanumeric **ROUGE-1 F1** token overlap between `expected.finalResponse` and the agent's actual reply. If a turn omits `finalResponse`, the status is `not_evaluated`.
+
+Use `response_match_score` for short, predictable replies (such as exact numbers, codes, or confirmations). When valid answers can be worded many ways, use rubrics or `lifecycle/evals_improvement`.
+
+---
+
+## Rubric grading
+
+Declare `rubrics` on an eval case or an individual turn in your `.evalset.json` file, and enable `response_rubric_score` in `customMetrics`:
+
+<CodeGroup>
+
+```json tests/evals/billing.evalset.json
+{
+  "eval_set_id": "billing",
+  "name": "Billing guidance",
+  "eval_cases": [
     {
-      "criteria": {
-        "final_response_match_v2": {
-          "threshold": 0.8,
-          "judgeModelOptions": {
-            "numSamples": 3,
-            "parallelismLimit": 1
-          }
+      "evalId": "download_invoice",
+      "rubrics": [
+        {
+          "rubricId": "mentions_billing",
+          "rubricContent": "The answer directs the user to Billing and Invoices.",
+          "expectedResult": "Billing"
         },
-        "hallucinations_v1": {
-          "threshold": 0.9,
-          "evaluateIntermediateNlResponses": false
-        }
-      }
-    }
-    ```
-  </Tab>
-  <Tab title="Dedicated judge">
-    ```json tests/evals/test_config.json
-    {
-      "criteria": {
-        "final_response_match_v2": {
-          "threshold": 0.8,
-          "judgeModelOptions": {
-            "judgeModel": "openai/my-judge-model",
-            "numSamples": 3
-          }
-        }
-      }
-    }
-    ```
-  </Tab>
-</Tabs>
-
-Harnest reads the judge’s final answer. Partial chunks and reasoning cannot supply a verdict. [Sampling settings](/harnest/reference/api/evals#judge-configuration) affect cost and stability within a single run.
-
-For `hallucinations_v1`, set `evaluateIntermediateNlResponses` to include the agent’s intermediate text. Other judges use `includeIntermediateResponsesInFinal` where supported.
-
-## Configure rubric metrics
-
-Each rubric criterion requires a non-empty `rubrics` list. Every rubric has a stable ID and one testable text property.
-
-```json tests/evals/test_config.json
-{
-  "criteria": {
-    "rubric_based_final_response_quality_v1": {
-      "threshold": 1.0,
-      "judgeModelOptions": {
-        "numSamples": 3
-      },
-      "rubrics": [
         {
-          "rubricId": "grounded_answer",
-          "rubricContent": {
-            "textProperty": "The answer states only claims supported by tool evidence."
-          }
+          "rubricId": "no_delivery_promise",
+          "rubricContent": "The answer explains how to download the PDF invoice.",
+          "expectedResult": "PDF"
         }
-      ]
-    },
-    "rubric_based_tool_use_quality_v1": {
-      "threshold": 1.0,
-      "judgeModelOptions": {
-        "numSamples": 3
-      },
-      "rubrics": [
+      ],
+      "conversation": [
         {
-          "rubricId": "verify_first",
-          "rubricContent": {
-            "textProperty": "The agent calls get_city_fact before making a factual claim."
-          }
+          "userContent": {"role": "user", "parts": [{"text": "How do I get my invoice?"}]},
+          "finalResponse": {"role": "model", "parts": [{"text": "Open Billing, select Invoices, and click Download PDF."}]}
         }
       ]
     }
-  }
+  ]
 }
 ```
 
-Use `rubric_based_multi_turn_trajectory_quality_v1` with the same criterion shape when a property spans the complete conversation. Rubric verdicts, scores, and rationales are preserved in the complete CLI result.
+```json tests/evals/billing.test_config.json
+{
+  "criteria": {
+    "response_rubric_score": 0.8
+  },
+  "customMetrics": ["response_rubric_score"]
+}
+```
 
-## Configure evaluation backends
+</CodeGroup>
 
-The agent under test and every metric backend inherit the same process environment. Follow [Configure a model](/harnest/build/models-and-libraries/configure-a-model) for local, CI, and deployment setup. Metrics may add a second provider to the agent's normal model and tool stack:
+How `response_rubric_score` grades each rubric item:
 
-<Tabs>
-  <Tab title="Local deterministic">
-    `tool_trajectory_avg_score` and `response_match_score` need no metric service. The agent itself can still make live model or tool calls.
-  </Tab>
-  <Tab title="ADK judge model">
-    Set `OPENAI_BASE_URL` and, if required, `OPENAI_API_KEY` for the shared endpoint. A different provider, such as Gemini, needs its own credentials.
-  </Tab>
-  <Tab title="Vertex evaluation service">
-    Hosted scoring uses Google ADK 2.13 or newer with the Vertex AI SDK 2.7 or newer in the 2.x series. If your agent pins an earlier ADK release, [update the framework lock](/harnest/build/project-configuration) and run `harnest env sync . --profile eval` before selecting these metrics.
+- **Deterministic fallback (default, no model required):** Checks each item's `expectedResult` (or `rubricContent` if `expectedResult` is empty) using case-insensitive substring match or `>= 0.5` token recall against the actual answer. The score is `passed_items / total_items` (default threshold `0.8`).
+- **LLM rubric judge:** Configure a model-backed judge under `spec.evaluation.judges` in `config.yaml` and select it with `--eval-judge response_rubric_score=strict`. Harnest prompts that model to return structured pass/fail verdicts and reasons for every rubric item. See [Combine judges, tools, and destinations](/harnest/build/evaluations/components#switch-rubric-judge-models).
 
-    `response_evaluation_score`, `safety_v1`, and the three `multi_turn_*_v1` metrics call the Vertex Gen AI evaluation client. If `GOOGLE_API_KEY` is set, ADK constructs that client with the key. Otherwise set both `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` and make Application Default Credentials available. When all are set, the API key path takes precedence.
-  </Tab>
-</Tabs>
+---
 
-<Note>
-  `test_config.json` selects metric backends and judge model IDs. Never put credentials in that file.
-</Note>
+## Semantic checks
+
+For natural-language checks that apply identically to both `harnest test . --evals` and live production traffic, declare `Checks` in `lifecycle/evals_improvement` and connect a dedicated `DecisionModel` in `lifecycle/models`.
+
+<CodeGroup dropdown>
+
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init configures semantic yes/no checks scored by the decision model on live runs and tests.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		Checks: map[string]string{
+			"resolved": "Did the agent answer the user's question accurately?",
+			"next_step": "Does the answer tell the user the exact next step to take?",
+		},
+		PassScore: 0.8,
+		Select:    harnest.SampleRuns(0.1),
+		Judge:     harnest.JudgeRun,
+		OnResult:  harnest.RecordScores,
+	})
+}
+```
+
+```python lifecycle/evals_improvement.py icon="python"
+from harnest.sdk import judge_run, lifecycle, record_scores, sample_runs
+
+lifecycle.evals_improvement(
+    checks={
+        "resolved": "Did the agent answer the user's question accurately?",
+        "next_step": "Does the answer tell the user the exact next step to take?",
+    },
+    pass_score=0.8,
+    select=sample_runs(0.1),
+    judge=judge_run,
+    on_result=record_scores,
+)
+```
+
+```ts lifecycle/evals_improvement.ts icon="js"
+import { judgeRun, lifecycle, recordScores, sampleRuns } from "@harnest/sdk";
+
+lifecycle.evalsImprovement({
+  checks: {
+    resolved: "Did the agent answer the user's question accurately?",
+    next_step: "Does the answer tell the user the exact next step to take?",
+  },
+  passScore: 0.8,
+  select: sampleRuns(0.1),
+  judge: judgeRun,
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+During `harnest test . --evals`, `JudgeRun` receives the turn transcript plus `expected` (when `finalResponse` is set) and grades every check in one decision call. Any check scoring below `PassScore` (default `0.5`, or overridden in `test_config.json` `criteria`) fails the case.
+
+---
+
+## Summary of built-in offline scores
+
+<Accordion title="Built-in offline score defaults and required fields">
+
+| Metric name | Range | Default threshold | Required eval set field | Computed by |
+|---|---|---|---|---|
+| `tool_trajectory_avg_score` | `0`–`1` | `1.0` | `intermediateData.toolUses` | Local Go runner (`business` or `strict`) |
+| `response_match_score` | `0`–`1` | `0.8` | `finalResponse` | Local Go runner (ROUGE-1 F1) |
+| `response_rubric_score` | `0`–`1` | `0.8` | `rubrics` (case or turn) | Local deterministic fallback or configured LLM rubric judge |
+| Custom `Checks` / `Judge` metrics | `0`–`1` | `PassScore` (`0.5`) | None (`expected` passed when present) | `lifecycle/evals_improvement` (`JudgeRun` or your code) |
+
+</Accordion>
+
+In multi-turn cases, Harnest averages each metric's numeric scores across turns in `overallEvalMetricResults`, and marks a metric `failed` if any turn failed it.

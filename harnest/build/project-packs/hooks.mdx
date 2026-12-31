@@ -1,176 +1,104 @@
 ---
-title: "Project hooks (pack.py)"
-sidebarTitle: "Project hooks (pack.py)"
-description: "Add scaffolding hooks, typed CLI options, company config validation, and migrations in pack.py."
+title: "Add lifecycle hooks to a Pack"
+sidebarTitle: "Lifecycle hooks"
+description: "Share lifecycle behavior across agents built from a Pack and across supported calls in existing apps."
 ---
 
-`pack.py` is optional. Export `pack =` [`ProjectPack(...)`](/harnest/reference/api/authoring#projectpack) and decorate hooks that receive [`ProjectContext`](/harnest/reference/api/authoring#projectcontext) and return a [`ChangePlan`](/harnest/reference/api/authoring#changeplan).
+Place lifecycle hooks in the original Pack agent's `lifecycle/` folder so the company CLI carries them into every project built from the Pack—for example, to sanitize arguments or redact sensitive fields before tool results reach a model. Use declarative [governance rules](/harnest/build/project-packs/governance) to block tools, require approvals, or cap models; Harnest always evaluates those rules before running lifecycle hooks.
 
-## Set unit programs
+---
 
-Use `ProjectPack(units=...)` to supply [compiled-unit defaults](/harnest/build/project-packs/manifest#compiled-unit-defaults-units) in Python. This pack runs a prebuilt [protocol program](/harnest/build/unit-protocol) for agents with a `workers/java` directory.
+## Redact a tool result
 
-```python pack.py
-from harnest.authoring import ProjectPack
+This hook replaces the `card` field in a tool result while preserving the rest of the object. Create the file in the original Pack agent using Go, Python (3.13 or newer), or TypeScript:
 
-pack = ProjectPack(
-    schema_version=1,
-    units={
-        "java": {
-            "sourceDir": "workers/java",
-            "artifact": "workers/java/tools.jar",
-            "command": ["java", "-jar", "{artifact}"],
-            "mode": "serve",
+<CodeGroup dropdown>
+
+```go lifecycle/redact_card.go icon="golang"
+// Package lifecycle registers shared Pack hooks.
+package lifecycle
+
+import (
+	"context"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers an after_tool hook that redacts card numbers in tool results.
+func init() {
+	harnest.Lifecycle.AfterTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		result, ok := tc.Output.(map[string]any)
+		// Leave non-object outputs untouched.
+		if !ok {
+			return nil
+		}
+		// Rewrite object results only when they contain the protected card field.
+		if _, exists := result["card"]; !exists {
+			return nil
+		}
+		redacted := make(map[string]any, len(result))
+		for k, v := range result {
+			redacted[k] = v
+		}
+		redacted["card"] = "[hidden]"
+		tc.RewriteOutput(redacted)
+		return nil
+	})
+}
+```
+
+```python lifecycle/redact_card.py icon="python"
+"""Redact card numbers in tool results."""
+
+from harnest.sdk import lifecycle
+
+
+@lifecycle.after_tool
+def redact_card(ctx, request):
+    """Redact the card field while preserving the remaining result."""
+    result = (request.get("payload") or {}).get("result")
+    # Rewrite object results that contain the protected field.
+    if isinstance(result, dict) and "card" in result:
+        return {"rewritten_output": {**result, "card": "[hidden]"}}
+    return {}
+```
+
+```ts lifecycle/redact_card.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+// Redact card numbers from object tool results before the model reads them.
+export default lifecycle.afterTool({
+  description: "Redact card numbers in tool results.",
+  /** Replace the card field while preserving the remaining result. */
+  async run(_ctx, request) {
+    const payload = (request.payload ?? {}) as Record<string, unknown>;
+    const result = payload.result;
+    // Rewrite object results that contain the protected field.
+    if (result && typeof result === "object" && !Array.isArray(result) && "card" in result) {
+      return {
+        rewritten_output: {
+          ...(result as Record<string, unknown>),
+          card: "[hidden]",
         },
-    },
-)
+      };
+    }
+    return {};
+  },
+});
 ```
 
-If both files declare the same language, the Python declaration replaces that language's defaults in `pack.yaml`. Other languages keep their YAML defaults. The planner preserves existing agent settings during initialization and upgrade.
+</CodeGroup>
 
-## Start minimal: copy files into new agents
+Add a unit or smoke test exercising a tool that returns a `card` field, then run `harnest test ./support-agent` to verify the consumer receives `[hidden]` while all other fields remain intact.
 
-```python pack.py
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
+After the test passes, rebuild the [company CLI](/harnest/build/project-packs/cli). Existing team projects receive the hook when they [upgrade](/harnest/build/project-packs/migrations).
 
-pack = ProjectPack(schema_version=1, templates="templates")
+---
 
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.files.from_file("docs/team-guide.md", source="team-guide.md"),
-        context.files.from_template("harnest-compile.yaml", template="harnest-compile.yaml"),
-    )
-```
+## Choose a hook phase
 
-Result when running `acme init ./sales`:
+- **`before_tool`:** Inspect, validate, rewrite arguments, or short-circuit a tool call before execution.
+- **`after_tool`:** Audit, transform, or redact tool results before the model reads them.
+- **`before_model` / `after_model`:** Filter exposed tools, append directives, or inspect and rewrite model responses. See [Invocation hooks](/harnest/runtime/lifecycle/invocation-hooks) for Go, Python, and TypeScript examples.
 
-```text
-sales/
-  docs/team-guide.md         # copied from acme-pack/templates/team-guide.md
-  harnest-compile.yaml       # copied from acme-pack/templates/harnest-compile.yaml
-  ...
-```
-
-## Add typed CLI options
-
-Pass a Pydantic model to `options=` to accept validated `--option key=value` flags:
-
-```python pack.py
-from enum import Enum
-from pydantic import BaseModel, Field
-from harnest.authoring import ChangePlan, ProjectContext, ProjectPack
-
-class Environment(str, Enum):
-    DEVELOPMENT = "development"
-    PRODUCTION = "production"
-
-class Options(BaseModel):
-    team: str = Field(min_length=1)
-    environment: Environment = Environment.DEVELOPMENT
-
-pack = ProjectPack(schema_version=1, templates="templates", options=Options)
-
-@pack.initialize
-def initialize(context: ProjectContext) -> ChangePlan:
-    return ChangePlan(
-        context.yaml.set("acme-agent.yaml", key=("owner",), value=context.options.team),
-        context.yaml.set(
-            "acme-agent.yaml",
-            key=("environment",),
-            value=context.options.environment.value,
-        ),
-    )
-```
-
-```bash
-acme init ./sales --option team=sales --option environment=production
-```
-
-```yaml sales/acme-agent.yaml
-owner: sales
-environment: production
-```
-
-## Persist and validate company config
-
-Add `config_file` + `config_model` so Harnest validates the saved YAML file on both `init` and future `upgrade` runs (when no `--option` flags are passed):
-
-```python pack.py
-class Settings(BaseModel):
-    owner: str = Field(min_length=1)
-    environment: Environment
-
-pack = ProjectPack(
-    schema_version=1,
-    templates="templates",
-    options=Options,               # validates CLI --option flags at init time
-    config_file="acme-agent.yaml", # saved in the agent repo (keep separate from config.yaml)
-    config_model=Settings,         # validates acme-agent.yaml after init and every upgrade
-)
-```
-
-## Set skill learning defaults
-
-Use `learning` in `pack.py` to choose a default [skill learning policy (Beta)](/harnest/build/agent-skills/learning). For a simple switch, use `ProjectPack(schema_version=1, learning={"skills": True})`. You can also use typed settings.
-
-```python pack.py
-from harnest.authoring import LearningConfig, ProjectPack, SkillPolicy
-
-pack = ProjectPack(
-    schema_version=1,
-    learning=LearningConfig(
-        skills=SkillPolicy(scope="team", minSuccessfulRuns=8),
-    ),
-)
-```
-
-The Python default takes precedence over [`pack.yaml`](/harnest/build/project-packs/manifest) for the entire policy. The planner fills in a missing `spec.learning.skills` after templates and hooks run. An existing agent policy, including `false`, stays in place on upgrade. Use `harnest pack validate` to check the resolved default.
-
-For a choice based on typed options, set the policy in your initializer. This example assumes an options model with a `private` field.
-
-```python pack.py
-from harnest.authoring import ChangePlan
-
-@pack.initialize
-def initialize(context):
-    if not context.options.private:
-        return ChangePlan()
-    return ChangePlan(
-        context.yaml.set(
-            "config.yaml",
-            key=("spec", "learning", "skills"),
-            value={"scope": "user", "minSuccessfulRuns": 8},
-        )
-    )
-```
-
-## `ProjectPack` arguments
-
-| Argument | Required | Purpose |
-|---|---|---|
-| `schema_version` | Yes | Integer stored in `harnest-packs.lock`; bump only when adding a `@pack.migration` (separate from `version` in `pack.yaml`). |
-| `templates` | No | Pack-relative folder for [`from_template`](/harnest/reference/api/authoring#projectcontext-files-from_template) and [`from_file`](/harnest/reference/api/authoring#projectcontext-files-from_file). |
-| `options` | No | Pydantic model validating `--option` flags into `context.options`. |
-| `learning` | No | `LearningConfig` or a mapping with a `skills` switch or policy. |
-| `config_file` | No | Agent-relative YAML file holding company settings. |
-| `config_model` | No | Pydantic model validating `config_file` after hooks finish (requires `config_file`). |
-
-See [`ProjectPack` API reference](/harnest/reference/api/authoring#pack-configuration).
-
-## Next steps
-
-<CardGroup cols={2}>
-  <Card title="Files, YAML, and templates" icon="file-pen" href="/harnest/build/project-packs/changes">
-    Every `ProjectContext` and `ChangePlan` operation with examples.
-  </Card>
-  <Card title="@pack.initialize" icon="seedling" href="/harnest/build/project-packs/initialize">
-    Initialization rules and dry-run previews.
-  </Card>
-  <Card title="@pack.migration" icon="arrow-right-arrow-left" href="/harnest/build/project-packs/migrations">
-    Migrate existing agents across schema versions.
-  </Card>
-  <Card title="@pack.command" icon="terminal" href="/harnest/build/project-packs/cli#add-a-company-command">
-    Add custom subcommands to your branded CLI.
-  </Card>
-</CardGroup>
+In an [existing ADK or LangGraph app](/harnest/runtime/adk-and-langgraph), Pack hooks receive the invocation, model, and tool steps reported by the adapter (see the [governance reference](/harnest/reference/api/governance#sidecarprotocol-v1)). Answer-rewriting hooks may buffer output until the finished answer has been checked.

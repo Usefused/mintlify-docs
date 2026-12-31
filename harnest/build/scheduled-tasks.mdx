@@ -1,91 +1,107 @@
 ---
-icon: "clock"
-title: "Cron schedules"
-sidebarTitle: "Cron schedules"
-description: "Run recurring application work on a fixed UTC schedule."
+title: "Run work on a schedule"
+sidebarTitle: "Fixed schedules"
+description: "Deploy a recurring job using a five-field UTC cron expression."
 ---
 
-Use a fixed UTC schedule for recurring application work. For user-controlled timing, choose [dynamic schedules](/harnest/build/dynamic-schedules). For a single future run, [delay a task](/harnest/build/queued-tasks#make-retries-safe).
+Use a fixed schedule when you set the time in code, such as a daily cleanup or a weekday report. Harnest reads schedules from `cron/` when the agent starts serving. Use a [dynamic schedule](/harnest/build/dynamic-schedules) when a user sets the time, or [delay a task](/harnest/build/queued-tasks#do-it-later) for a single later run.
 
-## Declare a schedule
+---
 
-Run `harnest add cron daily-report --schedule "0 9 * * 1-5"` from the agent root. Omit `--schedule` for daily execution at 09:00 UTC.
+## Declare a fixed schedule
 
-<Tabs>
-  <Tab title="Local">
-    ```python cron/daily_report.py
-    from harnest.cron import cron
+From your project root, generate a starter that runs at 09:00 UTC on weekdays:
 
-    @cron(
-        "0 9 * * 1-5",
-        arguments={"account_id": "acct_123"},
-        queue="reports",
-        max_retries=3,
-    )
-    async def daily_report(account_id: str) -> dict:
-        """Build one account report on the reports queue."""
-
-        return {"account_id": account_id, "status": "ready"}
-    ```
-  </Tab>
-  <Tab title="Recoverable">
-    ```python cron/daily_report.py
-    from harnest import durable
-
-    @durable.cron(
-        "0 9 * * 1-5",
-        arguments={"account_id": "acct_123"},
-        queue="reports",
-        max_retries=3,
-    )
-    async def daily_report(account_id: str) -> dict:
-        """Build one account report on the reports queue."""
-
-        return {"account_id": account_id, "status": "ready"}
-    ```
-
-    Use a [persistent provider](/harnest/runtime/task-storage) to keep the schedule cursor and queued occurrences across restarts.
-  </Tab>
-</Tabs>
-
-Export one function per `cron/<name>.py` with a matching name and docstring. Both sync and async functions accept JSON-safe keyword arguments. The decorator creates the queued task automatically. Harnest ignores files starting with `_` or `.`.
-
-## Reuse an existing Task
-
-Use [`Cron`](/harnest/reference/api/cron#cron) to schedule a [shared task](/harnest/build/queued-tasks#define-and-call-a-task).
-
-```python cron/daily_report.py
-from harnest import cron
-from harnest.lib.report_tasks import build_report
-
-daily_report = cron.Cron(
-    "0 9 * * 1-5",
-    task=build_report,
-    arguments={"account_id": "acct_123"},
-)
+```bash
+harnest add cron daily-report --schedule '0 9 * * 1-5'
 ```
 
-## Migrate an existing Cron declaration
+Implement the scheduled job in the generated file under `cron/`:
 
-Keep `Cron(..., task=...)` for shared work. To move a dedicated task into a decorated function, use `harnest upgrade .` to locate candidates under **Optional migrations**. Conversion is manual.
+<CodeGroup dropdown>
 
-1. Check for callers, queued work and dynamic jobs that depend on the task.
-2. Move dedicated work into a [same-named cron function](#declare-a-schedule). Preserve the expression, arguments, queue, retries and recovery settings. The decorator creates its own task.
-3. Drain old workers before deploying. A replacement fixed schedule starts from deployment time with a new task identity. Existing dynamic jobs keep their original target. To move one, cancel or pause it and create a replacement with a new key.
-4. Run `harnest test .` and check the next occurrence. Remove the original task only after its callers and jobs have finished.
+```go cron/daily_report.go icon="golang"
+// Package cron declares fixed and dynamic schedules for this agent.
+package cron
 
-## Run the scheduler
+import (
+	"time"
 
-Run `harnest serve .` continuously. `harnest run` leaves the scheduler inactive. To coordinate replicas, use `@durable.cron` with a shared provider. Each process runs local schedules independently.
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-## Plan for retries and permissions
+// DailyReport prepares the weekday summary on the reports queue at 09:00 UTC.
+var DailyReport = harnest.NewCron("0 9 * * 1-5", func(ctx *harnest.Ctx) (any, error) {
+	ctx.Log("info", "Starting weekday report")
+	return map[string]string{
+		"generated_at": time.Now().UTC().Format(time.RFC3339),
+		"status":       "completed",
+	}, nil
+}).Queue("reports").MaxRetries(2)
+```
 
-Schedules use five cron fields and **UTC only**. Account for daylight-saving changes if your users expect a fixed local time.
+```python cron/daily_report.py icon="python"
+"""Prepare the weekday summary at 09:00 UTC."""
 
-A scheduled occurrence queues a Task, and workers may retry it. Make the task's effects idempotent even though the shared provider atomically commits each occurrence. See [Make retries safe](/harnest/build/queued-tasks#make-retries-safe).
+from datetime import datetime, timezone
 
-Fixed schedules run with Harnest's automation identity. If a scheduled task invokes an agent that needs governed tools or MCP operations, supply an explicit [service principal](/harnest/runtime/agent-runtime-principals).
+from harnest.sdk import UnitContext, cron
 
-## Change a schedule
 
-Edit the application declaration and deploy it through your normal workflow. A fixed [`Cron`](/harnest/reference/api/cron#cron) declaration has no runtime pause or cancel methods. For user-controlled schedules, create a [`CronJob`](/harnest/reference/api/cron#cronjob) through the [dynamic schedule API](/harnest/build/dynamic-schedules).
+@cron(schedule="0 9 * * 1-5", queue="reports", max_retries=2)
+async def daily_report(ctx: UnitContext) -> dict[str, str]:
+    """Run the weekday summary on the reports queue."""
+    ctx.log("info", "Starting weekday report")
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "status": "completed",
+    }
+```
+
+```ts cron/daily_report.ts icon="js"
+import { cron } from "@harnest/sdk";
+
+export default cron({
+  description: "Run the weekday summary on the reports queue.",
+  schedule: "0 9 * * 1-5",
+  queue: "reports",
+  maxRetries: 2,
+  // Emit a timestamped summary result so Work records each scheduled tick.
+  async run(ctx) {
+    ctx.log("info", "Starting weekday report");
+    return {
+      generated_at: new Date().toISOString(),
+      status: "completed",
+    };
+  },
+});
+```
+
+</CodeGroup>
+
+Start the serving process with `harnest serve .` so the scheduler evaluates your cron expressions.
+
+To reuse application logic, place it in a shared helper called by both the cron handler and your [background task](/harnest/build/tasks#queue-your-first-task). Go also provides `harnest.NewCronTask(schedule, taskID)` for a registered task that accepts the scheduler's `cron` and `triggered_at` fields. Use a wrapper handler if your task expects application-specific inputs.
+
+---
+
+## Write the time
+
+The five fields are minute, hour, day of the month, month, and day of the week. Time is always UTC. If you schedule 09:00 UTC, the local wall-clock time shifts when daylight saving starts or ends.
+
+| Expression | When it runs |
+| --- | --- |
+| `0 9 * * 1-5` | Weekdays at 09:00 UTC |
+| `30 2 * * *` | Every day at 02:30 UTC |
+| `*/15 * * * *` | Every 15 minutes |
+| `0 8 1 * *` | The first day of each month at 08:00 UTC |
+
+---
+
+## Change or stop the schedule
+
+Edit or remove the declaration in `cron/`, then redeploy:
+
+- **Single-scheduler automation:** Each serving replica evaluates its own fixed schedules, so run fixed automation from one serving instance when you need a single scheduler.
+- **Downtime behavior:** Harnest skips occurrences that fall while the server is down instead of backfilling them on startup.
+- **Retry safety:** Make external actions safe to repeat in case a scheduled job fails and retries.

@@ -1,94 +1,330 @@
 ---
-icon: "plug"
-title: "Call a remote A2A agent"
-sidebarTitle: "Call an agent"
-description: "Use the lazy A2A client directly or compose a remote agent as a graph node or Agent Tool."
+title: "Call another agent"
+sidebarTitle: "Call another agent"
+description: "Use a remote A2A agent as a tool, a graph node, or directly with the Go A2A client."
 ---
 
-[`A2AClient`](/harnest/reference/api/a2a#a2aclient) discovers the remote Agent Card on first use. Choose a JSON-RPC or HTTP+JSON interface.
+To call another agent over A2A, configure its endpoint URL (and optional well-known card URL ending in `/.well-known/agent-card.json`). The remote agent can run on any stack as long as it speaks A2A.
 
-## Choose an explicit client operation
+Harnest gives you three ways to invoke a remote agent depending on whether the model, a graph edge, or your Go code controls the call.
 
 <Tabs>
-  <Tab title="Single response">
-    ```python lib/remote_support.py
-    from harnest.a2a import A2AClient
+  <Tab title="As a tool or SubAgent">
+    The model decides when to delegate. This is the most common pattern.
 
-    async def ask_support(question: str) -> dict:
-        """Send one blocking request to the approved support agent."""
+    <CodeGroup dropdown>
 
-        async with A2AClient(
-            "https://support.example/.well-known/agent-card.json",
-            allowed_hosts=("support.example",),
-        ) as client:
-            result = await client.send(question)
-        return result.as_dict()
+    ```go tools/inventory.go icon="golang"
+    // Package tools exposes the remote inventory A2A agent as a model-callable tool.
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // Inventory delegates stock lookups to the remote inventory agent over A2A.
+    var Inventory = harnest.NewRemoteAgent(harnest.RemoteAgentConfig{
+    	Name:        "inventory",
+    	Description: "Ask how many units of a product are in stock.",
+    	URL:         "https://inventory.example.com/a2a",
+    }).AsTool()
     ```
 
-    [`send`](/harnest/reference/api/a2a#a2aclient-send) waits for completion, interruption or timeout. Pass `return_immediately=True, wait=False` to manage a returned Task yourself.
+    ```python agent.py icon="python"
+    from harnest.sdk import Agent, configure_app
+
+    configure_app(
+        remote_agents={
+            "inventory": {
+                "name": "inventory",
+                "description": "Ask how many units of a product are in stock.",
+                "url": "https://inventory.example.com/a2a",
+                "agentCardUrl": "https://inventory.example.com/.well-known/agent-card.json",
+            }
+        }
+    )
+
+    root_agent = Agent(
+        "support",
+        instructions="Help customers check product stock and place orders.",
+        subagents=["inventory"],
+    )
+    ```
+
+    ```ts agent.ts icon="js"
+    import { agent, configureApp } from "@harnest/sdk";
+
+    configureApp({
+      remoteAgents: {
+        inventory: {
+          name: "inventory",
+          description: "Ask how many units of a product are in stock.",
+          url: "https://inventory.example.com/a2a",
+          agentCardUrl: "https://inventory.example.com/.well-known/agent-card.json",
+        },
+      },
+    });
+
+    export default agent({
+      name: "support",
+      instructions: "Help customers check product stock and place orders.",
+      subagents: ["inventory"],
+    });
+    ```
+
+    </CodeGroup>
+
+    The model reads the description to decide when to call `inventory`. In Go, `.AsTool()` speaks A2A JSON-RPC 2.0 to the configured `URL` (ensure the remote agent's card exposes a `JSONRPC` binding at that path) and exposes `input`, optional `context_id`, and optional `task_id` fields.
   </Tab>
-  <Tab title="Stream updates">
-    ```python lib/remote_support.py
-    from harnest.a2a import A2AClient
+  <Tab title="As a graph node">
+    Define graphs in `agent.go`, `agent.py`, or `agent.ts`. In Go, pass `remote.AsNode()` directly inside `GraphConfig.Nodes`. In Python and TypeScript, declare the remote agent with `configure_app` / `configureApp` and attach it to a graph agent node via `subagents`.
 
-    async def stream_support(question: str):
-        """Yield normalized updates from one explicitly streamed request."""
+    <CodeGroup dropdown>
 
-        async with A2AClient(
-            "https://support.example/.well-known/agent-card.json",
-            streaming=True,
-            allowed_hosts=("support.example",),
-        ) as client:
-            async for update in client.stream(question):
-                yield update
+    ```go agent.go icon="golang"
+    // Package agent wires a deterministic graph that calls the remote inventory agent.
+    package agent
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // inventory describes the remote A2A stock agent called as a deterministic graph node.
+    var inventory = harnest.NewRemoteAgent(harnest.RemoteAgentConfig{
+    	Name:        "inventory",
+    	Description: "Checks warehouse stock levels.",
+    	URL:         "https://inventory.example.com/a2a",
+    })
+
+    // RootAgent runs the shop workflow graph with the remote inventory agent as a node.
+    var RootAgent = harnest.NewGraph(harnest.GraphConfig{
+    	Name: "shop",
+    	Nodes: map[string]any{
+    		"inventory": inventory.AsNode(),
+    	},
+    	Edges: []harnest.GraphEdge{
+    		harnest.Edge(harnest.START, "inventory"),
+    		harnest.Edge("inventory", harnest.END),
+    	},
+    })
     ```
+
+    ```python agent.py icon="python"
+    from harnest.sdk import END, START, Agent, Graph, configure_app
+
+    configure_app(
+        remote_agents={
+            "inventory": {
+                "name": "inventory",
+                "description": "Checks warehouse stock levels.",
+                "url": "https://inventory.example.com/a2a",
+            }
+        }
+    )
+
+    stock_caller = Agent(
+        "stock_caller",
+        instructions="Forward stock checks to the inventory agent and return its reply.",
+        subagents=["inventory"],
+    )
+
+    root_agent = (
+        Graph("shop")
+        .add_agent("inventory", stock_caller)
+        .add_edge(START, "inventory")
+        .add_edge("inventory", END)
+    )
+    ```
+
+    ```ts agent.ts icon="js"
+    import { END, START, agent, configureApp, graph } from "@harnest/sdk";
+
+    configureApp({
+      remoteAgents: {
+        inventory: {
+          name: "inventory",
+          description: "Checks warehouse stock levels.",
+          url: "https://inventory.example.com/a2a",
+        },
+      },
+    });
+
+    const stockCaller = agent({
+      name: "stock_caller",
+      instructions: "Forward stock checks to the inventory agent and return its reply.",
+      subagents: ["inventory"],
+    });
+
+    export default graph({ name: "shop" })
+      .addAgent("inventory", stockCaller)
+      .addEdge(START, "inventory")
+      .addEdge("inventory", END);
+    ```
+
+    </CodeGroup>
+  </Tab>
+  <Tab title="With A2AClient (Go)">
+    Programmatic `NewA2AClient`, `Send`, `SendStream`, and task-control helpers are Go-specific (`github.com/usefused/harnest/sdk/go/harnest`). Call them from a Go tool or your own Go application code when you need explicit control over streaming, task polling, or cancellation:
+
+    ```go tools/check_stock.go icon="golang"
+    // Package tools defines a Go tool that calls a remote A2A agent directly with A2AClient.
+    package tools
+
+    import (
+    	"time"
+
+    	"github.com/usefused/harnest/sdk/go/harnest"
+    )
+
+    // CheckStockInput identifies the SKU to query on the remote inventory agent.
+    type CheckStockInput struct {
+    	SKU string `json:"sku" desc:"Product SKU to check in warehouse inventory."`
+    }
+
+    // CheckStock sends a direct A2A request using a short-lived credential and returns the text reply.
+    var CheckStock = harnest.NewTool(func(ctx *harnest.Ctx, in CheckStockInput) (any, error) {
+    	cred, err := ctx.Credentials().ResolveWithScopes(ctx, "inventory-agent", []string{"stock:read"})
+    	// Abort before opening an outbound connection if credentials cannot be resolved.
+    	if err != nil {
+    		return nil, err
+    	}
+
+    	client, err := harnest.NewA2AClient(
+    		"https://inventory.example.com/a2a",
+    		harnest.WithA2ATimeout(30*time.Second),
+    	)
+    	// Surface invalid endpoint URLs or policy violations immediately.
+    	if err != nil {
+    		return nil, err
+    	}
+    	defer client.Close()
+
+    	res, err := client.Send(ctx, harnest.A2ASendRequest{
+    		Input: "How many " + in.SKU + " are left?",
+    		Token: cred.Reveal(),
+    	})
+    	// Propagate remote transport or A2A protocol errors to the caller.
+    	if err != nil {
+    		return nil, err
+    	}
+    	return map[string]any{"text": res.Text, "context_id": res.ContextID}, nil
+    }).WithDescription("Check live stock levels for a SKU on the remote inventory agent.")
+    ```
+
+    Pass `res.ContextID` on the next `A2ASendRequest` to continue the remote conversation.
   </Tab>
 </Tabs>
 
-Use the [Task operations](/harnest/reference/api/a2a#client-operations) to inspect, subscribe to or cancel a known Task. If `send` times out or you cancel it, the client attempts remote cancellation only when it has an active Task ID.
+---
 
-## Add a remote agent to a graph
+## Stream updates (Go `A2AClient`)
 
-[`RemoteAgent`](/harnest/reference/api/a2a#remoteagent) retains only opaque A2A context and Task references in graph state. It can run as a portable graph node:
+Use the Go `SendStream` helper to receive incremental `harnest.A2AUpdate` frames while the remote agent runs:
 
-```python agent.py
-from harnest.graph import START, Edge, Graph
-from harnest.a2a import RemoteAgent
-
-inventory = RemoteAgent(
-    name="inventory",
-    description="Checks availability with the inventory agent.",
-    card_url="https://inventory.example/.well-known/agent-card.json",
-    allowed_hosts=("inventory.example",),
-)
-
-root_agent = Graph(
-    name="inventory_flow",
-    nodes={"inventory": inventory},
-    edges=(Edge(START, "inventory"),),
-)
+```go title="Stream updates with Go A2AClient" icon="golang"
+res, err := client.SendStream(ctx, harnest.A2ASendRequest{
+	Input: question,
+	Token: token,
+}, func(update harnest.A2AUpdate) {
+	log.Printf("state=%s text=%s", update.State, update.Text)
+})
 ```
 
-When model-led delegation is a better fit, expose the same boundary as a discovered Agent Tool:
+---
 
-```python tools/inventory_agent.py
-from harnest.a2a import RemoteAgent
-from harnest.agent import tool
+## Manage long-running tasks (Go `A2AClient`)
 
-inventory_agent = tool(
-    RemoteAgent(
-        name="inventory_agent",
-        description="Ask the inventory agent about product availability.",
-        card_url="https://inventory.example/.well-known/agent-card.json",
-        allowed_hosts=("inventory.example",),
-    ).as_tool()
-)
+The Go `A2AClient` supports discovery, streaming, and the standard A2A task lifecycle methods over JSON-RPC 2.0:
+
+```go title="A2AClient task & streaming methods" expandable
+// Discover the remote Agent Card before sending requests:
+card, err := client.Connect(ctx, token) // fetches /.well-known/agent-card.json (falls back to /.well-known/agent.json)
+
+// Poll or list remote tasks:
+task, err  := client.GetTask(ctx, taskID, token)             // current state and output of one remote task
+tasks, err := client.ListTasks(ctx, contextID, token, limit) // tasks optionally filtered by contextID (limit <= 0 for default)
+
+// Stream updates or cancel an in-flight task:
+res, err := client.Subscribe(ctx, taskID, token, func(update harnest.A2AUpdate) {
+	log.Printf("state=%s text=%s", update.State, update.Text) // receives incremental frames via tasks/resubscribe
+})
+err = client.Cancel(ctx, taskID, token) // requests cancellation via tasks/cancel
+
+// Detect final states ("completed", "failed", "canceled", or "rejected") and release resources:
+if res.Terminal() {
+	log.Printf("final output: %s", res.Text)
+}
+defer client.Close() // close underlying HTTP transport resources
 ```
 
-## Keep network and credentials explicit
+---
 
-HTTPS is the default. Plain HTTP is accepted automatically for loopback development; another HTTP host requires `allow_insecure=True`. A discovered interface may stay on the Agent Card host or one of `allowed_hosts`, which prevents an Agent Card from silently redirecting authority elsewhere.
+## Authenticate outbound calls
 
-For an authenticated remote agent, set `audience` and `scopes` on `RemoteAgent`, or resolve a [`Credential`](/harnest/reference/api/credentials#credential) and pass it to an explicit `A2AClient` operation. Credentials enter only the final request headers. See [Authentication and credentials](/harnest/runtime/authentication-and-credentials).
+In Go, set `Audience` and `Scopes` on `RemoteAgentConfig` so Harnest resolves an ephemeral bearer token through your registered [credential provider](/harnest/runtime/authentication-and-credentials) before calling the remote agent. In Python, TypeScript, and Go `configureApp` declarations, pass environment-backed headers via `headersEnv` (using `${ENV_VAR}` templates or env variable names) so raw tokens never appear in source or IR:
 
-[`A2AResult`](/harnest/reference/api/a2a#a2aresult) normalizes text and structured DataPart content into `text` and `data`. Raw protocol messages, Tasks, file parts, and URL parts remain available through `result.message` or `result.task` when trusted code needs the official A2A representation.
+<CodeGroup dropdown>
+
+```go tools/inventory.go icon="golang"
+// Package tools configures an authenticated remote A2A inventory tool.
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Inventory resolves an ephemeral bearer token before contacting the remote agent.
+var Inventory = harnest.NewRemoteAgent(harnest.RemoteAgentConfig{
+	Name:        "inventory",
+	Description: "Checks warehouse stock levels.",
+	URL:         "https://inventory.example.com/a2a",
+	Audience:    "inventory-agent",
+	Scopes:      []string{"stock:read"},
+}).AsTool()
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, configure_app
+
+configure_app(
+    remote_agents={
+        "inventory": {
+            "name": "inventory",
+            "description": "Checks warehouse stock levels.",
+            "url": "https://inventory.example.com/a2a",
+            "headersEnv": {"Authorization": "Bearer ${INVENTORY_TOKEN}"},
+            "allowedHosts": ["inventory.example.com"],
+        }
+    }
+)
+
+root_agent = Agent("support", instructions="Answer stock questions.", subagents=["inventory"])
+```
+
+```ts agent.ts icon="js"
+import { agent, configureApp } from "@harnest/sdk";
+
+configureApp({
+  remoteAgents: {
+    inventory: {
+      name: "inventory",
+      description: "Checks warehouse stock levels.",
+      url: "https://inventory.example.com/a2a",
+      headersEnv: { Authorization: "Bearer ${INVENTORY_TOKEN}" },
+      allowedHosts: ["inventory.example.com"],
+    },
+  },
+});
+
+export default agent({
+  name: "support",
+  instructions: "Answer stock questions.",
+  subagents: ["inventory"],
+});
+```
+
+</CodeGroup>
+
+Tokens are attached only to the outbound `Authorization` header and never exposed to the model or logged.
+
+---
+
+## Restrict allowed hosts and schemes
+
+By default, Harnest requires HTTPS for non-loopback remote A2A hosts. Pin the exact hostnames your agent may contact with `allowedHosts` in `remoteAgents` (or `AllowedHosts` / `WithA2AAllowedHosts(...)` in Go), and enable `allowInsecure: true` (or `AllowInsecure: true` / `WithA2AAllowInsecure(true)` in Go) only on isolated private networks.
+
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for complete authoring options.

@@ -1,244 +1,212 @@
 ---
-icon: "flask"
-title: "Testing and compilation"
-sidebarTitle: "Test & compile"
-description: "Run unit tests, smoke tests, evals, CI checks, and compile standalone artifacts."
+title: "Test your agent"
+sidebarTitle: "Testing"
+description: "Check your tools quickly, run smoke tests against the compiled agent, and score answers with evals."
 ---
 
-Harnest owns the environment and compiled application used by every test lane. Authored tests exercise the selected ADK or LangGraph target without importing Harnest or manually loading build artifacts.
+A model gives a different answer each time, while your own tools and helpers are deterministic. Harnest separates verification into offline unit tests (fast and free), live smoke tests against the compiled binary, and model-scored evaluations so you catch code bugs before spending model tokens.
 
-| Lane | Command | Network | Best for |
-|---|---|---:|---|
-| Unit | `harnest test AGENT_DIR` | No | Agent logic and local tools |
-| Smoke | `harnest test AGENT_DIR --smoke` | Allowed | Live models, MCP, and API journeys |
-| Evals | `harnest test AGENT_DIR --evals` | Depends on eval | Quality and tool trajectories |
-| Compile | `harnest compile AGENT_DIR` | No | Reproducible standalone artifact |
+---
 
-## Work visually in Harnest Studio
+## Run tests with the CLI
 
-Use [Harnest Studio](/harnest/studio/overview) to create and edit agents. Its [run and test workflow](/harnest/studio/run-and-test) provides local previews and access to the checks described below.
+Run one command for compile checks and unit tests, then opt into live smoke tests or evaluations when needed:
+
+```bash title="Test lanes"
+harnest test .                 # Compile checks + tests/unit/
+harnest test . --smoke         # Also boot the compiled agent and run tests/smoke/
+harnest test . --evals         # Also run evaluation sets in tests/evals/
+```
+
+`harnest test` compiles and validates your project first, catching mismatched unit names, invalid `config.yaml` fields, broken skill frontmatter, and schema issues before running your tests.
+
+| Check | Verifies | Needs a model | Command |
+| --- | --- | --- | --- |
+| **Unit tests** | Your tools, helpers, and hooks | No | `harnest test .` |
+| **Smoke tests** | That the compiled agent responds end to end | Optional (HTTP endpoints or full turns) | `harnest test . --smoke` |
+| **[Evaluations](/harnest/build/evaluations)** | That answers meet quality criteria | Yes | `harnest test . --evals` |
+
+---
 
 ## Unit tests
 
-Run the default offline lane:
+Put fast, offline tests under `tests/unit/`. When you run `harnest test .`, Harnest discovers and runs each language automatically:
 
-```bash
-harnest test AGENT_DIR
+- **Go (`tests/unit/*_test.go`):** runs `go test ./tests/unit/...` using `package unit_test`.
+- **Python (`tests/unit/test_*.py`):** runs `python -m unittest discover -s tests/unit -p test_*.py`, so tests must subclass `unittest.TestCase`.
+- **TypeScript / JavaScript (`tests/unit/*.test.{ts,js,mjs}`):** runs `node --test` using `node:test` and `node:assert/strict`.
+
+<CodeGroup dropdown>
+
+```go tests/unit/find_order_test.go icon="golang"
+// Package unit_test verifies pure order-lookup logic offline without live model calls.
+package unit_test
+
+import (
+	"testing"
+
+	"support-agent/internal/orders"
+)
+
+// TestLookupOrder checks that known orders return their expected delivery summary.
+func TestLookupOrder(t *testing.T) {
+	got, err := orders.Lookup("A-100")
+	// Fail immediately if a known order triggers a lookup error.
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "A-100: delivered on Monday" {
+		t.Fatalf("got %q, want delivered summary", got)
+	}
+}
 ```
 
-Harnest compiles the project, then collects `tests/unit/test_*.py`.
+```python tests/unit/test_format_note.py icon="python"
+"""Offline unit tests for order note formatting."""
 
-| Fixture | Value |
-|---|---|
-| `agent` | Selected framework target |
-| `tools` | Read-only map of local tools |
+import unittest
 
-Unit tests should not call models, MCP servers, or other networks. This is a convention, not an OS sandbox.
+from tools.format_note import format_note
+
+
+class FormatNoteTests(unittest.TestCase):
+    """Verify note formatting without starting the Harnest runtime."""
+
+    def test_formats_order_note(self) -> None:
+        """Invoke the underlying handler on a @tool UnitDefinition directly."""
+        self.assertEqual(format_note.run("A-100", "shipped"), "Order A-100 is shipped.")
+```
+
+```ts tests/unit/find_order.test.ts icon="js"
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { lookupOrder } from "../../lib/orders.ts";
+
+// Verify pure order-lookup logic offline without starting a server.
+test("finds a known order summary", () => {
+  assert.equal(lookupOrder("A-100"), "A-100: delivered on Monday");
+});
+```
+
+</CodeGroup>
+
+Run the unit lane from the project root:
+
+```bash
+harnest test .
+```
+
+Keep unit tests independent of live model calls and external APIs. Put pure business logic into shared helpers (such as `internal/` in Go or `lib/` in Python and TypeScript) so tests can import and call them directly. In Python, decorating a function with `@tool` returns a `UnitDefinition`, so unit tests either import a plain helper function or call `unit.run(...)` instead of calling the decorated object directly (`harnest test .` automatically uses `HARNEST_PYTHON` or `.venv` and adds `.harnest/sdk/python` to `PYTHONPATH`). In TypeScript, `node --test` executes test files directly in Node.js, so import helpers in `lib/` with an explicit `.ts` extension (for example, `../../lib/orders.ts`).
+
+---
 
 ## Smoke tests
 
-Live runtime checks belong in `tests/smoke/test_*.py` and run only when selected:
+Smoke tests live in `tests/smoke/` and run only when you pass `--smoke`. Harnest compiles your agent, starts an ephemeral loopback HTTP server, verifies `/healthz` and `/agent` return HTTP 200, and exposes the server URL in `HARNEST_TEST_BASE_URL` to Go (`tests/smoke/*_test.go`), Python (`tests/smoke/test_*.py`), and Node/TypeScript (`tests/smoke/*.test.{ts,js,mjs}`) tests.
 
-```bash
-harnest test AGENT_DIR --smoke
+<CodeGroup dropdown>
+
+```go tests/smoke/health_test.go icon="golang"
+// Package smoke_test verifies live HTTP endpoints exposed by the compiled agent.
+package smoke_test
+
+import (
+	"net/http"
+	"os"
+	"testing"
+)
+
+// TestHealthz confirms the booted loopback server answers GET /healthz with HTTP 200.
+func TestHealthz(t *testing.T) {
+	base := os.Getenv("HARNEST_TEST_BASE_URL")
+	// Skip gracefully when running go test directly without harnest test --smoke.
+	if base == "" {
+		t.Skip("HARNEST_TEST_BASE_URL not set")
+	}
+	resp, err := http.Get(base + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want 200", resp.StatusCode)
+	}
+}
 ```
 
-The unit lane runs first. Smoke tests add a FastAPI `client` and a `smoke` fixture.
+```python tests/smoke/test_health.py icon="python"
+"""Live HTTP smoke tests run by `harnest test . --smoke`."""
 
-Use [SmokeClient.respond](/harnest/reference/api/testing#smokeclient-respond) for one JSON response or [SmokeClient.stream](/harnest/reference/api/testing#smokeclient-stream) to collect ordered SSE events.
+import os
+import unittest
+import urllib.request
 
-Smoke tests may spend time or money and use real credentials. Run them deliberately.
+
+class SmokeTests(unittest.TestCase):
+    """Check the compiled agent's loopback HTTP server."""
+
+    def test_healthz(self) -> None:
+        """Confirm GET /healthz responds with HTTP 200."""
+        base = os.environ.get("HARNEST_TEST_BASE_URL")
+        # Skip gracefully when running unittest directly outside `harnest test --smoke`.
+        if not base:
+            self.skipTest("HARNEST_TEST_BASE_URL not set")
+        with urllib.request.urlopen(f"{base}/healthz") as resp:
+            self.assertEqual(resp.status, 200)
+```
+
+```ts tests/smoke/health.test.ts icon="js"
+import assert from "node:assert/strict";
+import test from "node:test";
+
+// Confirm the compiled agent's loopback HTTP server responds to GET /healthz.
+test("healthz returns HTTP 200", async (t) => {
+  const base = process.env.HARNEST_TEST_BASE_URL;
+  // Skip gracefully when running node --test directly outside `harnest test --smoke`.
+  if (!base) {
+    t.skip("HARNEST_TEST_BASE_URL not set");
+    return;
+  }
+  const resp = await fetch(`${base}/healthz`);
+  assert.equal(resp.status, 200);
+});
+```
+
+</CodeGroup>
+
+When smoke tests also send full turns to `/responses` using a real model and downstream services:
+
+- Use dedicated test accounts or sandbox credentials.
+- Check for key facts (such as `"Monday"` or a tool call name) instead of exact sentences.
+- Keep smoke test suites small so CI runs stay fast and affordable.
+
+---
 
 ## Evaluations
 
-Put [offline suites](/harnest/build/evaluations/eval-sets-and-configuration) in `tests/evals/`. [Run and save results](/harnest/build/evaluations/run-and-inspect-results) with `--evals`.
+Evaluations live in `tests/evals/` and run with `harnest test . --evals`. They score agent responses across curated conversations using deterministic checks or model judges. See [Evaluations](/harnest/build/evaluations) for dataset formats and scoring options.
 
-[Online evaluation](/harnest/build/evaluations/online-evaluation) runs during serving. Self-contained executables include the worker, capture driver and review API only when a response or tool registration has a positive sample rate.
+---
 
-## Compile an artifact
-
-Compile validated source into a standalone runtime directory:
+## Run in CI
 
 ```bash
-harnest compile AGENT_DIR --output .harnest/my-agent
+harnest test .
+harnest compile . --output .harnest/dist/agent --format executable
 ```
 
-| Artifact file | Purpose |
-|---|---|
-| Preserved source | Your agent code |
-| Generated adapters | Selected framework integration |
-| `harnest-manifest.json` | Versions, mode, and source identity |
-| `harnest-build-report.json` | Included files, reasons, and byte sizes |
-| `server.yaml` | Mutable runtime settings |
-| `harnest-agent` | Launcher |
+This CI job requires no model API keys. Executable outputs inside the agent directory must be written under `.harnest/` (or to a directory outside the agent source). Run `harnest test . --smoke` and `harnest test . --evals` in a separate job that provides test credentials.
 
-Compiled directories are reproducible output. Do not edit or commit them.
+---
 
-### Conditional dependencies
+## Next steps
 
-| Source | Compile behavior |
-|---|---|
-| Root `pyproject.toml` | Resolves application dependencies |
-| Harnest Extension `pyproject.toml` | Joins the same dependency solve and lock |
-| Public [`@task`](/harnest/reference/api/task#task) | Uses built-in Harnest workers; provider dependencies come from project metadata |
-| Active `mcp/*.py` | Adds the selected framework's MCP adapter |
-| `serve` or `run` | Selects the runtime profile in the agent environment |
-| `test` | Selects the development profile in the shared test/eval environment |
-| `test --evals` | Selects the Google ADK evaluation profile in the shared test/eval environment |
-
-Harnest resolves the selected environment before importing the agent or its
-Harnest Extensions. Production runtime, development, and eval use independent
-locks so compiled deployment artifacts do not inherit development-only packages.
-
-## Compile Go, JavaScript and TypeScript units
-
-**Beta** · Harnest discovers root-level tools, tasks and cron jobs in `tools/`, `tasks/` and `cron/`. You can mix these languages with Python without adding a language list to your configuration.
-
-See [Multi-language tools](/harnest/build/agent-tools/multi-language) for working examples, SDK setup and build requirements. The artifact includes only programs for languages used in the selected source. Removing the last Go unit drops the Go executable from the next build without clearing the cache. JavaScript and TypeScript share a bundle and require Node.js at runtime.
-
-## Select compilation dependencies
-
-Add `harnest-compile.yaml` beside your agent's `config.yaml` to select optional dependency groups:
-
-```yaml harnest-compile.yaml
-version: 1
-extras: [crm]
-```
-
-Define the selected extra in the agent's configured `pyproject.toml`. Package versions stay in ordinary Python metadata:
-
-```toml pyproject.toml
-[project]
-name = "sales-agent"
-version = "1.0.0"
-dependencies = ["httpx>=0.28,<1"]
-
-[project.optional-dependencies]
-crm = ["acme-crm-sdk>=2,<3"]
-analytics = ["acme-analytics-sdk>=1,<2"]
-```
-
-Here, compilation selects `crm`; `analytics` is included only if another dependency requires it. These declarations affect `compile` and `runtime build --agent`, not development commands.
-
-| Field | Behavior |
-|---|---|
-| `version` | Required; use `1`. |
-| `extras` | Optional list of exact keys from the root project's `[project.optional-dependencies]`. Unknown extras fail the build. |
-
-Compilation retains complete selected packages and their transitive dependencies. Use separate extras for optional integrations; Harnest does not trim packages based on observed imports.
-
-### Project files and compiled content
-
-Compilation includes Python, project configuration, dependencies, instructions, eval declarations, and complete installed skills, extensions, and plugins. Secrets, generated state, and virtual environments are excluded.
-
-Teammate documentation and company authoring configuration stay in the project. Development commands still use the authored tree.
-
-`harnest-compile.yaml` accepts only `version` and `extras`. A `resources` field is rejected, including an empty list. There is no general file-inclusion setting. Harnest does not infer arbitrary file reads from Python code.
-
-Use agent templates for model-facing instructions and skills; copying a team guide into a project does not make it model-facing.
-
-Selected optional dependencies use a separate `harnest-compile.lock`, synchronized into the same agent environment as the runtime profile. Switching between compile and runtime profiles replaces the installed dependency set; it does not create another environment. Refresh it with `harnest env sync AGENT_DIR --profile compile`. Native runtime packs retain their own resolution constrained by production locks.
-
-[Packs](/harnest/build/project-packs/capabilities#optional-agent-extras) can generate and migrate these declarations through their existing file and YAML operations. Pack authoring and migration tools stay in the authoring environment unless you explicitly declare them as runtime dependencies.
-
-### Inspect a build report
-
-| Output | Report location |
-|---|---|
-| Compiled directory | `OUTPUT/harnest-build-report.json` |
-| Runtime pack | `PACK/harnest-build-report.json` |
-| Native executable | `EXECUTABLE.build-report.json` beside the executable |
-
-Build reports list selected dependencies, retained files, inclusion reasons, and sizes. Runtime reports add package versions, owners, and declared requirements; inactive markers remain metadata.
-
-`logicalBytes` counts retained file bytes; `uniqueObjectBytes` counts distinct objects in that runtime. Neither includes filesystem overhead or measures savings across other packs. Package sizes can overlap.
-
-Shared runtimes resolve the combined selected requirements of all listed agents. Identical files continue sharing the existing content-addressed store and launch cache. Changing selected requirements requires rebuilding runtime coverage; changing included agent content only requires recompiling the agent.
-
-## Build native executables
-
-Build executables for the deployment OS and architecture on a compatible baseline. The destination needs no Harnest or Python installation, but still needs your external services and credentials.
-
-Choose how to ship the dependencies:
-
-| Mode | Build command | Deployment |
-|---|---|---|
-| Attached runtime | `harnest compile ./sales --runtime ./dist/shared-runtime --output ./dist/sales-agent` | Ship the agent and its runtime pack separately. Several agents can attach the same pack. |
-| Embedded runtime | Add `--embed-runtime` to the command above | Ship one executable containing the agent and runtime. |
-| Automatic embedded runtime | `harnest compile ./sales --format executable --output ./dist/sales-agent` | Resolve a runtime for this agent and embed it automatically. |
-
-On Windows, build on a Windows host and use an output filename ending in `.exe`. For example, in PowerShell:
-
-```powershell
-harnest runtime build --agent .\sales --agent .\support --output .\dist\shared-runtime
-harnest compile .\sales --runtime .\dist\shared-runtime --output .\dist\sales-agent.exe
-harnest compile .\support --runtime .\dist\shared-runtime --output .\dist\support-agent.exe
-.\dist\sales-agent.exe --runtime .\dist\shared-runtime run "Help with my order"
-```
-
-Runtime packs target the build host; a Linux or macOS pack cannot be attached to a Windows executable. Packaged Python console tools remain usable after moving the deployment directory.
-
-`--runtime` validates and references the pack. It does **not** copy dependencies into the agent executable unless you also pass `--embed-runtime`. Ordinary `compile` without these options still produces the existing Python artifact directory.
-
-New runtime packs keep the Go and Node.js SDKs in a separate `compiler/` folder for future builds. Keep this folder on the build machine. You can omit it from the copy you deploy with an attached agent. Embedded executables exclude it automatically. A deployed JavaScript or TypeScript unit still needs Node.js on `PATH`.
-
-### Share dependencies across agents
-
-Run these commands from the directory containing your agent folders:
-
-```bash
-harnest runtime build \
-  --agent ./sales \
-  --agent ./support \
-  --output ./dist/shared-runtime
-
-harnest compile ./sales \
-  --runtime ./dist/shared-runtime \
-  --output ./dist/sales-agent
-
-harnest compile ./support \
-  --runtime ./dist/shared-runtime \
-  --output ./dist/support-agent
-```
-
-A shared pack resolves all agents’ dependencies together using current production locks as constraints. Sync stale locks first. Agents must use the same Python version; incompatible dependencies require separate packs.
-
-Builds may download dependencies; launchers do not. Release CLIs include the launcher. Contributor builds require Go and can select a local wheel with `runtime build --wheel FILE`.
-
-Keep build output outside the agent source, or under its `.harnest/` directory. Runtime output directories must be new: builds do not overwrite existing packs. When dependencies change, build a new pack and recompile the agents that should use it.
-
-### Attach a runtime when launching
-
-```bash
-./dist/sales-agent --runtime ./dist/shared-runtime serve --port 8080
-./dist/support-agent --runtime ./dist/shared-runtime run "Help with my order"
-```
-
-Place launcher options before `serve` or `run`. Relative paths resolve from the working directory. Set `HARNEST_AGENT_RUNTIME` instead of passing `--runtime` to every invocation. The launcher verifies the exact runtime digest and platform before loading agent code; a different pack is rejected even if it has a similar name.
-
-The `run` command requires `spec.interfaces.cli: true` when the agent is compiled. It accepts a positional message or reads stdin when the message is omitted. Pass `run --help` or `serve --help` for command options.
-
-Provide credentials through the deployment environment. Authored `spec.environment` values act as defaults; explicitly supplied environment variables take precedence. Use `--server-config FILE` before the command to replace the packaged server settings for one process. Keep durable state and deployment configuration outside the executable and runtime cache.
-
-### Deduplicate dependency storage
-
-Identical dependency files share storage across packs and the launch cache. Agents still run in separate processes.
-
-By default, runtime builds use `.harnest-runtime-objects` beside the output directory. Use `runtime build --store DIRECTORY` to share one build store across other output locations. Packs contain their own object links and remain usable after the build store is removed; copy the runtime pack when deploying it. You may leave out the build-only `compiler/` folder. Hardlink-aware copying preserves sharing between multiple packs. Ordinary copies may duplicate their on-disk bytes until the launch cache deduplicates them.
-
-Set `HARNEST_AGENT_CACHE` to override the user cache directory. Reused files are verified. Keep packs, object storage, and cache on one hardlink-capable filesystem for maximum sharing (one NTFS volume on Windows); otherwise Harnest copies files.
-
-Embedding the same runtime into several executables necessarily repeats those bytes in the executable files. Use attached runtimes when distribution size matters. Embedded executables also materialize dependencies in the shared launch cache.
-
-## CI
-
-A minimal offline CI sequence is:
-
-```bash
-harnest env sync AGENT_DIR --profile development --frozen
-harnest test AGENT_DIR
-harnest env sync AGENT_DIR --frozen
-harnest compile AGENT_DIR --output .harnest/my-agent
-```
-
-Add smoke or eval lanes only when CI has the required services and credentials. For Harnest source changes, follow [Development standards](/harnest/reference/development-standards).
+<CardGroup cols={2}>
+  <Card title="Evaluations" icon="clipboard-check" href="/harnest/build/evaluations">
+    Score agent responses against expected facts and tool calls.
+  </Card>
+  <Card title="Compile and package" icon="box-archive" href="/harnest/build/compile">
+    Build a self-contained native executable for production.
+  </Card>
+</CardGroup>

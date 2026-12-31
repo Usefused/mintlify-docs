@@ -1,148 +1,447 @@
 ---
-icon: "file-code"
-title: "Accept multimodal data"
-sidebarTitle: "Multimodal data"
-description: "Validate image, audio, video, file, text, and custom data across agents and tools."
+title: "Accept and upload files"
+sidebarTitle: "Accept & upload files"
+description: "Send images, audio, video, PDFs, or arbitrary files natively to your agent, read non-model files from tools, and attach structured output schemas."
 ---
 
-Define a Pydantic contract once. Harnest applies it to agents, tools, JSON, SSE, WebSockets, SubAgents, and session messages.
+**Harnest reads images, audio, video, and PDFs natively into the model — no custom file-reading tool required.** Every standard chat agent accepts multimodal content arrays on `POST /responses`, inspects magic bytes and enforces size, pixel, and duration limits before calling the model, and strips raw bytes from conversation history after the turn so follow-up turns do not re-bill media tokens.
 
-## Choose a content type
+For formats models cannot parse directly (such as CSVs, Excel workbooks, or Word documents), Harnest exposes an `asset_ref` reference so a tool can read the raw bytes from the session store.
 
-| Content | Type | Configure with |
-|---|---|---|
-| Text | [`Text`](/harnest/reference/api/content#text) | Pydantic field rules |
-| Images | [`Image`](/harnest/reference/api/content#image) | [`ImageConstraints`](/harnest/reference/api/content#imageconstraints) |
-| Audio | [`Audio`](/harnest/reference/api/content#audio) | [`AudioConstraints`](/harnest/reference/api/content#audioconstraints) |
-| Video | [`Video`](/harnest/reference/api/content#video) | [`VideoConstraints`](/harnest/reference/api/content#videoconstraints) |
-| Files | [`File`](/harnest/reference/api/content#file) | [`FileConstraints`](/harnest/reference/api/content#fileconstraints) |
-| Custom JSON | `Data[T]` | [`DataConstraints`](/harnest/reference/api/content#dataconstraints) |
-| Generic stored media | [`AssetRef`](/harnest/reference/api/content#assetref) | Pydantic field rules |
+---
 
-Media constraints can limit MIME type, decoded byte size, dimensions, pixels, duration, pages, frame rate, sample rate, channels, animation, and archive expansion.
+## Send files to the model
 
-## Define the contract
+You can hand files to an agent directly in code via the [embedded `Runtime`](/harnest/build/embedded-agents), over the HTTP / AG-UI APIs, or through the local Playground / Studio composer.
 
-Keep shared contracts in the root `models/` directory. Use `Annotated` to keep limits beside the field they protect.
+### From an embedded app
 
-```python models/vision.py
-from typing import Annotated
+Pass a content-parts array directly to `rt.Run` / `rt.run` — no HTTP server or separate upload step is needed (up to **10 MiB** per file):
 
-from pydantic import BaseModel
+<CodeGroup dropdown>
 
-from harnest.content import Image, ImageConstraints
+```go Go icon="golang"
+import (
+	"context"
+	"encoding/base64"
+	"os"
 
-Screenshot = Annotated[
-    Image,
-    ImageConstraints(
-        media_types=frozenset({"image/jpeg", "image/png"}),
-        max_bytes=500 * 1024,
-        max_width=1920,
-        max_height=1080,
-        max_pixels=2_073_600,
-        animated=False,
-    ),
-]
+	"harnest.dev/harnest/embedded"
+)
 
-class VisionInput(BaseModel):
-    question: str
-    screenshot: Screenshot
-
-class VisionOutput(BaseModel):
-    answer: str
+raw, _ := os.ReadFile("parcel.jpg")
+res, err := rt.Run(context.Background(), embedded.RunRequest{
+	SessionID: "s1",
+	Input: []map[string]any{
+		{"type": "text", "text": "Is this parcel damaged?"},
+		{"type": "image", "mediaType": "image/jpeg", "data": base64.StdEncoding.EncodeToString(raw)},
+	},
+}, nil)
 ```
 
-Harnest inspects decoded bytes. Client-supplied metadata does not bypass the contract.
+```python Python icon="python"
+import asyncio
+import base64
+from pathlib import Path
 
-## Apply the contract
+from harnest.sdk import Runtime
 
-<Tabs>
-  <Tab title="Agent input and output">
-    ```python agent.py
-    from harnest.agent import Agent
-    from harnest.model import LiteLLMModel
-    from harnest.models.vision import VisionInput, VisionOutput
 
-    root_agent = Agent(
-        name="vision",
-        model=LiteLLMModel("provider/vision-model"),
-        input_schema=VisionInput,
-        output_schema=VisionOutput,
-    )
-    ```
-  </Tab>
-  <Tab title="Server tool output">
-    ```python tools/analyze.py
-    from harnest.models.vision import VisionOutput
-    from harnest.agent import tool
+async def main() -> None:
+    """Send a local JPEG image inline to an embedded agent runtime."""
+    raw = base64.b64encode(Path("parcel.jpg").read_bytes()).decode("ascii")
+    async with Runtime(root_agent) as rt:
+        res = await rt.run(
+            [
+                {"type": "text", "text": "Is this parcel damaged?"},
+                {"type": "image", "mediaType": "image/jpeg", "data": raw},
+            ],
+            session_id="s1",
+        )
+        print(res.text)
 
-    @tool(output_schema=VisionOutput)
-    async def analyze() -> VisionOutput:
-        return VisionOutput(answer="Ready")
-    ```
-  </Tab>
-  <Tab title="Client tool output">
-    ```python tools/browser.py
-    from pydantic import BaseModel
 
-    from harnest.agent import client_tool
-    from harnest.models.vision import Screenshot
+asyncio.run(main())
+```
 
-    class CaptureResult(BaseModel):
-        screenshot: Screenshot
+```ts TypeScript icon="js"
+import { readFile } from "node:fs/promises";
+import { Runtime } from "@harnest/sdk";
 
-    @client_tool(output_schema=CaptureResult)
-    async def capture_viewport() -> CaptureResult:
-        """Capture the visible browser viewport."""
-        ...
-    ```
-  </Tab>
-</Tabs>
+const data = (await readFile("parcel.jpg")).toString("base64");
+const rt = await Runtime.start(rootAgent);
+try {
+  const res = await rt.run(
+    [
+      { type: "text", text: "Is this parcel damaged?" },
+      { type: "image", mediaType: "image/jpeg", data },
+    ],
+    { sessionId: "s1" },
+  );
+} finally {
+  await rt.close();
+}
+```
 
-Client-tool stubs execute on the client. Harnest validates the submitted result before the waiting agent or SubAgent resumes.
+</CodeGroup>
 
-## Send transient media
+### Over HTTP or AG-UI
 
-Without a storage annotation, media is available only to the current model turn.
+When calling a served agent (`harnest serve` or `rt.Serve`), send small files (under ~750 KB before base64) inline in `POST /responses`. For larger files (up to **10 MiB** per asset, **100 MiB** total), upload raw bytes to `POST /sessions/{sessionId}/assets` and pass the returned `assetId` in `POST /responses` (or in an `/agui` message — the local Playground and Studio attach button uses this same upload flow):
 
-```json
+<CodeGroup>
+
+```json Inline base64 (< 750 KB)
 {
-  "sessionId": "demo",
-  "input": {
-    "question": "What is visible?",
-    "screenshot": {
-      "type": "image",
-      "mediaType": "image/jpeg",
-      "data": "<base64>"
-    }
+  "input": [
+    {"type": "text", "text": "Is this parcel damaged?"},
+    {"type": "image", "mediaType": "image/jpeg", "data": "<base64-encoded-jpeg>"}
+  ]
+}
+```
+
+```bash Upload first (up to 10 MiB)
+URL=http://127.0.0.1:1907
+
+# 1. Create a session to scope the uploaded asset.
+SESSION=$(curl -s -X POST "$URL/sessions" \
+  -H "Content-Type: application/json" -d '{}' | jq -r .id)
+
+# 2. Upload raw bytes (not multipart) with Content-Type and optional X-Asset-Filename.
+ASSET_ID=$(curl -s -X POST "$URL/sessions/$SESSION/assets" \
+  -H "Content-Type: image/jpeg" \
+  -H "X-Asset-Filename: parcel.jpg" \
+  --data-binary @parcel.jpg | jq -r .assetId)
+
+# 3. Reference assetId in a multimodal /responses request.
+jq -n --arg session "$SESSION" --arg asset "$ASSET_ID" \
+  '{
+    sessionId: $session,
+    input: [
+      {"type": "text", "text": "Is this parcel damaged?"},
+      {"type": "image", "assetId": $asset}
+    ]
+  }' | curl -s "$URL/responses" -H "Content-Type: application/json" -d @-
+```
+
+```json 201 Created upload response
+{
+  "assetId": "asset_8f2a9c1b4d3e7a6012345678",
+  "mediaType": "image/jpeg",
+  "sizeBytes": 1502023,
+  "filename": "parcel.jpg",
+  "metadata": {
+    "width": 1000,
+    "height": 1500
   }
 }
 ```
 
-<Steps>
-  <Step title="Harnest validates the bytes">
-    The Pydantic field limits are applied to inspected content.
-  </Step>
-  <Step title="The adapter builds the model request">
-    ADK or LangGraph receives the media only for the immediate provider call. This includes mid-turn tool results inside SubAgents.
-  </Step>
-  <Step title="Harnest clears the private lease">
-    Success clears the bytes. A provider retry can reuse them before that point.
-  </Step>
-</Steps>
+</CodeGroup>
 
-| Surface | Stored value |
-|---|---|
-| Native checkpoint and history | `{ "type": "image", "mediaType": "image/jpeg", "content": "attached" }` |
-| Logs, traces, and audit records | No bytes or private correlation IDs |
-| Public events and `/messages` | Safe attachment placeholder |
-| Final inline agent output | Returned once on the authenticated response; not replayable |
+Send the raw file bytes as the upload body (not multipart form data). `Content-Type` declares the media type (or use `application/octet-stream` to auto-sniff supported formats), and `X-Asset-Filename` (or `Content-Disposition`) records a safe filename basename. To raise the default 1 MiB inline request limit on `POST /responses`, increase [`maxRequestBytes`](/harnest/runtime/serving/server-configuration).
 
-<CardGroup cols={2}>
-  <Card title="Store and retrieve media" icon="database" href="/harnest/build/models-and-libraries/store-and-retrieve-media">
-    Return durable references or make media replayable.
-  </Card>
-  <Card title="Build client tools" icon="browser" href="/harnest/build/agent-tools/client-tools">
-    Resume an agent with browser or device data.
-  </Card>
-</CardGroup>
+---
+
+## Supported formats and automatic guards
+
+Harnest inspects leading magic bytes on every attachment and rejects mismatched MIME types (`415`), images above **16 million pixels**, and WAV, M4A, or MP4 media longer than **5 minutes (300 seconds)** before calling the model:
+
+```jsonc title="Supported content part shapes — POST /responses input[]" expandable
+[
+  // Plain text prompt segment (non-empty string; no extra keys allowed)
+  { "type": "text", "text": "Is this parcel damaged?" },
+
+  // Image — delivered natively to the model (JPEG, PNG, GIF, WebP; max 16M pixels)
+  // Supply EITHER assetId OR inline data + mediaType (never both)
+  { "type": "image", "assetId": "asset_8f2a9c1b4d3e7a6012345678" },
+  { "type": "image", "mediaType": "image/jpeg", "data": "<base64>" },
+
+  // Audio — delivered natively to the model (MP3 audio/mpeg, WAV, M4A, WebM; WAV/M4A max 5 min)
+  { "type": "audio", "assetId": "asset_..." },
+  { "type": "audio", "mediaType": "audio/mpeg", "data": "<base64>" },
+
+  // Video — delivered natively to the model (MP4, WebM; MP4 max 5 min)
+  { "type": "video", "assetId": "asset_..." },
+  { "type": "video", "mediaType": "video/mp4", "data": "<base64>" },
+
+  // File — PDFs go straight to the model; other MIME types become tool-readable asset_ref markers
+  { "type": "file", "assetId": "asset_...", "filename": "invoice.pdf" },                        // filename optional
+  { "type": "file", "mediaType": "application/pdf", "data": "<base64>", "filename": "doc.pdf" }, // inline data requires mediaType
+
+  // Asset reference — points to a stored session asset for tools without sending bytes to the model
+  { "type": "asset_ref", "assetId": "asset_...", "filename": "report.csv", "mediaType": "text/csv" }
+]
+```
+
+**What happens after the turn:** The model sees binary bytes once on the turn they arrive. When Harnest persists session history, traces, and checkpoints, it strips raw bytes and keeps byte-free metadata (`asset_ref` with `asset_id`, `mime_type`, `filename`, `size_bytes`) so follow-up turns stay lightweight.
+
+---
+
+## Handle non-model files in a tool
+
+You only need custom file-reading code for formats models cannot read natively, such as `text/csv`, Excel workbooks, or Word documents. Upload the file (or send a small inline `{"type": "file", ...}` part — Harnest binds it to a temporary turn-scoped asset ID automatically), and Harnest presents `[asset_ref id=... filename=... mime_type=...]` to the model so it can pass `asset_id` to your tool:
+
+<CodeGroup dropdown>
+
+```go tools/read_csv.go icon="golang"
+package tools
+
+import (
+	"bytes"
+	"encoding/csv"
+	"fmt"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+type ReadCSVInput struct {
+	AssetID string `json:"asset_id" desc:"Asset ID of an uploaded text/csv file"`
+}
+
+// ReadCsv parses an uploaded CSV file (text/csv) into structured row objects.
+var ReadCsv = harnest.NewTool(func(ctx *harnest.Ctx, in ReadCSVInput) (any, error) {
+	// ctx.Assets().Get enforces session/user ownership and decodes the payload into asset.Data.
+	asset, err := ctx.Assets().Get(in.AssetID)
+	if err != nil {
+		return nil, err
+	}
+
+	records, err := csv.NewReader(bytes.NewReader(asset.Data)).ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("parse csv: %w", err)
+	}
+	if len(records) < 2 {
+		return []map[string]string{}, nil
+	}
+
+	headers := records[0]
+	rows := make([]map[string]string, 0, len(records)-1)
+	for _, rec := range records[1:] {
+		row := make(map[string]string, len(headers))
+		for i, col := range headers {
+			if i < len(rec) {
+				row[col] = rec[i]
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+})
+```
+
+```python tools/read_csv.py icon="python"
+import base64
+import csv
+import io
+
+from harnest.sdk import UnitContext, tool
+
+
+@tool
+async def read_csv(ctx: UnitContext, asset_id: str) -> list[dict[str, str]]:
+    """Parse an uploaded CSV file (text/csv) into structured row dictionaries."""
+    # ctx.assets.get enforces session/user ownership and returns base64 bytes in data_base64.
+    record = await ctx.assets.get(asset_id)
+    text = base64.b64decode(record["data_base64"]).decode("utf-8")
+    return list(csv.DictReader(io.StringIO(text)))
+```
+
+```ts tools/read_csv.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+interface AssetGetResult {
+  id: string;
+  filename?: string;
+  mime_type: string;
+  data_base64: string;
+}
+
+export default tool({
+  description: "Parse an uploaded CSV file (text/csv) into structured row objects.",
+  input: {
+    asset_id: s.string("Asset ID of an uploaded text/csv file"),
+  },
+  /** Fetch the session-owned CSV asset, decode data_base64, and parse header-keyed rows. */
+  async run(ctx, { asset_id }) {
+    const record = await ctx.assets.get<AssetGetResult>(asset_id);
+    const text = Buffer.from(record.data_base64, "base64").toString("utf-8").trim();
+    const lines = text.split(/\r?\n/);
+    if (lines.length < 2) {
+      return [];
+    }
+    const headers = lines[0].split(",");
+    return lines.slice(1).map((line) => {
+      const cells = line.split(",");
+      return Object.fromEntries(headers.map((h, i) => [h, cells[i] ?? ""]));
+    });
+  },
+});
+```
+
+</CodeGroup>
+
+Mention supported MIME types (such as `text/csv`) in the tool description so the model selects it when seeing an `asset_ref`. `ctx.Assets().Get` / `ctx.assets.get` automatically enforce active session and user ownership; validate untrusted spreadsheet or text payloads inside your tool, and use a [sandbox](/harnest/build/sandboxing) before running untrusted code.
+
+---
+
+## Return structured JSON from multimodal inputs
+
+Standard chat agents (without a custom `inputSchema`) accept multimodal content arrays automatically. Attach an `outputSchema` when you want a validated JSON `result` alongside the reply:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// ParcelAnswer enforces a structured JSON reply after inspecting user photos.
+type ParcelAnswer struct {
+	Damaged bool   `json:"damaged" desc:"Whether the parcel packaging looks damaged."`
+	Answer  string `json:"answer" desc:"Short explanation for the customer."`
+}
+
+// RootAgent accepts multimodal chat arrays (text + images) and returns structured JSON.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:         "parcels",
+	Instruction:  "Inspect parcel photos carefully and report whether packaging is damaged.",
+	Model:        harnest.FromOpenAIEnvironment(),
+	OutputSchema: harnest.SchemaFor[ParcelAnswer](),
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model
+
+PARCEL_ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "damaged": {"type": "boolean"},
+        "answer": {"type": "string"},
+    },
+    "required": ["damaged", "answer"],
+}
+
+# Omitting input_schema keeps the chat content-parts contract for text, images, audio, video, and files.
+root_agent = Agent(
+    "parcels",
+    instructions="Inspect parcel photos carefully and report whether packaging is damaged.",
+    model=Model(),
+    output_schema=PARCEL_ANSWER_SCHEMA,
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, model } from "@harnest/sdk";
+
+const parcelAnswerSchema = {
+  type: "object",
+  properties: {
+    damaged: { type: "boolean" },
+    answer: { type: "string" },
+  },
+  required: ["damaged", "answer"],
+};
+
+// Omitting inputSchema keeps the chat content-parts contract for text, images, audio, video, and files.
+export default agent({
+  name: "parcels",
+  instructions: "Inspect parcel photos carefully and report whether packaging is damaged.",
+  model: model(),
+  outputSchema: parcelAnswerSchema,
+});
+```
+
+</CodeGroup>
+
+<Note>
+  Setting `inputSchema` switches an agent from the built-in multimodal chat contract to a strict JSON object (see [Structured output](/harnest/build/agents/structured-output)). To pass uploaded files to a structured agent, upload them first and include their `asset_id` fields in the JSON request, then read them inside tools via `ctx.Assets().Get` / `ctx.assets.get`.
+</Note>
+
+### Validate client-uploaded files with tool `outputSchema`
+
+When a [client tool](/harnest/build/agent-tools/client-tools) captures and uploads a file (such as a browser screenshot), attach an `outputSchema` so Harnest validates the returned `asset_id` and `mime_type` before handing them to the model:
+
+<CodeGroup dropdown>
+
+```go tools/capture_screen.go icon="golang"
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+type CaptureInput struct {
+	Reason string `json:"reason" desc:"Short explanation shown to the user before capturing"`
+}
+
+type CaptureOutput struct {
+	AssetID  string `json:"asset_id"`
+	MimeType string `json:"mime_type" enum:"image/png,image/jpeg"`
+}
+
+// Capture a screenshot in the user's browser and return the uploaded session asset metadata.
+var CaptureScreen = harnest.NewClientTool[CaptureInput]().
+	WithOutputSchema(harnest.SchemaFor[CaptureOutput]())
+```
+
+```python tools/capture_screen.py icon="python"
+from harnest.sdk import UnitContext, tool
+
+
+@tool(
+    description="Capture a screenshot in the user's browser and return its uploaded asset metadata.",
+    client_tool=True,
+    output_schema={
+        "type": "object",
+        "properties": {
+            "asset_id": {"type": "string"},
+            "mime_type": {"type": "string", "enum": ["image/png", "image/jpeg"]},
+        },
+        "required": ["asset_id", "mime_type"],
+    },
+)
+def capture_screen(_ctx: UnitContext, reason: str) -> dict:
+    """Schema placeholder for the browser-executed capture_screen tool."""
+    return {}
+```
+
+```ts tools/capture_screen.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Capture a screenshot in the user's browser and return its uploaded asset metadata.",
+  clientTool: true,
+  input: {
+    reason: s.string("Short explanation shown to the user before capturing"),
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      asset_id: { type: "string" },
+      mime_type: { type: "string", enum: ["image/png", "image/jpeg"] },
+    },
+    required: ["asset_id", "mime_type"],
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Troubleshooting status codes
+
+| Status | When | What to do |
+|---|---|---|
+| `413` | File exceeds 10 MiB, or `/responses` exceeds `maxRequestBytes` | Compress the file or upload it to `/sessions/{id}/assets` first |
+| `415` | `Content-Type` is missing, does not match magic bytes, or violates pixel/duration caps | Send the accurate `Content-Type` or reduce image dimensions / media length |
+| `404` | Session or asset does not exist, or belongs to a different user | Create the session first and pass matching caller credentials |
+| `400` on `/responses` | Content part has invalid fields, supplies both `assetId` and `data`, or mismatches its media family | Send valid `text`, `image`, `audio`, `video`, `file`, or `asset_ref` parts |
+
+---
+
+## Reference
+
+- **Save files from tools & plug in S3/GCS/Azure:** [Store files](/harnest/build/models-and-libraries/store-and-retrieve-media)
+- **HTTP asset endpoints:** [HTTP API — Files](/harnest/reference/http-api#files)
+- **SDK references:** [Go SDK](/harnest/reference/api/go-sdk), [Python SDK](/harnest/reference/api/python-sdk), and [Node / TS SDK](/harnest/reference/api/node-sdk)

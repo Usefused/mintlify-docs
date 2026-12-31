@@ -1,0 +1,416 @@
+---
+title: "Load skills from a database or API"
+sidebarTitle: "Skills from a database"
+description: "Let other people write skills, and change them without a new deployment."
+---
+
+Store skills in a database, CMS, or HTTP service instead of bundling them in `skills/` so teams can update playbooks or per-customer rules without redeploying the agent. Harnest calls your registered callbacks at runtime, and the agent uses dynamic skills identically to local ones.
+
+---
+
+## Register a skill source
+
+Register a named skill source inside `lifecycle/` with three callbacks: `list` returns available descriptors, `load` returns a skill's full Markdown body, and `resource` (optional) returns supporting files referenced by the skill.
+
+Suppose your handbook API returns JSON shaped like this:
+
+```json GET /skills response
+{
+  "items": [
+    {
+      "id": "late-delivery",
+      "name": "late-delivery",
+      "description": "Use when a customer asks about a delayed parcel.",
+      "version": "7",
+      "resources": ["references/carrier-sla.md"]
+    }
+  ],
+  "next_cursor": ""
+}
+```
+
+Connect it to Harnest in Go, Python, or TypeScript:
+
+<CodeGroup dropdown>
+
+```go lifecycle/skills.go icon="golang"
+package lifecycle
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"time"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+var handbookClient = &http.Client{Timeout: 5 * time.Second}
+
+// init registers the dynamic handbook skill source with list, load, and resource callbacks.
+func init() {
+	harnest.Lifecycle.SkillSource("handbook", harnest.SkillSourceHooks{
+		List: func(ctx *harnest.Ctx, query, cursor string, limit int) (harnest.SkillPage, error) {
+			params := url.Values{"user": {ctx.Principal()}, "agent": {ctx.AgentName()}}
+			// Forward search query only when non-empty.
+			if query != "" {
+				params.Set("q", query)
+			}
+			// Forward pagination cursor only when requesting subsequent pages.
+			if cursor != "" {
+				params.Set("cursor", cursor)
+			}
+			// Forward page size only when a positive limit was requested.
+			if limit > 0 {
+				params.Set("limit", fmt.Sprintf("%d", limit))
+			}
+			var page harnest.SkillPage
+			err := handbookGet(ctx, "/skills?"+params.Encode(), &page)
+			return page, err
+		},
+		Load: func(ctx *harnest.Ctx, id, version string) (harnest.SkillDocument, error) {
+			params := url.Values{"user": {ctx.Principal()}}
+			// Pin the requested version so skills stay consistent within a turn.
+			if version != "" {
+				params.Set("version", version)
+			}
+			var doc harnest.SkillDocument
+			err := handbookGet(ctx, "/skills/"+url.PathEscape(id)+"?"+params.Encode(), &doc)
+			return doc, err
+		},
+		Resource: func(ctx *harnest.Ctx, id, path, version string) (harnest.SkillResource, error) {
+			params := url.Values{"user": {ctx.Principal()}, "path": {path}}
+			// Match the skill version pinned earlier in the request when supplied.
+			if version != "" {
+				params.Set("version", version)
+			}
+			var res harnest.SkillResource
+			err := handbookGet(ctx, "/skills/"+url.PathEscape(id)+"/resource?"+params.Encode(), &res)
+			return res, err
+		},
+	})
+}
+
+// handbookGet sends a bounded GET request to the handbook API and decodes JSON into out.
+func handbookGet(ctx *harnest.Ctx, path string, out any) error {
+	base := os.Getenv("HANDBOOK_URL")
+	// Fall back to a local handbook URL during development.
+	if base == "" {
+		base = "https://handbook.example.com"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+	// Reject malformed request URLs before contacting the handbook service.
+	if err != nil {
+		return err
+	}
+	resp, err := handbookClient.Do(req)
+	// Propagate transport and deadline cancellation errors directly.
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	// Surface missing skills or upstream errors so the runtime does not return empty docs.
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("handbook API returned %d", resp.StatusCode)
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+```
+
+```python lifecycle/skills.py icon="python"
+import json
+import os
+from typing import Any
+from urllib.parse import quote, urlencode
+from urllib.request import urlopen
+
+from harnest.sdk import lifecycle
+
+_BASE_URL = os.environ.get("HANDBOOK_URL", "https://handbook.example.com")
+
+
+def _handbook_get(path: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Fetch JSON from the handbook API with empty query values omitted."""
+    cleaned = {key: value for key, value in params.items() if value}
+    query = f"?{urlencode(cleaned)}" if cleaned else ""
+    with urlopen(f"{_BASE_URL}{path}{query}", timeout=5) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def list_skills(ctx, req: dict[str, Any]) -> dict[str, Any]:
+    """Return paginated skill descriptors visible to the current caller."""
+    return _handbook_get(
+        "/skills",
+        {
+            "user": ctx.principal or "",
+            "agent": ctx.agent_name,
+            "q": req.get("query", ""),
+            "cursor": req.get("cursor", ""),
+            "limit": req.get("limit", 50),
+        },
+    )
+
+
+def load_skill(ctx, req: dict[str, Any]) -> dict[str, Any]:
+    """Load the full Markdown instructions for one skill ID and optional version."""
+    skill_id = quote(req["id"], safe="")
+    return _handbook_get(
+        f"/skills/{skill_id}",
+        {"user": ctx.principal or "", "version": req.get("version", "")},
+    )
+
+
+def read_resource(ctx, req: dict[str, Any]) -> dict[str, Any]:
+    """Load a supporting file belonging to a skill."""
+    skill_id = quote(req["id"], safe="")
+    return _handbook_get(
+        f"/skills/{skill_id}/resource",
+        {
+            "user": ctx.principal or "",
+            "path": req["path"],
+            "version": req.get("version", ""),
+        },
+    )
+
+
+lifecycle.skill_source(
+    "handbook",
+    list=list_skills,
+    load=load_skill,
+    resource=read_resource,
+)
+```
+
+```ts lifecycle/skills.ts icon="js"
+import { lifecycle, type Ctx, type SkillDocument, type SkillPage, type SkillResource } from "@harnest/sdk";
+
+const baseUrl = process.env.HANDBOOK_URL ?? "https://handbook.example.com";
+
+/** Fetch JSON from the handbook API using the active call deadline signal. */
+async function handbookGet<T>(ctx: Ctx, path: string, params: Record<string, string | number>): Promise<T> {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    // Omit blank parameters so optional filters stay clean.
+    if (value !== "" && value !== 0) {
+      search.set(key, String(value));
+    }
+  }
+  const query = search.size > 0 ? `?${search.toString()}` : "";
+  const response = await fetch(`${baseUrl}${path}${query}`, { signal: ctx.signal });
+  // Surface 404 and upstream failures so the runtime never caches an empty document.
+  if (!response.ok) {
+    throw new Error(`handbook API returned ${response.status}`);
+  }
+  return (await response.json()) as T;
+}
+
+lifecycle.skillSource("handbook", {
+  /** Return paginated skill descriptors visible to the current caller. */
+  async list(ctx, req): Promise<SkillPage> {
+    return handbookGet<SkillPage>(ctx, "/skills", {
+      user: ctx.principal ?? "",
+      agent: ctx.agentName,
+      q: req.query,
+      cursor: req.cursor,
+      limit: req.limit,
+    });
+  },
+
+  /** Load the full Markdown instructions for one skill ID and optional version. */
+  async load(ctx, req): Promise<SkillDocument> {
+    return handbookGet<SkillDocument>(ctx, `/skills/${encodeURIComponent(req.id)}`, {
+      user: ctx.principal ?? "",
+      version: req.version,
+    });
+  },
+
+  /** Load a supporting file belonging to a skill. */
+  async resource(ctx, req): Promise<SkillResource> {
+    return handbookGet<SkillResource>(ctx, `/skills/${encodeURIComponent(req.id)}/resource`, {
+      user: ctx.principal ?? "",
+      path: req.path,
+      version: req.version,
+    });
+  },
+});
+```
+
+</CodeGroup>
+
+Harnest invokes your callbacks at runtime—not at compile time—so edits in your database or API take effect without redeploying the agent.
+
+The agent sees only `name` and `description` until it calls `load_skill`. Write specific descriptions ("Use when…") so the model knows when to open each skill.
+
+---
+
+## Callback shapes
+
+Register `list`, `load`, and optional `resource` callbacks matching these signatures and return shapes:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// Pass harnest.SkillSourceHooks to harnest.Lifecycle.SkillSource(name, hooks):
+type SkillSourceHooks struct {
+	List     func(ctx *harnest.Ctx, query, cursor string, limit int) (harnest.SkillPage, error)        // required — paginated descriptors
+	Load     func(ctx *harnest.Ctx, id, version string) (harnest.SkillDocument, error)                 // required — full SKILL.md markdown body
+	Resource func(ctx *harnest.Ctx, id, path, version string) (harnest.SkillResource, error)           // optional — supporting file content
+}
+
+// Return types:
+type SkillPage struct {
+	Items      []harnest.SkillDescriptor `json:"items"`                 // required — matching skill descriptors
+	NextCursor string                    `json:"next_cursor,omitempty"` // optional — opaque pagination cursor
+}
+
+type SkillDescriptor struct {
+	ID          string   `json:"id"`                  // required — unique skill identifier
+	Name        string   `json:"name"`                // required — skill name shown to the agent
+	Description string   `json:"description"`         // required — "Use when..." trigger summary
+	Version     string   `json:"version,omitempty"`   // optional — immutable revision string
+	Tags        []string `json:"tags,omitempty"`      // optional — classification tags
+	Resources   []string `json:"resources,omitempty"` // optional — declared supporting file paths
+}
+
+type SkillDocument struct {
+	Descriptor harnest.SkillDescriptor `json:"descriptor"` // required — skill metadata
+	Content    string                  `json:"content"`    // required — full SKILL.md markdown body
+}
+
+type SkillResource struct {
+	SkillID string `json:"skill_id"`          // optional — owning skill identifier
+	Version string `json:"version,omitempty"` // optional — pinned skill version
+	Path    string `json:"path"`              // optional — relative resource path
+	Content string `json:"content"`           // required — file content returned to the agent
+}
+```
+
+```python Python icon="python" expandable
+from typing import Any
+
+# Register with lifecycle.skill_source(name, list=..., load=..., resource=...):
+# Every callback may be sync or async and receives (ctx, req: dict[str, Any]).
+
+def list_skills(ctx, req: dict[str, Any]) -> dict[str, Any]:
+    """Return paginated skill descriptors matching query, cursor, and limit."""
+    # req keys: {"source": str, "query": str, "cursor": str, "limit": int}
+    return {
+        "items": [
+            {
+                "id": "late-delivery",          # required — unique skill identifier
+                "name": "late-delivery",        # required — skill name shown to the agent
+                "description": "Use when...",   # required — trigger description
+                "version": "7",                 # optional — immutable revision string
+                "tags": ["shipping"],           # optional — classification tags
+                "resources": ["references/carrier-sla.md"],  # optional — supporting file paths
+            }
+        ],
+        "next_cursor": "",                      # optional — opaque pagination cursor
+    }
+
+def load_skill(ctx, req: dict[str, Any]) -> dict[str, Any]:
+    """Return a skill's descriptor and full Markdown instructions."""
+    # req keys: {"source": str, "id": str, "version": str}
+    return {
+        "descriptor": {                         # required — same shape as an entry in items
+            "id": req["id"],
+            "name": req["id"],
+            "description": "Use when...",
+            "version": req.get("version", ""),
+        },
+        "content": "# Late delivery\n...",      # required — full SKILL.md markdown body
+    }
+
+def read_resource(ctx, req: dict[str, Any]) -> dict[str, Any]:
+    """Return one supporting file referenced by a skill (optional callback)."""
+    # req keys: {"source": str, "id": str, "path": str, "version": str}
+    return {
+        "skill_id": req["id"],                  # optional — owning skill identifier
+        "version": req.get("version", ""),      # optional — pinned skill version
+        "path": req["path"],                    # optional — relative resource path
+        "content": "# Carrier SLA\n...",        # required — file content returned to the agent
+    }
+```
+
+```ts TypeScript icon="js" expandable
+import type { Ctx, SkillDescriptor, SkillDocument, SkillPage, SkillResource } from "@harnest/sdk";
+
+// Pass SkillSourceHooks to lifecycle.skillSource(name, hooks):
+export interface SkillSourceHooks {
+  list?: (ctx: Ctx, input: { source: string; query: string; cursor: string; limit: number }) => Promise<SkillPage> | SkillPage;
+  load?: (ctx: Ctx, input: { source: string; id: string; version: string }) => Promise<SkillDocument> | SkillDocument;
+  resource?: (ctx: Ctx, input: { source: string; id: string; path: string; version: string }) => Promise<SkillResource> | SkillResource;
+}
+
+// Return shapes:
+interface SkillPageShape {
+  items: SkillDescriptor[];   // required — matching skill descriptors
+  next_cursor?: string;       // optional — opaque pagination cursor
+}
+
+interface SkillDescriptorShape {
+  id: string;                 // required — unique skill identifier
+  name: string;               // required — skill name shown to the agent
+  description: string;        // required — "Use when..." trigger summary
+  version?: string;           // optional — immutable revision string
+  tags?: string[];            // optional — classification tags
+  resources?: string[];       // optional — declared supporting file paths
+}
+
+interface SkillDocumentShape {
+  descriptor: SkillDescriptor; // required — skill metadata
+  content: string;             // required — full SKILL.md markdown body
+}
+
+interface SkillResourceShape {
+  skill_id?: string;          // optional — owning skill identifier
+  version?: string;           // optional — pinned skill version
+  path?: string;              // optional — relative resource path
+  content: string;            // required — file content returned to the agent
+}
+```
+
+</CodeGroup>
+
+When you register a dynamic skill source, Harnest automatically exposes both `load_skill` and `load_skill_resource` to the agent.
+
+---
+
+## Who may see a skill?
+
+Your callbacks control visibility. Check the verified caller and active agent on `ctx`:
+
+- **Go:** `ctx.Principal()` and `ctx.AgentName()`
+- **Python:** `ctx.principal` and `ctx.agent_name`
+- **TypeScript:** `ctx.principal` and `ctx.agentName`
+
+Enforce access checks in `list`, `load`, and `resource` alike—never rely on `list` alone, and never trust a team or customer name mentioned in the user's message. See [authentication and credentials](/harnest/runtime/authentication-and-credentials) to wire verified caller identity.
+
+To open a database pool or HTTP client once and share it across callbacks, register a [managed resource](/harnest/runtime/lifecycle/application-resources) and read it via `ctx.Resource("name")` (Go) or `await ctx.resource("name")` (Python and TypeScript).
+
+---
+
+## Versions
+
+Give a skill a new `version` string whenever its text changes. When a request pins a specific `version`, return that version; if it no longer exists, return an error instead of silently returning newer text.
+
+---
+
+## Search
+
+When your catalog is large, filter and rank candidates in your `list` callback using `query` (for example, full-text search or semantic search in your database) and paginate with `cursor` and `limit`.
+
+---
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Caching" icon="bolt" href="/harnest/build/agent-skills/caching">
+    Keep slow or remote skill catalogs fast.
+  </Card>
+  <Card title="Automatic selection" icon="filter" href="/harnest/build/agent-skills/selection">
+    Pick the right skills before the agent starts.
+  </Card>
+</CardGroup>

@@ -1,70 +1,122 @@
 ---
-title: "Write a Unified App"
+title: "Write a Fused App"
 sidebarTitle: "Write the code"
-description: "Define an app in one TypeScript file."
+description: "Author reusable TypeScript functions composing your services with app(), useFunction(), fused.call(), Zod schemas, and usePii()."
 ---
 
-A Unified App uses one TypeScript file:
+Every Fused App lives in a single TypeScript file under `fused/apps/<name>.ts` and uses the public `@fused/unified-app` authoring surface: `app`, `useFunction`, and `usePii`.
 
-| Part | What you put in it |
-| --- | --- |
-| `fusedConfig` | App name, version, credential bucket, and allowed API operations. |
-| `buildUnifiedApp` | Input, output, and the function to run. |
+## Module structure
 
-This example creates a customer. It assumes your workspace has a CRM service with a `createCustomer` operation that accepts `name` and `email` and returns `id`. Replace the example service reference, version, and operation with the [exact values in your workspace](/workspace/enable-a-service).
-
-## 1. Create the file
-
-Save `customer-app.ts` in `.fused/unified_app/`:
-
-```typescript TypeScript
+```typescript fused/apps/billing-ops.ts
 import * as z from "zod/mini";
-import { buildUnifiedApp } from "@fused/unified-app";
-import { services } from "@fused/operations";
+import { app, useFunction, usePii } from "@fused/unified-app";
 
-export const fusedConfig = {
-  "name": "customer-app",
-  "version": "1.0.0",
-  "bucket": "default",
-  "services": {
-    "@your-provider/crm": {
-      "version": "2026-01-01",
-      "operations": ["createCustomer"]
-    }
-  }
-};
+export default app("billing-ops", { version: "1.0.0", ownerTeam: "team-billing" }, () => {
+  const summarizeOpenInvoices = useFunction({
+    description: "Return the count and total cents across all open invoices.",
+    input: z.object({
+      customerId: z.string(),
+    }),
+    output: z.object({
+      count: z.number(),
+      totalAmountCents: z.number(),
+      primaryContactEmail: z.string(),
+    }),
+    idempotency: "off",
+    async execute({ customerId }, { fused }) {
+      const { items } = await fused.call("acme-billing:listInvoices", {
+        customerId,
+        status: "open",
+      });
 
-export default buildUnifiedApp({
-  input: z.object({ name: z.string(), email: z.string() }),
-  output: z.object({ customerId: z.string() }),
-  // Expose one customer-creation action through the selected provider operation.
-  async execute({ input }) {
-    const customer = await services["@your-provider/crm"].createCustomer({
-      name: input.name,
-      email: input.email,
-    });
-    return { customerId: customer.id };
-  },
+      let totalAmountCents = 0;
+      // Accumulate exact open invoice totals server-side so callers receive a bounded summary.
+      for (const item of items) {
+        totalAmountCents += item.amountCents;
+      }
+
+      return {
+        count: items.length,
+        totalAmountCents,
+        // Explicitly mark sensitive fields for session-scoped PII tokenization (mcpOnly defaults to true).
+        primaryContactEmail: usePii(items[0]?.customerEmail ?? ""),
+      };
+    },
+  });
+
+  return { summarizeOpenInvoices };
 });
 ```
 
-`fusedConfig` must be a literal JSON object, which is also valid TypeScript syntax. The CLI adds the fixed App kind and source bytes when it sends the plan to Fused. Use the service's full reference, including its provider. The app can call only the operations you select. `"bucket": "default"` tells Fused where to find credentials; keep the credential values in the [bucket](/bucket/store-credentials).
+### `app(name, options, factory)`
 
-Use the same service reference in the metadata and call. Fused checks the request against `input`, runs `execute`, then checks the returned value against `output`.
+| Option | Required | Purpose |
+|---|---|---|
+| `name` | Yes | Lowercase kebab-case App slug (`^[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?$`) |
+| `options.version` | Yes | Strict immutable SemVer string (for example `"1.0.0"`) |
+| `options.ownerTeam` | No | Workspace team slug whose members must approve any Execution Grant referencing this app |
 
-You do not need a database call to return a result. Add [stored execution data](/app/unified-apps/results-and-debugging#store-data-for-later-lookup) only when you need it.
+Each exported key returned by the factory becomes a flat-catalog entry `<app-name>:<function-name>` (for example `billing-ops:summarizeOpenInvoices`).
 
-## 2. Deploy and call
+### `useFunction(config)`
 
-```bash
-fused-cli app plan -f .fused/unified_app/customer-app.ts
-fused-cli app apply -f .fused/unified_app/customer-app.ts
+| Field | Required | Purpose |
+|---|---|---|
+| `description` | Recommended | Concise summary surfaced in `GET /v1/catalog` and `/mcp` `search_docs` |
+| `input` | Yes | `zod/mini` schema validated before `execute` runs |
+| `output` | Yes | `zod/mini` schema validated before the response returns to callers |
+| `idempotency` | No | `"on"`, `"off"`, or `"required"` (forces callers to supply `Idempotency-Key` on mutating capabilities) |
+| `execute(input, { fused })` | Yes | Async or sync handler receiving validated `input` and the sandbox host bridge `{ fused }` |
+
+## Calling operations with `fused.call(...)`
+
+Inside `execute`, `fused.call(operation, input?, options?)` mirrors the exact flat-catalog calling convention of `@fused/runtime`:
+
+```typescript
+const invoice = await fused.call(
+  "acme-billing:getInvoice",
+  { invoiceId },
+  {
+    selector: { endUserRef, authName: "acme_oauth" },
+    pagination: { maxPages: 5 },
+    idempotencyKey: `refund-lookup:${invoiceId}`,
+  },
+);
 ```
 
-`plan` checks and compiles the source. `apply` deploys it. Save the returned `app_family_id` and execution token, then [call the app](/app/unified-apps#create-your-first-app) with input matching your schema—for this example, `{"name":"Jane","email":"jane@example.com"}`.
+- **Compile-time AST inference:** During `fused-cli app plan`, Engine statically analyzes every `fused.call("<target>:<op>", ...)` inside each `useFunction` and seals an immutable per-entry manifest. Dynamic or computed operation strings are rejected fail-closed.
+- **Zero cross-entry borrowing:** Function A cannot invoke an operation only declared in Function B's manifest.
+- **Team operation-grant verification:** At `app plan` / `app apply` time, Engine verifies your team holds either `service.consume` or explicit [per-operation grants](/workspace/share-access#per-operation-team-grants-stage-1) for every internal `fused.call(...)` operation.
+- **Nested App calls:** `fused.call("other-app:fn", ...)` invokes another deployed Fused App using the same host bridge (non-recursive, bounded depth).
+- **Connected end users:** Forward `selector: { endUserRef, authName, resourceId }` when operating on dynamic user grants. When the caller's minted or substitute token is already fixed-bound (for example via `actor_token`), Engine enforces that exact connection automatically.
 
-After changing the source or selected operations, [increase the version and deploy again](/app/unified-apps/versions).
+## Protect PII with `usePii(...)` and taint tracking
 
-## Use a connected user's account
+Fused Apps run deterministic business logic on **raw** internal service values while still protecting PII at egress:
 
-For OAuth services, [connect the user](/bucket/connect-user-accounts) first. In your function, use `fused.forUserRef(userRef).serviceName.operationName(input)` from `@fused/operations`. The user reference selects their connection in the configured bucket; it does not contain their provider token.
+1. **Automatic value-based taint tracking:** Whenever an internal `fused.call(...)` hits a service whose `after() { usePii(...); }` hook is active for the caller's transport (`/mcp`, or also `/v1/execute` when `mcpOnly: false`), Engine passes the raw value into the sandbox while taint-tracking that value. When `useFunction` returns, Engine scans all values in the returned JSON object—regardless of property key name—and replaces tainted values (and length-guarded substrings) with session-scoped tokens (`{{pii:tok_<hex>}}`).
+2. **Explicit `usePii(value, options?)` wrapping:** Wrap any computed or newly retrieved sensitive value directly in your return object:
+   ```typescript
+   return {
+     invoiceId: invoice.id,
+     // Tokenized on /mcp (default mcpOnly: true)
+     customerEmail: usePii(invoice.customerEmail),
+     // Tokenized on both /mcp and POST /v1/execute
+     taxId: usePii(invoice.taxId, { mcpOnly: false }),
+   };
+   ```
+   `usePii<T>(value: T, options?: { mcpOnly?: boolean }): T` preserves your exact `zod/mini` `output` type without custom Zod wrappers.
+3. **Automatic input detokenization:** If a caller passes a `{{pii:tok_...}}` token belonging to their active `(tokenID, sessionID)` vault into `input`, Engine transparently detokenizes it before running `execute` and before dispatching outbound `fused.call(...)` requests.
+
+## Validate, plan, and apply
+
+```bash
+fused-cli app validate -f fused/apps/billing-ops.ts
+fused-cli app plan -f fused/apps/billing-ops.ts
+fused-cli app apply -f fused/apps/billing-ops.ts
+```
+
+<Card title="Ship immutable versions" icon="code-branch" href="/app/unified-apps/versions">
+  Learn how SemVer updates, Execution Grant version pins, and permanent deactivation work.
+</Card>

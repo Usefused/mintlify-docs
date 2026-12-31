@@ -1,91 +1,113 @@
 ---
-icon: "plus"
-title: "Create a pack"
-sidebarTitle: "Create a pack"
-description: "Scaffold a Harnest pack, validate it, and build it into a standalone branded CLI binary."
+title: "Create a Pack"
+sidebarTitle: "Create a Pack"
+description: "Author and test the original agent that your Pack projects inherit."
 ---
 
-A **pack** is a folder containing `pack.yaml`, optional `pack.py` hooks, and any templates, skills, wheels, extensions, or Studio assets you want to ship to your teams.
+Author the base agent that every team project will inherit—complete with shared instructions, tools, and tests—before compiling it into your company CLI. Choose Go (`--lang go`), Python (`--lang python`), or TypeScript (`--lang ts`) and use the matching [tool API](/harnest/build/agent-tools/multi-language).
 
 <Steps>
-  <Step title="Generate a starter pack">
-    ```bash
-    harnest pack init acme --output ./acme-pack
+  <Step title="Scaffold the original">
+    <CodeGroup dropdown>
+
+    ```bash Go icon="golang"
+    harnest init support-agent --pack --lang go
+    harnest add tool order-status --project support-agent
     ```
 
-    Omit `--output` to create `./acme-pack`. Pack names use lowercase letters, digits, or hyphens, start with a letter, and contain at most 63 characters (`harnest` is reserved).
-
-    ```text
-    acme-pack/
-      pack.yaml                        # identity, command name, and bundled capabilities
-      pack.py                          # optional init, migration, and custom command hooks
-      templates/
-        harnest-compile.yaml           # starter compile-selection file copied into new agents
-        team-guide.md                  # starter teammate guide copied to docs/team-guide.md
+    ```bash Python icon="python"
+    harnest init support-agent --pack --lang python
+    harnest add tool order-status --project support-agent
     ```
+
+    ```bash TypeScript icon="js"
+    harnest init support-agent --pack --lang ts
+    harnest add tool order-status --project support-agent
+    ```
+
+    </CodeGroup>
+
+    `--pack` sets `pack: true` at the top level of `config.yaml` alongside `kind: Agent`, telling `harnest compile` to produce a company CLI. Set the initial release version in `agent-card.yaml` (Harnest defaults to `1.0.0`).
   </Step>
 
-  <Step title="Review pack.yaml">
-    The generated `pack.yaml` starts with the required metadata and the branded CLI command name:
+  <Step title="Define the shared behavior">
+    Replace the scaffolded files below (paths are relative to `support-agent/`). First, update `instructions.md`:
 
-    ```yaml pack.yaml
-    apiVersion: harnest.dev/pack/v1
-    name: acme
-    version: 0.1.0
-    title: acme agents
-    description: Company defaults for new acme agents.
-    command: acme
+    ```markdown title="instructions.md"
+    You help customers check their orders.
+    Use the order_status tool before answering a question about an order.
+    Explain that the tool returns sample data.
     ```
 
-    See [Manifest (`pack.yaml`)](/harnest/build/project-packs/manifest) for a complete example showing every optional field (`requires`, `skills`, `packages`, `extensions`, and `studio`).
+    Then implement the shared `order_status` tool in your Pack's language:
 
-    To attach `harnest`, framework SDKs (`google.adk`, `langgraph`), `packages:`, and pack extension dependencies to VS Code or Cursor while editing `pack.py` or pack extensions, run:
+    <CodeGroup dropdown>
 
-    ```bash
-    harnest env sync ./acme-pack
+    ```go tools/order_status.go icon="golang"
+    // Package tools defines the shared order-status tool.
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // OrderStatusInput identifies the order to look up.
+    type OrderStatusInput struct {
+    	OrderID string `json:"order_id" desc:"Order number"`
+    }
+
+    // OrderStatus returns the sample status for an order.
+    var OrderStatus = harnest.NewTool(func(_ *harnest.Ctx, in OrderStatusInput) (any, error) {
+    	return map[string]string{"order_id": in.OrderID, "status": "ready for pickup"}, nil
+    })
     ```
 
-    This creates `.harnest/`, `.venv`, and `.vscode/settings.json` locally (all automatically excluded by `harnest pack build`).
+    ```python tools/order_status.py icon="python"
+    """Defines the shared order-status tool."""
+
+    from harnest.sdk import tool
+
+
+    @tool
+    def order_status(order_id: str) -> dict[str, str]:
+        """Return the sample status for an order."""
+        return {"order_id": order_id, "status": "ready for pickup"}
+    ```
+
+    ```ts tools/order_status.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
+
+    // Export the shared order-status tool inherited by every Pack project.
+    export default tool({
+      description: "Return the sample status for an order.",
+      input: {
+        order_id: s.string("Order number"),
+      },
+      /** Return the sample status for the requested order. */
+      async run(_ctx, input) {
+        return { order_id: input.order_id, status: "ready for pickup" };
+      },
+    });
+    ```
+
+    </CodeGroup>
+
+    Harnest discovers `order_status` from the filename, and every project created from this Pack inherits both the tool and root instructions. Keep organization-specific data and credentials in the runtime environment or a secret store.
   </Step>
 
-  <Step title="Validate and build the pack">
+  <Step title="Test the original">
     ```bash
-    harnest pack validate ./acme-pack
-    harnest pack build ./acme-pack --output ./dist
+    harnest test support-agent
     ```
 
-    Produces a standalone `./dist/acme` binary (`./dist/acme.exe` on Windows) with Harnest and your pack embedded. For a Python launcher wheel (`--format wheel`) or cross-stamping (`--base-binary`), see [Run and ship](/harnest/build/project-packs/cli).
-  </Step>
-
-  <Step title="Test the branded binary on a new agent">
-    Use your built binary to scaffold a new agent and compile that agent:
-
-    ```bash
-    ./dist/acme init ./sales
-    ./dist/acme compile ./sales --format executable --output ./dist/sales-agent
-    ```
-
-    While iterating locally before building a binary, you can also test the pack folder directly with `harnest init ./sales --pack ./acme-pack`.
+    The original runs like any standard Harnest agent. Configure a model and credentials before starting its server or running live tests—see [configure a model](/harnest/build/models-and-libraries/configure-a-model).
   </Step>
 </Steps>
 
-<Note>
-**Pack vs. agent commands:** `harnest pack build` builds a **pack folder** (`pack.yaml`) into a branded CLI binary. `compile` only compiles an **agent folder** (`config.yaml`)—running `harnest compile` inside a pack folder fails with a missing `config.yaml` error.
-</Note>
+---
 
-## Customize your pack
+## Share resources
 
-<CardGroup cols={2}>
-  <Card title="Manifest (pack.yaml)" icon="file-code" href="/harnest/build/project-packs/manifest">
-    Full `pack.yaml` example and field-by-field reference.
-  </Card>
-  <Card title="Project hooks (pack.py)" icon="code" href="/harnest/build/project-packs/hooks">
-    Add scaffolding templates, typed `--option` flags, company config validation, and custom commands.
-  </Card>
-  <Card title="Policies, plugins & bundles" icon="layer-group" href="/harnest/build/project-packs/capabilities">
-    Enforce policies with auto-loaded extensions, attach Agent Plugins to every agent, and bundle coding-IDE skills and protected packages.
-  </Card>
-  <Card title="Studio in your pack" icon="palette" href="/harnest/studio/packs">
-    Add Studio builder defaults, custom UI, and an installable component catalog.
-  </Card>
-</CardGroup>
+- **Standard agent folders:** Follow the regular [project layout](/harnest/build/agent-concepts)—place shared tools in `tools/`, Agent Skills in `skills/`, and helpers or shared types in `lib/` or your language's packages. Keep names stable across releases so teams can add their own resources under distinct names.
+- **Governance rules and hooks:** Put mandatory tool, approval, and model requirements in `spec.rules`, and use `lifecycle/` hooks for programmatic transforms like redaction. Leave fields empty or omitted where you want teams to configure their own values. See [Set Pack rules](/harnest/build/project-packs/governance) and [Add lifecycle hooks](/harnest/build/project-packs/hooks).
+- **Studio resources:** To distribute a shared Studio component catalog, templates, and assistant settings, add them to `studio/studio.yaml`. See [Studio in your Pack](/harnest/studio/packs).
+
+When the original agent passes tests, [build and share your command](/harnest/build/project-packs/cli).

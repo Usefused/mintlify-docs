@@ -1,0 +1,137 @@
+---
+title: "Review feedback"
+sidebarTitle: "Review feedback"
+description: "Read the votes, and turn bad answers into tests."
+---
+
+A thumbs-down rating tells you something went wrong. It helps only when someone reviews it, understands why, and prevents the same failure in future releases. Harnest provides a feedback inbox in the local Playground and over HTTP for this workflow.
+
+---
+
+## In the Playground
+
+Run `harnest serve .`, open the Playground, rate an answer, and select **Feedback**. You can filter by rating, reason, and date, and mark votes as reviewed when you finish investigating them.
+
+After marking a negative vote as reviewed, click **Draft eval** to turn the failure into a test case in your [evaluations](/harnest/build/evaluations). Write a clean prompt and expected answer of your own rather than copying private user messages verbatim.
+
+---
+
+## In production
+
+When deploying a compiled agent without the Playground, build your admin view on top of the feedback inbox API. First grant the `harnest:feedback:review` claim in your [authentication hook](/harnest/runtime/authentication-and-credentials) so only authorized reviewers can read all votes and comments:
+
+<CodeGroup dropdown>
+
+```go lifecycle/auth.go icon="golang"
+package lifecycle
+
+import (
+	"context"
+	"errors"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers an authenticate hook that grants reviewer inbox access to support leads.
+func init() {
+	harnest.Lifecycle.OnAuthenticate(func(ctx context.Context, req harnest.AuthRequest) (*harnest.AuthPrincipal, error) {
+		user, err := checkToken(ctx, req.Header("authorization"))
+		// Reject invalid or missing tokens before evaluating reviewer claims.
+		if err != nil {
+			return nil, errors.New("unauthorized")
+		}
+		return &harnest.AuthPrincipal{
+			UserID: user.ID,
+			Claims: map[string]any{
+				"harnest:feedback:review": user.HasRole("support-lead"),
+			},
+		}, nil
+	})
+}
+```
+
+```python lifecycle/auth.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
+
+
+@lifecycle.authenticate
+async def authenticate_reviewer(ctx: UnitContext, request: dict) -> dict:
+    """Authenticate callers and attach the boolean feedback reviewer claim."""
+    headers = request.get("headers") or {}
+    user = await check_token(str(headers.get("authorization") or ""))
+    # Reject invalid or missing tokens with HTTP 401.
+    if user is None:
+        return {"status_code": 401, "error": "unauthorized"}
+    return {
+        "principal": {
+            "user_id": user.id,
+            "claims": {
+                "harnest:feedback:review": user.has_role("support-lead"),
+            },
+        }
+    }
+```
+
+```ts lifecycle/auth.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.authenticate({
+  description: "Authenticate callers and grant reviewer inbox access to support leads.",
+  /** Verify the caller token and set the boolean feedback reviewer claim. */
+  async run(_ctx, request) {
+    const headers = (request.headers as Record<string, string> | undefined) ?? {};
+    const user = await checkToken(headers.authorization ?? headers.Authorization ?? "");
+    // Reject invalid or missing tokens with HTTP 401.
+    if (!user) {
+      return { status_code: 401, error: "unauthorized" };
+    }
+    return {
+      principal: {
+        user_id: user.id,
+        claims: {
+          "harnest:feedback:review": user.hasRole("support-lead"),
+        },
+      },
+    };
+  },
+});
+```
+
+</CodeGroup>
+
+The claim value must be a boolean (`true` or `false`).
+
+<CodeGroup>
+
+```bash Get open complaints
+curl -sS "https://support.example.com/feedback/inbox?rating=negative&reviewed=false" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```bash Mark one as reviewed
+curl -sS -X PUT https://support.example.com/feedback/inbox/resp_3836bfb2 \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"revision": 1, "reviewed": true}'
+```
+
+```bash Check reviewer access
+curl -sS -o /dev/null -w '%{http_code}\n' -I https://support.example.com/feedback/inbox \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+</CodeGroup>
+
+<Accordion title="Inbox query filters">
+
+| Filter | Meaning |
+|---|---|
+| `rating` | `positive` or `negative`. |
+| `reviewed` | `true` or `false`. |
+| `reason` | One of your configured reason codes. |
+| `since`, `until` | Unix timestamp bounds (seconds since epoch). |
+| `limit`, `cursor` | Page size (default `25`). Pass `nextCursor` back as `cursor`. |
+
+</Accordion>
+
+The `HEAD /feedback/inbox` check returns `204` when the caller has reviewer access and `403` otherwise (`401` when unauthenticated). The `GET /feedback/inbox` response also includes aggregate cohort counts (`eligible`, `positive`, `negative`, and `pending`) that ignore filters other than the `since`/`until` date bounds. Pass the vote's `revision` to `PUT /feedback/inbox/{responseId}` when marking it reviewed—the endpoint returns `204` on success, or `412` if the user updated their vote in the meantime so you can reload before acknowledging it.

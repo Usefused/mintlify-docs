@@ -1,74 +1,173 @@
 ---
-title: "Initialize a project"
-sidebarTitle: "Initialize"
-icon: "seedling"
-description: "Create an agent, connect your model, and try it locally."
+title: "Create your first agent"
+sidebarTitle: "Create an agent"
+description: "Scaffold a standalone agent, connect a model, add a polyglot tool, and chat with it in minutes."
 ---
 
-[Install Harnest](/harnest/get-started/install), then follow these three steps.
+Build a small shop support agent that looks up orders, chat with it in your browser, and validate it with automated checks. You only need [Harnest](/harnest/get-started/install) and an API key for any OpenAI-compatible model provider.
 
 <Steps>
-  <Step title="Create your agent">
-    Choose a framework and a new or empty directory:
-
-    <CodeGroup>
-
-    ```bash ADK
-    harnest init support-agent --framework adk
+  <Step title="Create the project">
+    ```bash
+    harnest init support-agent
+    cd support-agent
     ```
 
-    ```bash LangGraph
-    harnest init support-agent --framework langgraph
+    Pass `--lang go`, `--lang python`, or `--lang ts` to set the project language (for example, `harnest init support-agent --lang ts`). If you use `--lang ts`, run `npm install` in the project folder so Node.js installs `@harnest/sdk` and `esbuild`.
+  </Step>
+  <Step title="Connect a model">
+    In `config.yaml`, replace the two values under `environment`:
+
+    ```yaml config.yaml
+    apiVersion: harnest.dev/v1alpha1
+    kind: Agent
+    metadata:
+      name: support-agent
+      displayName: Support Agent
+    spec:
+      interfaces:
+        cli: true
+      environment:
+        OPENAI_MODEL: gpt-5-mini
+        OPENAI_BASE_URL: https://api.openai.com/v1
+    ```
+
+    Set your API key in the terminal so you never commit secrets to source control:
+
+    ```bash
+    export OPENAI_API_KEY=your-key
+    ```
+
+    For other providers, see [configure a model](/harnest/build/models-and-libraries/configure-a-model).
+  </Step>
+  <Step title="Say what the agent should do">
+    Replace the text in `instructions.md`:
+
+    ```markdown instructions.md
+    You help customers of a small online shop.
+
+    Look up the order before you say anything about it.
+    If you cannot find it, ask for the order number again.
+    Keep your answers short and friendly.
+    ```
+  </Step>
+  <Step title="Give it a tool">
+    Add a file under `tools/` in Go, Python, or TypeScript. Harnest discovers it automatically.
+
+    <CodeGroup dropdown>
+
+    ```go tools/find_order.go icon="golang"
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // FindOrderInput defines the order identifier accepted by FindOrder.
+    type FindOrderInput struct {
+    	OrderID string `json:"order_id" desc:"Order number, for example A-100"`
+    }
+
+    // FindOrder finds an order by its number, for example A-100.
+    var FindOrder = harnest.NewTool(func(_ *harnest.Ctx, in FindOrderInput) (any, error) {
+    	orders := map[string]string{
+    		"A-100": "delivered on Monday",
+    		"A-101": "on its way, arrives tomorrow",
+    	}
+    	// Return the matching shipping status when the order exists.
+    	if status, ok := orders[in.OrderID]; ok {
+    		return status, nil
+    	}
+    	return "There is no order with this number.", nil
+    })
+    ```
+
+    ```python tools/find_order.py icon="python"
+    from harnest.sdk import tool
+
+
+    @tool
+    def find_order(order_id: str) -> str:
+        """Find an order by its number, for example A-100."""
+        orders = {
+            "A-100": "delivered on Monday",
+            "A-101": "on its way, arrives tomorrow",
+        }
+        # Fall back to a clear not-found message when the order ID is unknown.
+        return orders.get(order_id, "There is no order with this number.")
+    ```
+
+    ```ts tools/find_order.ts icon="js"
+    import { tool, s } from "@harnest/sdk";
+
+    const orders: Record<string, string> = {
+      "A-100": "delivered on Monday",
+      "A-101": "on its way, arrives tomorrow",
+    };
+
+    export default tool({
+      description: "Find an order by its number, for example A-100.",
+      input: { order_id: s.string("Order number, for example A-100") },
+      // Return the order status or a clear fallback when the ID is missing.
+      async run(_ctx, { order_id }) {
+        return orders[order_id] ?? "There is no order with this number.";
+      },
+    });
     ```
 
     </CodeGroup>
 
-    ```bash
-    cd support-agent
-    ```
-
-    Edit `instructions.md` to describe what your agent should do.
+    Python tools use the stdlib-only `harnest.sdk` package on your host Python 3.13+. TypeScript and JavaScript tools require Node.js 18+ and `esbuild` (included in `devDependencies` for `--lang ts` projects; run `npm install` inside the project folder). After adding or editing Go, TypeScript, or Python units, run `harnest units sync` to sync local SDK files and editor types.
   </Step>
-  <Step title="Connect your model">
-    Replace these values under `spec.environment` in `config.yaml`:
-
-    | Setting | Value |
-    |---|---|
-    | `OPENAI_MODEL` | Your model ID |
-    | `OPENAI_BASE_URL` | Your OpenAI-compatible API URL, including its prefix (usually `/v1`) |
-
-    If your provider requires authentication, supply `OPENAI_API_KEY` through the runtime environment. Keep credentials out of `config.yaml`.
-
-    [Model configuration and examples →](/harnest/build/models-and-libraries/configure-a-model)
-  </Step>
-  <Step title="Test and try it">
+  <Step title="Talk to it">
     ```bash
-    harnest test .
     harnest serve . --reload
     ```
 
-    Harnest prepares the environment automatically. Open `http://127.0.0.1:1907/` to chat with your agent in the playground.
+    Open [http://127.0.0.1:1907](http://127.0.0.1:1907) and ask: *Where is my order A-101?*
+
+    You see the answer and the `find_order` tool call. Leave the server running, edit `instructions.md` to say "Answer in French", save, and ask again.
+  </Step>
+  <Step title="Test the project">
+    ```bash
+    harnest test .
+    ```
+
+    This validates the project configuration and runs unit tests without calling a model. Add `--smoke` to include live smoke tests or `--evals` to run evaluation sets under `tests/evals/`.
   </Step>
 </Steps>
 
-## Choose a starting size
+---
 
-Append one of these flags to `harnest init`, or keep the default.
+## What you have now
 
-| Option | What you get |
-|---|---|
-| Default | Agent files plus optional folder guides |
-| `--minimal` | Only the files needed to compile and run |
-| `--example` | Default scaffold plus inactive examples you can opt into |
-
-## Add a scheduled function
-
-From the project directory, create a cron function with its own queued task:
-
-```bash
-harnest add cron daily-report --schedule "0 9 * * 1-5"
+```text
+support-agent/
+├── config.yaml            Model environment, interfaces, and metadata
+├── instructions.md        What the agent should do
+├── agent-card.yaml        Public A2A 1.0 agent card
+├── .gitignore             Ignores local caches and build output
+├── tools/find_order.go    Your tool (or .py / .ts / .wasm)
+├── mcp/                   MCP server connections
+├── lifecycle/             Models, storage, and lifecycle hooks
+└── tests/evals/           Evaluation sets and checks
 ```
 
-For replicas, use [`@durable.cron` with shared storage](/harnest/build/scheduled-tasks#run-the-scheduler). For [user-defined schedules](/harnest/build/dynamic-schedules), run `harnest add cron reminder --dynamic`.
+Use `harnest init --full` to scaffold every optional folder up front, or `harnest init --minimal` for core files only. Passing `--lang` also creates a code-first root entrypoint: `--lang go` creates `go.mod` and `agent.go`, `--lang python` creates `agent.py`, and `--lang ts` creates `agent.ts` and `package.json`.
 
-[Explore the project structure](/harnest/build/agent-concepts) · [Add Agent Tools](/harnest/build/agent-tools) · [Configure serving](/harnest/get-started/serve)
+---
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Embed in your app" icon="cube" href="/harnest/build/embedded-agents">
+    Run Harnest `Runtime` directly inside Go, Node/TypeScript, or Python apps.
+  </Card>
+  <Card title="Share standards with a Pack" icon="shield-check" href="/harnest/build/project-packs">
+    Give new agents shared rules, tools, and instructions.
+  </Card>
+  <Card title="Ask before refunding" icon="user-check" href="/harnest/build/human-in-the-loop">
+    Let a person approve risky tool calls.
+  </Card>
+  <Card title="Compile to one binary" icon="box" href="/harnest/build/compile">
+    Build a standalone executable for production.
+  </Card>
+</CardGroup>

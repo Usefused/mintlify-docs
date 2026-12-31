@@ -1,54 +1,66 @@
 ---
-title: "Update or roll back an app"
+title: "Versions and lifecycle"
 sidebarTitle: "Versions"
-description: "Deploy a code change or switch traffic to a previous version."
+description: "Deploy immutable SemVer Fused App versions, pin versions in Execution Grants, and deactivate retired releases."
 ---
 
-## Deploy a change
+Every deployed Fused App version is **immutable**. Reusing a version number with modified TypeScript source, schemas, or internal `fused.call(...)` references fails with `app_version_immutable`.
 
-Edit your TypeScript, then increase `version` in its `fusedConfig` object:
+## Deploy a new version
 
-```typescript
-export const fusedConfig = {
-  "name": "customer-app",
-  "version": "1.0.1",
-  "bucket": "default",
-  "services": { "crm": { "version": "2026-01-01", "operations": ["createCustomer"] } }
-};
+Edit your TypeScript source under `fused/apps/<name>.ts`, bump `version` in `app("<name>", { version: "..." }, ...)`, and plan/apply:
+
+```typescript fused/apps/billing-ops.ts
+export default app("billing-ops", { version: "1.0.1", ownerTeam: "team-billing" }, () => {
+  // ...
+});
 ```
 
 ```bash
-fused-cli app plan -f .fused/unified_app/customer-app.ts
-fused-cli app apply -f .fused/unified_app/customer-app.ts
+fused-cli app plan -f fused/apps/billing-ops.ts
+fused-cli app apply -f fused/apps/billing-ops.ts
 ```
 
-Each published version is fixed. Reusing a version number with changed code returns `app_version_immutable`. Use a new number for each change.
-
-Direct REST callers keep the same app family URL and token. SDK and MCP apps that select an exact version need a [matching update](/app/unified-apps/use-from-apps).
-
-## Roll back
-
-Choose a previously deployed version by app name:
+## Inspect deployed apps and versions
 
 ```bash
-fused-cli app promote customer-app --version 1.0.0
+# List Fused App families
+fused-cli app list
+
+# List all immutable versions of one app
+fused-cli app versions list billing-ops
+
+# Inspect metadata for one exact immutable version (requires name@version or version UUID)
+fused-cli app show billing-ops@1.0.1
 ```
 
-New requests go to that version. Your REST URL and token stay the same. Promotion does not rebuild the app or edit your local files.
+Inspection and mutation commands never guess an implicit "latest" version—always pass `<app-name>@<version>` or the exact version UUID.
 
-You can also read the app name from your config:
+## Pinning vs. following major versions in Execution Grants
+
+Traffic routing is controlled by each caller's [Execution Grant](/app/issue-tokens) via `versionPins` (rather than mutating shared app endpoints):
+
+- **Follow promoted major (`"billing-ops": "1"`):** Callers pick up newly applied `1.x` releases automatically without regenerating tokens.
+- **Pin exact immutable release (`"billing-ops": "1.0.0"`):** High-assurance workloads remain locked to `1.0.0` until you explicitly update and apply the Grant (`fused-cli grant plan` → `fused-cli grant apply`).
+
+After updating an app's input or output schema, refresh local SDK declarations with:
 
 ```bash
-fused-cli app promote -f .fused/unified_app/customer-app.ts --version 1.0.0
+fused-cli sync --grant billing-workload --language typescript
 ```
 
-Always pass the destination in `--version`. The config's `version` field does not choose the promotion target.
+## Permanently deactivate a version
 
-<Accordion title="Permissions and version behavior">
-  - Promotion requires `app.unified_app.read` and `app.unified_app.manage`.
-  - The target must still have a runnable bundle. Deleted versions cannot be promoted.
-  - An explicit app name takes precedence over the config. Without a name or `-f`, discovery must find exactly one Unified App config.
-  - Historical results remain readable through the app family URL and their read handles. Rerun and replay require the original version to be receiving traffic.
-  - Unified App REST URLs use the family ID, not an individual version ID. The hosted MCP family URL follows traffic changes; sessions on the old version must reconnect.
-  - If another deployment changes traffic concurrently, inspect the current target before retrying.
-</Accordion>
+To retire a compromised or obsolete immutable release immediately:
+
+```bash
+fused-cli app deactivate billing-ops@1.0.0
+```
+
+<Warning>
+  Deactivation is permanent. Engine writes a tombstone for `billing-ops@1.0.0`, rejects further executions against that exact version, and refuses recreating the same version number. Sibling versions remain active.
+</Warning>
+
+<Card title="Call Fused Apps from SDKs & /mcp" icon="plug" href="/app/unified-apps/use-from-apps">
+  Expose your App functions alongside native service operations through one Execution Grant.
+</Card>

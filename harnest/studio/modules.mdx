@@ -1,0 +1,250 @@
+---
+title: "Add behavior to Studio"
+sidebarTitle: "Add behavior with modules"
+description: "Write trusted JavaScript or TypeScript modules that add interactive panels, tabs, commands, stylesheets, or a replacement shell to Studio."
+---
+
+A `mode: module` contribution is a trusted ES module declared under `ui` in your Pack agent's `studio/studio.yaml` that runs directly inside Studio's page. Use a module when a custom view needs live project or job state, needs to open files, run CLI commands, present reviewed file proposals, or register new Studio commands.
+
+Because a trusted module runs in the same document as Studio, it has the same access to the open workspace as Studio itself. During author preview with `harnest studio`, modules and `ui.styles` load only when you pass `--trust-ui`; a compiled [company CLI](/harnest/build/project-packs/cli) always trusts its own embedded modules and stylesheets.
+
+---
+
+## Add a panel
+
+This module adds an inspector section that displays the selected agent's name and framework. Add it to `studio/studio.yaml` alongside any existing `resources`, `builder`, or `ui` entries.
+
+<CodeGroup>
+
+```js studio/assets/summary.js
+// Display the selected project and clean up the subscription when the panel unmounts.
+export function activate(studio, host) {
+  const heading = document.createElement('h2');
+  heading.className = 'acme-summary-title';
+  host.append(heading);
+
+  // Render a placeholder until the user selects an agent in the workspace.
+  const stop = studio.state.subscribe('project', project => {
+    heading.textContent = project ? `${project.name} · ${project.framework}` : 'No agent selected';
+  });
+
+  // Dispose of the listener and DOM node when Studio unmounts the contribution.
+  return () => {
+    stop();
+    heading.remove();
+  };
+}
+```
+
+```yaml studio/studio.yaml
+ui:
+  assets:
+    - assets/summary.js
+  contributions:
+    - id: summary
+      title: Project summary
+      slot: inspector.sections
+      mode: module
+      entry: assets/summary.js
+```
+
+</CodeGroup>
+
+Preview the module as the Pack author using `--trust-ui`:
+
+```bash
+harnest studio --workspace ./support-agent --trust-ui
+```
+
+Without `--trust-ui`, Studio loads themes, layouts, and isolated `frame` contributions, omits `mode: module` contributions and `ui.styles`, and prints a reminder in the terminal.
+
+Studio calls `activate(studio, host)` when mounting the module (it may be `async`). Return a cleanup function that removes your DOM nodes, stops state subscriptions, unregisters commands, and detaches navigation guards. For `slot: service`, Studio passes `null` as `host`.
+
+---
+
+## What a module can use
+
+Studio passes a frozen `StudioContext` object (`version: 1`) from `@harnest/studio-ui` as the first argument to `activate`. Every registration helper (`subscribe`, `commands.register`, `slots.register`, and `navigation.guard`) returns a disposer function, and `project` snapshots may be `null`.
+
+```ts title="StudioContext (@harnest/studio-ui) — host capabilities" expandable
+import type {
+  Contribution,
+  Job,
+  ProjectDraft,
+  Proposal,
+  SlotAdapter,
+  ViewActivate,
+} from '@harnest/studio-ui';
+
+// Augment @harnest/studio-ui to type custom state keys and company commands.
+declare module '@harnest/studio-ui' {
+  interface StudioStateMap {
+    'acme.status': { ready: boolean };
+  }
+  interface StudioCommandMap {
+    'acme.open-config': () => Promise<void>;
+  }
+}
+
+// Demonstrate StudioContext host capabilities and clean up registrations on unmount.
+export const activate: ViewActivate = async (studio, host) => {
+  // State subscriptions ('connection' | 'project' | 'jobs') and custom state publishing:
+  const stopState = studio.state.subscribe('project', project => {
+    // Ignore empty snapshots when no agent is open in the workspace.
+    if (!project) return;
+    studio.state.publish('acme.status', { ready: true });
+  });
+
+  // Built-in Studio commands and custom company command registration:
+  const options: ProjectDraft = { name: 'orders', language: 'go' };
+  studio.commands.execute('studio.project.create', options);                                    // open the create-agent dialog (options optional)
+  await studio.commands.execute('studio.project.refresh');                                      // refresh workspace and project from disk
+  await studio.commands.execute('studio.file.open', 'config.yaml');                             // open a file in Code
+  const dirty = studio.commands.execute('studio.editor.isDirty');                               // check for unsaved editor changes
+  const job: Job = await studio.commands.execute('studio.jobs.run', { action: 'compile' });     // run a Studio CLI job
+  studio.commands.execute('studio.notice', `Job ${job.id}: ${job.status}`);                     // show a status bar message
+  const proposal: Proposal = { summary: 'Update config', files: [] };
+  studio.commands.execute('studio.proposal.review', 'orders', proposal);                        // present a file proposal for user review
+  studio.commands.execute('studio.appearance');                                                 // open the Appearance dialog
+  // Open config.yaml via a company command registered on the shared command bus.
+  const stopCmd = studio.commands.register('acme.open-config', async () => {
+    await studio.commands.execute('studio.file.open', 'config.yaml');
+  });
+
+  // Studio APIs, HTML mounting, navigation guards, appearance & custom shells:
+  const workspace = await studio.request<{ path: string }>('workspace');                        // call Studio's JSON API (relative to /api/)
+  const stream = await studio.transport('/api/agui', {                                          // call a streaming or raw Studio API endpoint
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      threadId: crypto.randomUUID(),
+      runId: crypto.randomUUID(),
+      messages: [{ role: 'user', content: 'Explain this agent' }],
+      forwardedProps: { project: 'orders', paths: ['config.yaml'] },
+    }),
+  });
+  studio.authorize(location.href);                                                              // update the launch credential in a custom shell
+  await studio.mountHTML(host, './panel.html');                                                 // mount a declared HTML asset safely
+  // Block page unload while unsaved edits remain in the active editor buffer.
+  const stopGuard = studio.navigation.guard(() => !dirty);
+  const { catalog, current, preview, save, reset } = studio.appearance;                         // read or update theme and layout
+  // Render a contributed tab's title inside a custom shell slot container.
+  const adapter: SlotAdapter = (container, item) => {
+    container.textContent = item.title;
+    // Clear rendered slot content when the item detaches.
+    return () => container.replaceChildren();
+  };
+  const stopSlot = studio.slots.register('workspace.tabs', adapter);                            // register a slot adapter (for custom shells)
+  const contribution: Contribution = {
+    id: 'acme/checklist',
+    title: 'Launch checklist',
+    slot: 'workspace.tabs',
+    entry: 'assets/checklist.html',
+    mode: 'frame',
+    permissions: [],
+    pack: 'acme',
+    base: '/ui-assets/acme/rev/',
+  };
+  const stopItem = studio.slots.attach('workspace.tabs', host, contribution);                   // attach a contribution to a registered slot
+
+  void [workspace, stream, catalog, current, preview, save, reset];
+
+  // Dispose every subscription, command, guard, and slot attachment when unmounted.
+  return () => {
+    stopState();
+    stopCmd();
+    stopGuard();
+    stopSlot();
+    // Run the optional slot disposer only when the registered adapter returned one.
+    if (stopItem) stopItem();
+  };
+};
+```
+
+---
+
+## Get completion and type checks
+
+Install the type-only package `@harnest/studio-ui` from `studio/ui_sdk` in a checkout of the [Harnest repository](https://github.com/Usefused/harnest) as a development dependency inside `support-agent/studio`:
+
+```bash
+npm install --save-dev /path/to/Harnest/studio/ui_sdk typescript
+```
+
+Use `import type` for `@harnest/studio-ui` so no runtime package is needed in the browser. To type custom company commands or state keys, augment `StudioCommandMap` or `StudioStateMap`:
+
+<CodeGroup>
+
+```ts studio/src/summary.ts
+import type { ViewActivate } from '@harnest/studio-ui';
+
+declare module '@harnest/studio-ui' {
+  interface StudioCommandMap {
+    'acme.open-config': () => Promise<void>;
+  }
+}
+
+// Render the selected project name and register a company command.
+export const activate: ViewActivate = (studio, host) => {
+  const stop = studio.state.subscribe('project', project => {
+    // Show a neutral placeholder when no project is currently open.
+    host.textContent = project?.name ?? 'No agent selected';
+  });
+
+  // Open config.yaml because every team agent created from a Pack has one.
+  const unregister = studio.commands.register('acme.open-config', async () => {
+    await studio.commands.execute('studio.file.open', 'config.yaml');
+  });
+
+  // Clean up both the state subscription and command registration on unmount.
+  return () => {
+    stop();
+    unregister();
+  };
+};
+```
+
+```bash Build from support-agent/studio
+npx tsc src/summary.ts --outDir assets --target es2022 --module esnext \
+  --moduleResolution bundler --lib es2022,dom --strict
+```
+
+</CodeGroup>
+
+If your module uses React or any third-party runtime dependency, bundle your code (including React and React DOM) into declared JavaScript assets under `ui.assets`. Mount with `createRoot(host)` inside `activate`, register commands synchronously before `activate` resolves, and call `root.unmount()` in the returned cleanup function. `harnest compile` packages only files listed in `ui.assets`, leaving `src/` and `node_modules/` out of the company CLI.
+
+---
+
+## Style a panel
+
+Declare shared stylesheets under both `ui.assets` and `ui.styles`:
+
+```yaml studio/studio.yaml
+ui:
+  assets:
+    - assets/summary.js
+    - assets/summary.css
+  styles:
+    - assets/summary.css
+  contributions:
+    - id: summary
+      title: Project summary
+      slot: inspector.sections
+      mode: module
+      entry: assets/summary.js
+```
+
+Because `ui.styles` loads into Studio's shared document, it requires `--trust-ui` during author preview and should scope all selectors to your module's own class names (avoid global CSS resets).
+
+---
+
+## Replace built-in screens or the entire shell
+
+Studio's built-in replaceable contribution IDs are:
+- `fused-studio/welcome` (`slot: welcome`)
+- `fused-studio/appearance` (`slot: service`)
+- `fused-studio/shell` (`slot: shell`)
+
+A trusted module targeting `slot: shell` with `replaces: fused-studio/shell` replaces Studio's entire workspace UI. Implement the state publishers and built-in commands your contributions expect, mark layout regions with `data-studio-region` (`sidebar`, `workspace`, `inspector`), and provide `data-studio-slot` containers (`welcome`, `workspace.tabs`, `inspector.sections`) for slot contributions.
+
+When your module is ready, [compile and distribute the company CLI](/harnest/build/project-packs/cli). Engineers get your modules automatically when they run `./dist/acme studio`.

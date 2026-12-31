@@ -1,63 +1,224 @@
 ---
-icon: "database"
-title: "Manage skill caching"
+title: "Cache remote skills"
 sidebarTitle: "Caching"
-description: "Cache dynamic skill catalogs and content while preserving authorization and version consistency."
+description: "Avoid asking your skill catalog again for every request, without showing anyone the wrong skill."
 ---
 
-Cache inside your [`SkillSource`](/harnest/reference/api/skills#skillsource) when the remote catalog needs it. Harnest does not impose a TTL, backend, or invalidation policy.
+Cache responses inside your [dynamic skill source](/harnest/build/agent-skills/sources) callbacks so a slow or remote catalog does not add latency to every turn. Harnest delegates caching to your callbacks because only your application knows the right freshness window and caller isolation boundary.
 
-## Ownership
+---
 
-| Concern | Owner |
-|---|---|
-| Catalog and content cache | Your `SkillSource` |
-| Cache backend and TTL | Your application |
-| Authorization before access | Your `SkillSource` |
-| Version consistency during an invocation | Harnest |
-| Compile-time skill integrity | Harnest |
+## Example
 
-If you do not add a cache, each `list`, `load`, and `load_resource` call reaches your source.
+A skill pinned to an immutable version never changes, so you can keep loaded documents in memory until restart. The *list* of skills changes when teams publish updates, so keep list pages only for a short TTL such as 60 seconds:
 
-## Choose a strategy
+<CodeGroup dropdown>
 
-| Strategy | Use when | Trade-off |
-|---|---|---|
-| No cache | The source is fast or changes frequently | Every call reaches the source |
-| In-process TTL | One replica can tolerate independent freshness | Simple, but replicas may observe updates at different times |
-| Shared cache | Replicas need the same catalog view | Requires an external cache such as Redis |
-| Provider cache | The upstream API already supports caching or validators | Keeps freshness logic closest to the source |
+```go lifecycle/skills.go icon="golang"
+package lifecycle
 
-## Key entries safely
+import (
+	"fmt"
+	"sync"
+	"time"
 
-Authorize before reading from a cache. Never use credentials or raw claims as cache keys.
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-| Data | Include in the cache key |
-|---|---|
-| Catalog page | Source, agent, stable tenant or policy scope, query, cursor, and limit |
-| Skill document | Source, skill ID, exact version, and authorization scope when content differs |
-| Skill resource | Source, skill ID, exact version, path, and authorization scope when content differs |
+type cachedPage struct {
+	page      harnest.SkillPage
+	expiresAt time.Time
+}
 
-<Warning>
-  Do not share catalog results across users or tenants unless their visibility rules are identical.
-</Warning>
+var (
+	cacheMu    sync.RWMutex
+	pageCache  = map[string]cachedPage{}
+	docCache   = map[string]harnest.SkillDocument{}
+	listMaxAge = 60 * time.Second
+)
 
-## Handle updates
+// init registers a cached dynamic skill source backed by an upstream catalog.
+func init() {
+	harnest.Lifecycle.SkillSource("handbook", harnest.SkillSourceHooks{
+		List: func(ctx *harnest.Ctx, query, cursor string, limit int) (harnest.SkillPage, error) {
+			key := fmt.Sprintf("%s\x00%s\x00%s\x00%d", callerScope(ctx), query, cursor, limit)
+			cacheMu.RLock()
+			entry, ok := pageCache[key]
+			cacheMu.RUnlock()
+			// Serve the cached listing until the 60-second TTL expires.
+			if ok && time.Now().Before(entry.expiresAt) {
+				return entry.page, nil
+			}
+			page, err := fetchSkillPage(ctx, query, cursor, limit)
+			// Avoid caching transient upstream failures.
+			if err != nil {
+				return harnest.SkillPage{}, err
+			}
+			cacheMu.Lock()
+			pageCache[key] = cachedPage{page: page, expiresAt: time.Now().Add(listMaxAge)}
+			cacheMu.Unlock()
+			return page, nil
+		},
+		Load: func(ctx *harnest.Ctx, id, version string) (harnest.SkillDocument, error) {
+			// Skip caching unversioned loads so edits become visible immediately.
+			if version == "" {
+				return fetchSkillDocument(ctx, id, "")
+			}
+			key := fmt.Sprintf("%s\x00%s\x00%s", callerScope(ctx), id, version)
+			cacheMu.RLock()
+			doc, ok := docCache[key]
+			cacheMu.RUnlock()
+			// Versioned skill documents are immutable and safe to reuse across requests.
+			if ok {
+				return doc, nil
+			}
+			doc, err := fetchSkillDocument(ctx, id, version)
+			// Avoid caching failed or missing skill document lookups.
+			if err != nil {
+				return harnest.SkillDocument{}, err
+			}
+			cacheMu.Lock()
+			docCache[key] = doc
+			cacheMu.Unlock()
+			return doc, nil
+		},
+		Resource: func(ctx *harnest.Ctx, id, path, version string) (harnest.SkillResource, error) {
+			return fetchSkillResource(ctx, id, path, version)
+		},
+	})
+}
 
-<Steps>
-  <Step title="Publish a new version">
-    Return a new version whenever instructions or supporting resources change. Do not overwrite cached content under an existing version.
-  </Step>
-  <Step title="Refresh catalog entries">
-    Expire or invalidate catalog pages so new invocations can discover the new version.
-  </Step>
-  <Step title="Retain in-flight versions">
-    Continue serving an older requested version while active invocations may still reference it. Return [`SkillNotFoundError`](/harnest/reference/api/skills#skillnotfounderror) if it is unavailable; never substitute newer instructions.
-  </Step>
-</Steps>
+// callerScope isolates cache keys by verified caller identity.
+func callerScope(ctx *harnest.Ctx) string {
+	return ctx.Principal()
+}
+```
 
-Harnest pins the first loaded version for the current invocation and its SubAgents. A later invocation can discover and load the new version.
+```python lifecycle/skills.py icon="python"
+import time
+from typing import Any
 
-<Tip>
-  Cache immutable skill bodies longer than catalog pages. The version identifies content; the catalog determines freshness and visibility.
-</Tip>
+from harnest.sdk import lifecycle
+
+_LIST_TTL_SECONDS = 60.0
+_page_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_doc_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def _caller_scope(ctx) -> str:
+    """Return the verified caller identity used to isolate cache entries."""
+    return ctx.principal or "anonymous"
+
+
+async def list_skills(ctx, req: dict[str, Any]) -> dict[str, Any]:
+    """Cache skill catalog pages for 60 seconds per caller and query."""
+    key = (_caller_scope(ctx), req.get("query", ""), req.get("cursor", ""), req.get("limit", 50))
+    cached = _page_cache.get(key)
+    # Return the cached page while it is still within the TTL window.
+    if cached and time.monotonic() - cached[0] < _LIST_TTL_SECONDS:
+        return cached[1]
+    page = await fetch_skill_page(ctx, req)
+    _page_cache[key] = (time.monotonic(), page)
+    return page
+
+
+async def load_skill(ctx, req: dict[str, Any]) -> dict[str, Any]:
+    """Cache immutable versioned skill documents for the lifetime of the worker."""
+    version = req.get("version", "")
+    # Bypass the cache when no version is pinned so unversioned edits stay fresh.
+    if not version:
+        return await fetch_skill_document(ctx, req)
+    key = (_caller_scope(ctx), req["id"], version)
+    # Reuse cached documents for the same caller, skill ID, and version.
+    if key not in _doc_cache:
+        _doc_cache[key] = await fetch_skill_document(ctx, req)
+    return _doc_cache[key]
+
+
+async def read_resource(ctx, req: dict[str, Any]) -> dict[str, Any]:
+    """Fetch a supporting skill file from the upstream catalog."""
+    return await fetch_skill_resource(ctx, req)
+
+
+lifecycle.skill_source(
+    "handbook",
+    list=list_skills,
+    load=load_skill,
+    resource=read_resource,
+)
+```
+
+```ts lifecycle/skills.ts icon="js"
+import { lifecycle, type Ctx, type SkillDocument, type SkillPage, type SkillResource } from "@harnest/sdk";
+
+const LIST_TTL_MS = 60_000;
+const pageCache = new Map<string, { expiresAt: number; page: SkillPage }>();
+const docCache = new Map<string, SkillDocument>();
+
+/** Return the verified caller identity used to isolate cache entries. */
+function callerScope(ctx: Ctx): string {
+  return ctx.principal ?? "anonymous";
+}
+
+lifecycle.skillSource("handbook", {
+  /** Cache skill catalog pages for 60 seconds per caller and query. */
+  async list(ctx, req): Promise<SkillPage> {
+    const key = `${callerScope(ctx)}\0${req.query}\0${req.cursor}\0${req.limit}`;
+    const cached = pageCache.get(key);
+    // Serve the cached page until the 60-second TTL expires.
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.page;
+    }
+    const page = await fetchSkillPage(ctx, req);
+    pageCache.set(key, { expiresAt: Date.now() + LIST_TTL_MS, page });
+    return page;
+  },
+
+  /** Cache immutable versioned skill documents in memory. */
+  async load(ctx, req): Promise<SkillDocument> {
+    // Bypass the cache for unversioned loads so live edits appear immediately.
+    if (!req.version) {
+      return fetchSkillDocument(ctx, req);
+    }
+    const key = `${callerScope(ctx)}\0${req.id}\0${req.version}`;
+    const cached = docCache.get(key);
+    // Reuse cached documents for the same caller, skill ID, and version.
+    if (cached) {
+      return cached;
+    }
+    const doc = await fetchSkillDocument(ctx, req);
+    docCache.set(key, doc);
+    return doc;
+  },
+
+  /** Fetch a supporting skill file from the upstream catalog. */
+  async resource(ctx, req): Promise<SkillResource> {
+    return fetchSkillResource(ctx, req);
+  },
+});
+```
+
+</CodeGroup>
+
+Replace `fetchSkillPage`, `fetchSkillDocument`, and `fetchSkillResource` (or their Python counterparts) with your database or HTTP lookup from [Load skills from a database or API](/harnest/build/agent-skills/sources).
+
+**Look closely at the cache keys.** Every key includes the caller scope. If tenant A may see a skill that tenant B may not, they must never share a cache entry. Key your cache by whatever controls access in your system—the caller identity (`ctx.Principal()` in Go or `ctx.principal` in Python and TypeScript), team, or tenant—and never by a raw bearer token.
+
+---
+
+## Choose a cache
+
+| Your situation | Use |
+| --- | --- |
+| The source is fast, or changes all the time | No cache |
+| One server, or brief staleness between replicas is acceptable | In-memory cache with a bounded size limit |
+| Every server must return the same catalog immediately | A shared cache such as Redis, accessed through a [managed resource](/harnest/runtime/lifecycle/application-resources) |
+| Your database or API already supports caching | Its own caching headers or ETags |
+
+---
+
+## Publish a change
+
+Give every updated skill a **new `version`**. Never overwrite the body of an existing version in place, because cached copies of the old version stay in memory.
+
+New requests pick up the updated version once the cached list page expires. Keep the previous version readable briefly while in-flight requests finish; if a requested version is gone, return an error instead of silently substituting different text. See [Lifecycle reference](/harnest/reference/lifecycle) for all dynamic provider registrations.

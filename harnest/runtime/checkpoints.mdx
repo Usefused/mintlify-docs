@@ -1,51 +1,47 @@
 ---
-icon: "bookmark"
 title: "Checkpoints"
 sidebarTitle: "Checkpoints"
-description: "Persist private in-progress execution state for recovery, durable waits, and multiple replicas."
+description: "Understand the state Harnest saves when a turn pauses."
 ---
 
-Declare a [durable agent or graph](/harnest/runtime/durable-execution#choose-what-to-recover) to checkpoint an active run. The default memory store loses checkpoints on restart. For recovery, [choose a persistent provider](/harnest/runtime/task-storage#choose-a-provider).
+A checkpoint captures the unfinished part of a turn when it pauses for a human approval or client tool—retaining pending calls and any results already collected in that batch inside `SessionRecord.Checkpoint`. Harnest updates or clears the checkpoint automatically as the turn resumes and finishes.
 
-| Harnest-owned checkpoint state | Purpose |
-|---|---|
-| Run status | Coordinate running, waiting, completed, failed, and cancelled transitions |
-| Framework snapshots | Resume ADK or LangGraph execution through the selected adapter |
-| Pending writes | Preserve parallel framework work until it commits |
-| Wait metadata | Resume durable tools and external continuations |
-| Completion snapshot | Return final output, agent metadata, and usage consistently from any replica |
+---
 
-Framework-owned [`LangGraphStore`](/harnest/reference/api/frameworks-langgraph#langgraphstore) and [`ADKStore`](/harnest/reference/api/frameworks-adk#adkstore) authorities expose their framework's narrower checkpoint contract. They do not provide every Harnest-owned capability in this table.
+## Enable persistent checkpoints
 
-## Run multiple replicas
+To keep paused turns resumable across a server restart, persist both the session store (which saves `SessionRecord.Checkpoint`) and the durability store (which saves the continuation record the HTTP server uses to locate the pending action):
 
-Share the same application identity and [storage](/harnest/runtime/durable-execution#run-multiple-replicas). One replica claims a resume at a time. Harnest checks the authenticated user, session and run on each lookup.
+```yaml config.yaml
+spec:
+  storage:
+    sessions:
+      kind: sqlite
+      path: .harnest/sessions.db
+    durability:
+      kind: sqlite
+      path: .harnest/durability.db
+```
 
-## Configure advanced framework ownership
+For multi-replica deployments, register shared custom `SessionStore` and `DurabilityStore` providers instead of local SQLite files. Follow the [approval restart walkthrough](/harnest/runtime/durable-execution#recover-an-approval-after-a-restart) to test a full pause, restart, and resume cycle.
 
-<Tabs>
-  <Tab title="LangGraph">
-    With `durable.Agent.advanced(builder.compile())`, Harnest attaches a saver to a copy of the graph. To supply your own, compile with the [same store](/harnest/runtime/checkpoints-and-storage#reuse-a-backend-without-merging-roles) returned by `@lifecycle.storage.durability`.
+---
 
-    ```python agent.py
-    from harnest import durable
-    from harnest.lib.state import state
+## How checkpoints differ from state and journals
 
-    graph = builder.compile(
-        checkpointer=state.framework_checkpointer(),
-    )
-    root_agent = durable.Agent.advanced(graph)
-    ```
+Session storage keeps three distinct kinds of records alongside the conversation transcript:
 
-    For a framework-owned saver, wrap it in `LangGraphStore`. Use that wrapper for compilation and durability, with a separate session factory.
-  </Tab>
-  <Tab title="ADK">
-    For ADK-owned persistence, create one `ADKStore(session_service)` in `lib/state.py`. Return the same object from the sessions and durability factories to share the session service. Wrap the native entrypoint with `durable.Agent.advanced(target)`.
-  </Tab>
-</Tabs>
+| Saved record | What it is for |
+| --- | --- |
+| Session state | Application values that tools can use throughout the conversation. |
+| Checkpoint | The saved execution state at a pause. |
+| Session journal | Completed steps and tool results that can be looked up by key. |
 
-## Switch frameworks safely
+See the [storage overview](/harnest/runtime/checkpoints-and-storage#what-each-store-keeps) for how each record maps to a backend, and [Steps and signals](/harnest/runtime/durable-execution/steps-and-signals#record-completed-steps) for writing explicit journal entries.
 
-Framework checkpoints are opaque and cannot be translated between ADK and LangGraph. Finish or cancel active runs before switching. Committed session state remains portable when the new application uses compatible session storage.
+---
 
-Harnest records privacy-safe OTEL mutation events, never checkpoint payloads, prompts, arguments, credentials, or results.
+## Security and external frameworks
+
+- **Encrypt sensitive payloads:** Session checkpoints and journal entries can contain prompts and tool results—apply your session backend's access and encryption controls, and see [Protect stored values](/harnest/runtime/task-storage#protect-stored-values) for durability codecs.
+- **ADK and LangGraph apps:** When applying [Harnest governance to ADK or LangGraph](/harnest/runtime/adk-and-langgraph), the existing application continues to own its checkpointer.

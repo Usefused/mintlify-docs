@@ -1,77 +1,195 @@
 ---
-icon: "server"
-title: "Server tools"
-description: "Run typed, validated capabilities inside the agent server."
+title: "Write server tools"
+sidebarTitle: "Server tools"
+description: "Define a tool's schema, read caller identity, restrict access, and set execution limits."
 ---
 
-Use [`@tool`](/harnest/reference/api/agent#tool) when the capability should execute inside the agent server.
+Use a server tool when an agent needs to query a database, call a downstream API, or run business logic inside your agent's runtime environment. Start with a typed schema, read caller identity from `ctx`, and attach permissions, timeouts, and durability directly on the tool definition:
 
-For Go, JavaScript or TypeScript, see [Multi-language tools (Beta)](/harnest/build/agent-tools/multi-language). To record expensive steps or pause for a signal in a Python tool, see [Durable execution](/harnest/runtime/durable-execution).
+<CodeGroup dropdown>
 
-For isolated Python execution, call an assigned [Sandbox](/harnest/build/sandboxing) through [`context.sandboxes["<name>"].execute(code)`](/harnest/reference/api/context#sandboxhandle) or async `aexecute(code)`. Your tool validates inputs and selects the result to return; its surrounding code runs on the agent server.
+```go tools/get_order.go icon="golang"
+package tools
 
-```python tools/lookup_order.py
-from harnest.models.orders import OrderStatus
-from harnest.agent import tool
+import (
+	"fmt"
+	"time"
 
-@tool(
-    output_schema=OrderStatus,
-    description="""Look up an existing order when the user asks for its status.
-    Ask for the order ID if missing; never guess it.
-
-    Args:
-        order_id: The exact order ID supplied by the user.
-    """,
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
-def lookup_order(order_id: str):
-    return {"order_id": order_id, "status": "processing"}
+
+// GetOrderInput identifies the order requested by the authenticated caller.
+type GetOrderInput struct {
+	OrderID string `json:"order_id" desc:"Exact order ID, for example A-100."`
+}
+
+// GetOrder fetches an order belonging to the authenticated caller.
+var GetOrder = harnest.NewTool(func(ctx *harnest.Ctx, in GetOrderInput) (any, error) {
+	// Scope record lookups using verified caller identity rather than model arguments.
+	caller := ctx.Principal()
+	if caller == "" {
+		return nil, fmt.Errorf("authentication required to view order %s", in.OrderID)
+	}
+	return map[string]any{"order_id": in.OrderID, "owner": caller, "status": "shipped"}, nil
+}).
+	Permission("orders.read").    // require Agent Runtime Principal grant
+	Timeout(15 * time.Second).    // cancel ctx if downstream calls exceed 15s
+	Durable()                     // reuse recorded output when a durable turn resumes
 ```
 
-`description` tells the model what the tool does and when to call it. It replaces the function docstring; omit it to use the docstring instead. Include argument descriptions in whichever you use. This works with ADK and LangGraph.
+```python tools/get_order.py icon="python"
+from harnest.sdk import UnitContext, tool
 
-## Tool properties
 
-Export a typed function from `tools/<name>.py`, with a clear description and validated return type. See [tool declaration options](/harnest/reference/api/agent#tool-declaration) for schema and permission settings. You can call the decorated function directly in unit tests.
+@tool(
+    description="Fetch an order belonging to the authenticated caller.",
+    permission="orders.read", # require Agent Runtime Principal grant
+    timeout_seconds=15,       # execution deadline exposed via ctx.deadline_ms
+    durable=True,             # reuse recorded output when a durable turn resumes
+)
+def get_order(ctx: UnitContext, order_id: str) -> dict[str, str]:
+    """Look up an order scoped to the authenticated principal."""
+    # Scope record lookups using verified caller identity rather than model arguments.
+    if not ctx.principal:
+        raise PermissionError(f"authentication required to view order {order_id}")
+    return {"order_id": order_id, "owner": ctx.principal, "status": "shipped"}
+```
 
-Arguments and results must be structured. Convert unsupported custom objects to a Pydantic model or mapping at the tool boundary.
+```ts tools/get_order.ts icon="js"
+import { s, tool } from "@harnest/sdk";
 
-Declare filters, pagination, and ordering as typed parameters or separate tools. Both frameworks reject unknown arguments and return repair guidance without echoing their values.
+export default tool({
+  description: "Fetch an order belonging to the authenticated caller.",
+  permission: "orders.read", // require Agent Runtime Principal grant
+  timeoutSeconds: 15,        // aborts ctx.signal if downstream calls exceed 15s
+  durable: true,             // reuse recorded output when a durable turn resumes
+  input: {
+    order_id: s.string("Exact order ID, for example A-100."),
+  },
+  // Scope record lookups using verified caller identity rather than model arguments.
+  async run(ctx, { order_id }) {
+    if (!ctx.principal) {
+      throw new Error(`authentication required to view order ${order_id}`);
+    }
+    return { order_id, owner: ctx.principal, status: "shipped" };
+  },
+});
+```
 
-## Runtime access
+</CodeGroup>
 
-| Need | Use |
-|---|---|
-| Application resource | [`context.resource("name")`](/harnest/reference/api/lifecycle#resource) |
-| Current user | [`context.user_id`](/harnest/reference/api/context#agentcontext) |
-| Current session | `context.session_id` |
-| Downstream credential | `await context.credentials.resolve(...)` |
+For a minimal introductory walkthrough, see [Write your first tool](/harnest/build/agent-tools#write-your-first-tool).
 
-Credentials are private invocation capabilities. Do not expose them as model-generated arguments or ordinary context resources.
+---
 
-Use `permission=` when trusted application code must select whether the tool is available for one invocation. An active principal denies an untagged tool. See [Agent Runtime Principals](/harnest/runtime/agent-runtime-principals).
+## Describe the tool for the model
 
-## Wait durably
+The model chooses a tool using its name, description, and input schema. Describe when to use it and give each input a concrete meaning—especially for identifiers, quantities, or units of measure.
 
-Use an async `@durable.tool` to [await a queued result](/harnest/build/queued-tasks#decide-whether-to-wait) or [pause for a signal](/harnest/runtime/durable-execution#record-work-and-wait-for-a-signal). With persistent storage, Harnest can re-enter the tool with its saved inputs. The agent needs its own [durable entrypoint](/harnest/runtime/durable-execution#choose-what-to-recover) to continue after a restart.
+- **Go**: The doc comment above the exported tool variable supplies the description (or override with `.WithDescription(...)`), and `desc:"..."` struct tags describe fields.
+- **Python**: The function docstring supplies the description (or pass `description=` to `@tool`), and type annotations describe fields.
+- **TypeScript**: Set `description` on `tool({ ... })` and describe individual fields with `s.*`.
 
-## Add approval
+---
 
-<Tabs>
-  <Tab title="Every call">
-    ```python
-    from harnest.agent.approval import require_human_approval
+## Validate inputs and outputs
 
-    @tool
-    @require_human_approval(message="Approve deleting {customer_id}?")
-    def delete_customer(customer_id: str):
-        return database.delete_customer(customer_id)
-    ```
-  </Tab>
-  <Tab title="After evaluation">
-    Protect only the sensitive block with [`request_human_approval(...)`](/harnest/reference/api/agent-approval#request_human_approval).
+Harnest validates model-supplied arguments against the declared input schema before running the handler (and re-validates if a before-tool hook rewrites them). Attach an optional output schema to validate successful return values before after-tool hooks run; if validation fails, Harnest reports a tool error to the model.
 
-    <Card title="Dynamic human approval" icon="user-check" href="/harnest/build/agent-tools/human-approvals">
-      Evaluate risk before deciding whether the operation needs permission.
-    </Card>
-  </Tab>
-</Tabs>
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Input schema: reflected automatically from the handler's typed struct (json + desc tags).
+type LookupOrderInput struct {
+	OrderID string `json:"order_id" desc:"Exact order ID, for example A-100."`
+}
+
+// Output schema: attach a reflected or hand-written JSON Schema with .WithOutputSchema(...).
+type OrderOutput struct {
+	OrderID string `json:"order_id"`
+	Status  string `json:"status" enum:"pending,shipped,delivered"`
+}
+
+// LookupOrder returns a validated order status object.
+var LookupOrder = harnest.NewTool(func(_ *harnest.Ctx, in LookupOrderInput) (any, error) {
+	return OrderOutput{OrderID: in.OrderID, Status: "shipped"}, nil
+}).WithOutputSchema(harnest.SchemaFor[OrderOutput]())
+```
+
+```python Python icon="python" expandable
+from harnest.sdk import tool
+
+# Input schema: inferred from parameter type annotations, or pass a literal JSON Schema dict via input=.
+# Output schema: pass a literal JSON Schema dict inline via output_schema=.
+@tool(
+    description="Look up an order and validate its response shape.",
+    output_schema={
+        "type": "object",
+        "properties": {
+            "order_id": {"type": "string"},
+            "status": {"type": "string", "enum": ["pending", "shipped", "delivered"]},
+        },
+        "required": ["order_id", "status"],
+    },
+)
+def lookup_order(order_id: str) -> dict[str, str]:
+    """Return a validated order status object."""
+    return {"order_id": order_id, "status": "shipped"}
+```
+
+```ts TypeScript icon="js" expandable
+import { s, tool } from "@harnest/sdk";
+
+// Input schema: define typed fields with s.* or pass a raw JSON Schema object to input.
+// Output schema: pass a JSON Schema object to outputSchema.
+export default tool({
+  description: "Look up an order and validate its response shape.",
+  input: {
+    order_id: s.string("Exact order ID, for example A-100."),
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      order_id: { type: "string" },
+      status: { type: "string", enum: ["pending", "shipped", "delivered"] },
+    },
+    required: ["order_id", "status"],
+  },
+  // Return an object matching outputSchema so Harnest validates it before after-tool hooks.
+  async run(_ctx, { order_id }) {
+    return { order_id, status: "shipped" };
+  },
+});
+```
+
+</CodeGroup>
+
+Return a normal result for expected cases, such as an empty search result. Return a Go error or raise/throw an exception for execution failures, keeping error messages actionable for the model and free of secrets. See the [Go SDK](/harnest/reference/api/go-sdk), [Python SDK](/harnest/reference/api/python-sdk), and [Node / TS SDK](/harnest/reference/api/node-sdk) references for all schema helpers.
+
+---
+
+## Read caller identity safely
+
+Read the authenticated caller ID from `ctx.Principal()` in Go or `ctx.principal` in Python and TypeScript. Use verified identity to look up records the caller may access—keep user IDs, tenant IDs, and authorization credentials out of the arguments the model supplies.
+
+Use [authentication and credentials](/harnest/runtime/authentication-and-credentials) to establish identity and resolve credentials for downstream services, and enforce per-record authorization inside your handler.
+
+---
+
+## Restrict who can call a tool
+
+An [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals) defines the tool grants for a run and takes precedence over caller scope claims. Declare a permission on each server tool with `.Permission("orders.read")` in Go, `permission="orders.read"` in Python, or `permission: "orders.read"` in TypeScript.
+
+Declaring a permission on a tool hides and blocks it unless the active Agent Runtime Principal—or, when none is active, the authenticated caller's `permissions` or `scopes` claims—includes that grant. When an Agent Runtime Principal is active, Harnest only exposes and executes tools whose declared permission matches an explicit grant (tools without a declared permission are hidden). For built-in HTTP invocations, set `server.agentPrincipal: required` and populate grants from verified identity. Add [human approval](/harnest/build/human-in-the-loop) when an authorized action also needs a person to confirm it.
+
+---
+
+## Timeouts and long-running work
+
+Set a per-call execution deadline with `.Timeout(duration)` in Go, `timeout_seconds=` in Python, or `timeoutSeconds` in TypeScript. Pass Go's `ctx` or TypeScript's `ctx.signal` to downstream HTTP/DB calls so they honor cancellation; Python handlers can inspect `ctx.deadline_ms`.
+
+Use a [background task](/harnest/build/queued-tasks) for work that should finish after the tool returns. To reuse a completed tool result after a restart, configure [durable execution](/harnest/runtime/durable-execution) with persistent storage and mark the tool with `.Durable()` (Go), `durable=True` (Python), or `durable: true` (TypeScript). Always pass an idempotency key (`ctx.IdempotencyKey()` / `ctx.idempotency_key` / `ctx.idempotencyKey`) for external side effects so retries stay safe.

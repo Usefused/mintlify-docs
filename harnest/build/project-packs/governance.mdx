@@ -1,0 +1,63 @@
+---
+title: "Set Pack governance rules"
+sidebarTitle: "Governance rules"
+description: "Restrict tools and models, require human approval, and set token budgets for agents built from a Pack."
+---
+
+Declare non-relaxable governance policies under `spec.rules` in the original Pack agent's `config.yaml` so every project built from the Pack inherits them automatically. The same rules also enforce policy across tool and model calls reported by adapters in [existing ADK and LangGraph apps](/harnest/runtime/adk-and-langgraph).
+
+---
+
+## Set rules in the original agent
+
+Update `spec.environment.OPENAI_MODEL` in `support-agent/config.yaml` from the starter `your-model` placeholder to a model matching `allowedModels` (such as `gpt-4o`), and add the `rules` block under `spec`:
+
+```yaml title="support-agent/config.yaml"
+spec:
+  environment:
+    OPENAI_MODEL: gpt-4o
+  rules:
+    tools:
+      deny:
+        - wipe_*
+        - tools: [close_account]
+          message: Only support leads may close an account.
+          onDeny: end_run
+      requireApproval:
+        - tools: [pay_*]
+          message: Approve this payment?
+    models:
+      allowedModels: ["gpt-*"]
+      tokenBudget:
+        maxTotalTokens: 200000
+```
+
+Harnest validates the configured model in `config.yaml` against `allowedModels` at compile and test time, so leaving `OPENAI_MODEL: your-model` fails `harnest test ./support-agent` even if `OPENAI_MODEL` is exported in your shell. Tools matching `wipe_*` are blocked, calls to `close_account` end the run with the supplied message, and tools matching `pay_*` pause for human approval unless blocked earlier. The token budget counts input and output tokens together across all model calls in a run.
+
+This example shows a subset of the schema — see the [Pack governance reference](/harnest/reference/api/governance#rule-fields) for all supported `spec.rules` fields (including `tools.allow`, `models.allowedProviders`, `maxInputTokens`, `maxOutputTokens`, and `onDeny`).
+
+<Steps>
+  <Step title="Check the original">
+    Run `harnest test ./support-agent` and include unit or smoke tests covering the allowed and blocked paths you rely on.
+  </Step>
+  <Step title="Distribute the rules">
+    [Compile the original into the company CLI](/harnest/build/project-packs/cli), share the new executable with teams, and follow the [Pack upgrade workflow](/harnest/build/project-packs/migrations) for existing projects.
+  </Step>
+</Steps>
+
+---
+
+## How Harnest applies the rules
+
+- **Deny wins first:** Harnest evaluates deny rules ahead of everything else; a match stays blocked even if the tool also appears in an allowlist.
+- **Allowlist before approval:** Setting `tools.allow` to a nonempty list restricts execution to matching tools before checking `requireApproval`.
+- **Refusal behavior:** `message` sets the refusal or approval prompt. `onDeny` defaults to `tell_model` (returning the refusal to the model); set `end_run` to terminate the run on a blocked call or declined approval.
+- **Model and token enforcement:** Harnest enforces allowed providers and model names and halts runs when token caps are exceeded. Set `maxInputTokens` or `maxOutputTokens` for separate limits.
+
+When combining the original Pack with a team project, the company CLI allows teams to populate settings the Pack leaves open and fails with a configuration conflict if a project tries to override a populated Pack rule.
+
+---
+
+## Pack lifecycle hooks
+
+Declarative rules run ahead of lifecycle hooks. Use [Pack lifecycle hooks](/harnest/build/project-packs/hooks) for programmatic checks such as sanitizing tool arguments or redacting sensitive fields from results, and see the [governance reference](/harnest/reference/api/governance#rule-fields) for the complete `spec.rules` field list.

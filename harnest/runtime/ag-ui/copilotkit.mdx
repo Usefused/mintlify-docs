@@ -1,54 +1,253 @@
 ---
-icon: "laptop"
-title: "Try the CopilotKit demo"
-sidebarTitle: "CopilotKit example"
-description: "Run a React UI against Harnest agents on Google ADK and LangGraph, then verify the full interaction flow."
+title: "Build a React app with CopilotKit"
+sidebarTitle: "React with CopilotKit"
+description: "Build a chat that shows live answers, asks for approval, and lets the agent open things on the page."
 ---
 
-Try `examples/copilotkit` for a React UI using the same Harnest graph on ADK and LangGraph. This deterministic demo needs no model key.
+[CopilotKit](https://www.copilotkit.ai) is a set of React components for agents. It understands AG-UI, so it connects to a Harnest agent without a server in between. You do not need a CopilotKit account.
 
-## Prerequisites
+In this guide you build a support page. The agent can open an order on the screen, and it must ask before it makes a refund.
 
-Use Python 3.11 or newer, Node.js 22 with npm, and a checkout of Harnest. Activate your Python environment before installing the dependencies. Ports 5173, 1910, and 1911 must be free.
+<Steps>
+  <Step title="Give the agent two tools">
+    `open_order` has no server implementation because the browser runs it. `refund_order` runs on the server after someone approves.
 
-## Start the demo
+    First, declare the browser-executed `open_order` client tool:
 
-From the Harnest repository root, install the Python framework extras in your environment, then start the demo:
+    <CodeGroup dropdown>
 
-```bash
-python -m pip install -e ".[all]"
-cd examples/copilotkit
-npm ci
-HARNEST_PYTHON="$(command -v python)" npm run dev
-```
+    ```go tools/open_order.go icon="golang"
+    // Package tools declares the browser-executed open_order client tool.
+    package tools
 
-Open `http://127.0.0.1:5173`. The launcher keeps the UI and both local agent servers together; Ctrl+C stops them. Ports 5173, 1910 and 1911 must be available. Sessions use in-memory storage and reset when the backend restarts.
+    import "github.com/usefused/harnest/sdk/go/harnest"
 
-## Try the flows
+    // OpenOrderInput identifies the order to open on the user's screen.
+    type OpenOrderInput struct {
+    	OrderID string `json:"order_id" desc:"Order identifier to display."`
+    }
 
-| Try | What you can verify |
-| --- | --- |
-| **Conversation** or type a message | Progress and replies stream through CopilotKit; the shared turn count updates |
-| **Browser tool** | Harnest requests `set_accent`; CopilotKit changes the page and returns the result before the agent continues |
-| **Human approval** | Approve or decline a fictional publication through CopilotKit's standard interrupt UI |
-| **Error recovery** | A failed run appears in the UI; the next message can still succeed |
-| Type `slow`, then **Stop run** | Cancel the active request and start another turn |
-| **New conversation** | Start a fresh thread with independent state |
+    // OpenOrder delegates displaying an order to the connected browser session.
+    var OpenOrder = harnest.NewClientTool[OpenOrderInput]().
+    	WithDescription("Open an order on the user's screen.")
+    ```
 
-## Run the checks
+    ```python tools/open_order.py icon="python"
+    from harnest.sdk import UnitContext, tool
 
-To repeat the real-browser checks, run these commands from `examples/copilotkit`:
 
-```bash
-npx playwright install chromium
-HARNEST_PYTHON="$(command -v python)" npm test
-npm run build
-```
+    @tool(
+        description="Open an order on the user's screen.",
+        client_tool=True,
+    )
+    async def open_order(_ctx: UnitContext, order_id: str) -> None:
+        """Schema-only client tool handled in the browser by CopilotKit."""
+        return None
+    ```
 
-The browser suite tests one complete journey per framework and starts the demo if needed. No hosted CopilotKit account or separate runtime is required.
+    ```ts tools/open_order.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
 
-## How it connects
+    export default tool({
+      description: "Open an order on the user's screen.",
+      clientTool: true,
+      input: {
+        order_id: s.string().describe("Order identifier to display."),
+      },
+      /** Schema-only client tool handled in the browser by CopilotKit. */
+      async run() {
+        return null;
+      },
+    });
+    ```
 
-The UI uses CopilotKit’s open-source React components and `HttpAgent` to send requests through the local Vite proxy to each backend’s `/agui` route. Harnest compiles the same authored graph for both frameworks. Browser handlers run frontend tools; approval controls return the interrupt decision.
+    </CodeGroup>
 
-The demo validates Harnest’s AG-UI transport without model variability. Replace the deterministic agent with your own agent when integrating your application; see [Connect a client](/harnest/runtime/ag-ui/connect), [Share state and context](/harnest/runtime/ag-ui/state-and-context), and [Handle interactions](/harnest/runtime/ag-ui/interactions).
+    Then add the server-side `refund_order` tool with pre-call human approval:
+
+    <CodeGroup dropdown>
+
+    ```go tools/refund_order.go icon="golang"
+    // Package tools defines the approval-gated refund_order server tool.
+    package tools
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // RefundOrderInput identifies the order to refund after approval.
+    type RefundOrderInput struct {
+    	OrderID string `json:"order_id" desc:"Order identifier to refund."`
+    }
+
+    // RefundOrder issues a refund once the user approves the request.
+    var RefundOrder = harnest.NewTool(func(_ *harnest.Ctx, in RefundOrderInput) (any, error) {
+    	return "Refunded " + in.OrderID, nil
+    }).
+    	WithDescription("Refund an order.").
+    	Approval("Refund order {order_id}?")
+    ```
+
+    ```python tools/refund_order.py icon="python"
+    from harnest.sdk import UnitContext, tool
+
+
+    @tool(
+        description="Refund an order.",
+        approval="Refund order {order_id}?",
+    )
+    async def refund_order(_ctx: UnitContext, order_id: str) -> str:
+        """Issue a refund once the user approves the request."""
+        return f"Refunded {order_id}"
+    ```
+
+    ```ts tools/refund_order.ts icon="js"
+    import { s, tool } from "@harnest/sdk";
+
+    export default tool({
+      description: "Refund an order.",
+      approval: "Refund order {order_id}?",
+      input: {
+        order_id: s.string().describe("Order identifier to refund."),
+      },
+      /** Issue a refund once the user approves the request. */
+      async run(_ctx, { order_id }) {
+        return `Refunded ${order_id}`;
+      },
+    });
+    ```
+
+    </CodeGroup>
+
+    Enable AG-UI in `config.yaml` and start the server:
+
+    ```yaml config.yaml
+    server:
+      agui: true
+    ```
+
+    ```bash
+    harnest serve .
+    ```
+  </Step>
+  <Step title="Create the app">
+    In another folder:
+
+    ```bash
+    npm create vite@latest support-web -- --template react-ts
+    cd support-web
+    npm install @copilotkit/react-core zod
+    ```
+  </Step>
+  <Step title="Write the page">
+    Replace these three files:
+
+    <CodeGroup>
+
+    ```tsx src/App.tsx
+    import { useState } from 'react';
+    import {
+      CopilotChat,
+      CopilotKitProvider,
+      HttpAgent,
+      useFrontendTool,
+      useInterrupt,
+    } from '@copilotkit/react-core/v2';
+    import { z } from 'zod';
+    import '@copilotkit/react-core/v2/styles.css';
+
+    const agent = new HttpAgent({ url: '/agui', threadId: crypto.randomUUID() });
+
+    function Support() {
+      const [order, setOrder] = useState('');
+
+      useFrontendTool({
+        name: 'open_order',
+        description: 'Open an order on the screen.',
+        parameters: z.object({ order_id: z.string() }),
+        handler: async ({ order_id }) => {
+          setOrder(order_id);
+          return 'opened';
+        },
+      });
+
+      useInterrupt({
+        render: ({ interrupt, resolve }) => (
+          <div role="group" aria-label="Approval">
+            <p>{interrupt?.message}</p>
+            <button onClick={() => resolve({ approved: true })}>Approve</button>
+            <button onClick={() => resolve({ approved: false })}>Decline</button>
+          </div>
+        ),
+      });
+
+      return (
+        <main>
+          {order && <h2>Order {order}</h2>}
+          <CopilotChat threadId={agent.threadId} />
+        </main>
+      );
+    }
+
+    export function App() {
+      return (
+        <CopilotKitProvider selfManagedAgents={{ default: agent }}>
+          <Support />
+        </CopilotKitProvider>
+      );
+    }
+    ```
+
+    ```tsx src/main.tsx
+    import { createRoot } from 'react-dom/client';
+    import { App } from './App';
+
+    createRoot(document.getElementById('root')!).render(<App />);
+    ```
+
+    ```ts vite.config.ts
+    import { defineConfig } from 'vite';
+    import react from '@vitejs/plugin-react';
+
+    export default defineConfig({
+      plugins: [react()],
+      server: {
+        proxy: { '/agui': 'http://127.0.0.1:1907' },
+      },
+    });
+    ```
+
+    </CodeGroup>
+  </Step>
+  <Step title="Try it">
+    ```bash
+    npm run dev
+    ```
+
+    Open the address that Vite prints. Ask "Show me order A-100", and the heading appears. Ask "Refund order A-100", and the two buttons appear.
+  </Step>
+</Steps>
+
+---
+
+## How the parts connect
+
+- **`HttpAgent`** sends each message to `/agui`. `threadId` is the conversation. Make a new one for a new conversation.
+- **The proxy** in `vite.config.ts` passes `/agui` to the agent, so the browser sees one address. In production, do the same in your web server. That also keeps your sign-in working, because the browser sends its normal cookies.
+- **`useFrontendTool`** runs when the agent calls the tool with the same `name`. What it returns goes back to the agent. The name and the parameters must match `open_order` in your agent project.
+- **`useInterrupt`** appears when the agent waits for a person. `resolve` sends the answer, and the agent continues.
+
+If the user declines, the tool does not run, and the agent answers in its own words. Only when you configure [end-run denial](/harnest/build/agent-tools/human-approvals#what-happens-after-the-decision) (`.EndRunOnDeny()` or `.OnDeny("end_run")` in Go, `on_deny="end_run"` in Python, or `onDeny: "end_run"` in TypeScript) does the run end with the error `approval was denied`. Then show a normal sentence such as "Okay, no refund", and not a red error.
+
+---
+
+## Next steps
+
+See [AG-UI interactions](/harnest/runtime/ag-ui/interactions) for the wire protocol behind approvals and browser tools, or [ADK and LangGraph](/harnest/runtime/adk-and-langgraph) if you are governing an existing external ADK or LangGraph app.
+
+<CardGroup cols={2}>
+  <Card title="Ask the user" icon="hand" href="/harnest/runtime/ag-ui/interactions">
+    The messages behind the buttons.
+  </Card>
+  <Card title="Share data with the page" icon="arrows-rotate" href="/harnest/runtime/ag-ui/state-and-context">
+    Tell the agent what the user is looking at.
+  </Card>
+</CardGroup>

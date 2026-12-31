@@ -1,14 +1,83 @@
 ---
 title: "Connect MCP servers"
-description: "Connect HTTP endpoints or provision MCP servers with Fused from Studio."
+sidebarTitle: "Connect MCP servers"
+description: "Give an agent tools from an existing HTTP MCP server, or browse and create MCP servers with Fused."
 ---
 
-Choose **Connect tools** or open **MCP connections** in the workspace sidebar. Choose **Add HTTP MCP endpoint** to connect an existing Streamable HTTP server, or enter your Fused URL and choose **Connect Fused**. Complete sign-in in the same browser, then reopen the dialog. Management credentials remain in Studio's server memory; restarting Studio requires reconnecting.
+Connect an MCP server from **MCP connections** in the left **Workspace** menu to give your agent remote tools without writing custom tool code. If you do not already run an MCP server, [Fused](https://usefused.com) can deploy one scoped to the exact services and operations your agent needs.
 
-After connecting, choose **Add existing Fused MCP** to select an active server version, or **Create MCP with Fused** to select services and their operations. Choose the owning agent, the Fused bucket, and an optional owner team. An empty operation selection is rejected; **All operations** must be selected explicitly. Provider connections and bucket permissions must already be configured in Fused.
+---
 
-**Review connection** shows the exact provisioning configuration and source diffs. **Apply connection** can create a server, issue a seven-day execution token, and write the owning agent's MCP Client. It also adds runtime environment references to an existing `harnest-deployment.yaml`; select a deployment agent name if that manifest contains multiple agents. Studio checks source revisions before provisioning. If the remote result is uncertain, check Fused's server list before preparing another review; Studio does not replay that mutation automatically.
+## Connect a server you already have
 
-Runtime credentials are stored outside project source in owner-only files under `~/.harnest/studio-credentials`. Set `HARNEST_BUILDER_CREDENTIALS_DIR` before starting Studio to choose another private directory. Studio supplies these bindings only to commands for that project and redacts execution tokens from command output. Restart an already-running agent after applying a connection. For commands launched outside Studio or deployments managed elsewhere, provide the variables shown in the review through your own secret manager. Disconnecting Fused clears management access and pending reviews; it does not revoke existing MCP execution tokens.
+Studio supports two ways to add a direct Streamable HTTP MCP endpoint:
 
-To let **Build agent** discover Fused operations, enable **Allow Fused service and operation metadata to be shared with the model**. This separate permission is off by default. The model can propose a plan but cannot access credentials or apply it.
+<Tabs>
+  <Tab title="MCP connections dialog (manages bearer token locally)">
+    Use this when you want to assign the connection to the root agent or a SubAgent, review the generated YAML diff first, and optionally let Studio store a bearer token outside your project.
+
+    1. Click **MCP connections** in the sidebar, then click **Add MCP endpoint**.
+    2. Set **Resource name**, choose the **Agent owner** (root agent or a SubAgent), and enter the **MCP URL** (Streamable HTTP endpoint).
+    3. Optionally enter a **Bearer token (optional)**. Studio submits the token only to the local Studio server, stores it in a private credentials file outside your project, and writes only an environment variable reference (such as `CRM_MCP_TOKEN` or `BILLING_CRM_MCP_TOKEN`) into `mcp/<resource>.yaml` (or `subagents/<agent>/mcp/<resource>.yaml` when assigned to a SubAgent).
+    4. Click **Review connection**, inspect the generated file and runtime variable name, and click **Apply connection**.
+  </Tab>
+  <Tab title="Components palette (environment variable name only)">
+    Use this when you already export the token variable in your shell and want Studio to run [`harnest add mcp`](/harnest/reference/api/cli#add).
+
+    1. Select **MCP connection** in the **Components** palette.
+    2. Enter a **Name**, **MCP server URL**, and optional **Token environment variable (optional)** (enter only the variable *name*, such as `CATALOG_MCP_TOKEN`, never the secret value).
+    3. Click **Add component**.
+
+    Export that variable in the terminal before starting Studio so the agent receives it:
+
+    ```bash
+    export CATALOG_MCP_TOKEN=your-token
+    harnest studio
+    ```
+  </Tab>
+</Tabs>
+
+After adding a connection, stop and restart a running preview agent so it picks up the new configuration and credentials. To restrict which remote tools the agent may call, edit `allowTools` and `denyTools` in the generated `mcp/<resource>.yaml`. See [MCP permissions](/harnest/build/mcp-client/permissions).
+
+---
+
+## Connect Fused
+
+With Fused, you pick existing MCP servers in your workspace or deploy a new one scoped to specific services and operations.
+
+<Steps>
+  <Step title="Sign in">
+    In **MCP connections**, expand **Use Fused**, enter your **Fused Engine URL** (use `https://` for remote Engines or `http://127.0.0.1` / `localhost` for a local Engine, without a path), and click **Connect Fused**. Follow **Continue to Fused sign-in**, complete authentication, and reopen **MCP connections**.
+  </Step>
+  <Step title="Choose or create a server">
+    - Click **Choose existing server** (opens **Add existing Fused MCP**) to connect an active server version your team already deployed. Choose **Resource name**, **Agent owner**, and **Server version**, then click **Review connection**.
+    - Click **Create server** (opens **Create MCP with Fused**) to deploy a new server. Fill in **Resource name**, **Agent owner**, **Server name**, **Description**, **Server version**, **Bucket**, and optional **Owner team**. Select a **Workspace service**, click **Add selected service**, check only the operations the agent needs (or **All operations (including future additions)**), and click **Review configuration**.
+
+    Service connections (such as Gmail or GitHub credentials in the selected bucket) must already exist in Fused.
+  </Step>
+  <Step title="Review and apply">
+    Inspect the connection summary, generated `mcp/<resource>.yaml` diff, and runtime environment variable name. Nothing is provisioned in Fused until you click **Apply connection**.
+  </Step>
+  <Step title="Restart the agent">
+    A running preview agent does not inherit newly saved credentials. Click **Stop server** and **Run agent** in **Try agent**.
+  </Step>
+</Steps>
+
+<Note>
+  If the network connection to Fused drops after provisioning begins, Studio refuses to retry automatically so it never creates duplicate servers. Check your server list in Fused before preparing a new connection.
+</Note>
+
+### Where the keys are
+
+| Secret | Where Studio keeps it | Lifetime and scope |
+| --- | --- | --- |
+| Your Fused OAuth sign-in | Studio server memory only | Until you click **Disconnect** or stop Studio |
+| Agent tokens (Fused execution tokens and bearer tokens from **Add MCP endpoint**) | Private `0600` JSON file in `~/.harnest/studio-credentials/` (outside your project) | Fused tokens expire after 7 days; injected only into commands Studio runs for that project and redacted from Terminal output |
+
+When running or deploying the agent outside Studio, supply the environment variable shown in the review screen through your shell or secret manager. To move Studio's credential directory, set `HARNEST_BUILDER_CREDENTIALS_DIR` before starting Studio (the directory must remain outside the agent folder).
+
+Clicking **Disconnect** in Studio forgets your Studio sign-in without revoking execution tokens already issued to agents. Revoke issued tokens in Fused when needed.
+
+### Get help from the assistant
+
+The **Build agent** assistant can browse your Fused services and operations and prepare a reviewed MCP connection plan. Because that sends Fused service and operation names and descriptions to the builder model, it stays off until you enable **Allow Fused service and operation metadata to be shared with the model** in **Context & permissions**. The assistant never receives credentials and cannot apply a connection without your review.

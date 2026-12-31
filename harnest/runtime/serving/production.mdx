@@ -1,53 +1,169 @@
 ---
-icon: "rocket"
-title: "Production deployment"
-sidebarTitle: "Production"
-description: "Add the security, durability, and operations missing from the standalone launcher."
+title: "Go to production"
+sidebarTitle: "Go to production"
+description: "What to set up before real users talk to your agent."
 ---
 
-Deploy the compiled `harnest-agent` launcher with its production runtime. Playground, trace viewing and offline suite controls are local development features. [Online evaluation](/harnest/build/evaluations/online-evaluation) runs from registered functions under `lifecycle/`.
+On your laptop, there is one user, a restart does not matter, and only localhost can reach the port. None of that holds in production. Follow these steps before opening your agent to real users.
 
-## Production checklist
+---
 
-| Before a remote deployment | Why |
-|---|---|
-| Add an authenticator or trusted authenticated proxy | Identify callers |
-| Share [session storage](/harnest/runtime/session-storage) | Keep committed conversations across replicas |
-| Declare [recoverable work](/harnest/runtime/durable-execution) and share a [persistent provider](/harnest/runtime/task-storage) | Resume runs, jobs and schedules after a restart |
-| Inject model, MCP, and provider credentials | Keep secrets out of source |
-| Terminate TLS outside the launcher | Protect traffic |
-| Add process supervision and scaling | Run reliably |
-| Enforce network policy outside the launcher | Control reachability |
+## 1. Know who is asking
 
-## Ownership boundary
+Without per-user authentication, callers can share one principal and access the conversations owned by that principal. Register an `authenticate` hook in `lifecycle/` (`harnest.Lifecycle.OnAuthenticate` in Go, `@lifecycle.authenticate` in Python, or `lifecycle.authenticate` in TypeScript):
 
-| Harnest standalone server | Deployment platform |
-|---|---|
-| Agent API and event model | TLS termination |
-| Request limits and concurrency | Secret injection |
-| Application authentication hook | External identity proxy, if used |
-| Session and checkpoint interfaces | Durable database operations |
-| Health endpoint | Process supervision and autoscaling |
-| Structured telemetry | Collector, storage, alerts, and retention |
+<CodeGroup dropdown>
 
-<Warning>
-  A non-loopback bind is not a security boundary. `allowRemote: true` adds no authentication, TLS, or network policy.
-</Warning>
+```go lifecycle/auth.go icon="golang"
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers bearer-token authentication for every protected HTTP request.
+func init() {
+	harnest.Lifecycle.OnAuthenticate(func(ctx context.Context, req harnest.AuthRequest) (*harnest.AuthPrincipal, error) {
+		raw := strings.TrimPrefix(req.Header("authorization"), "Bearer ")
+		// Reject requests without a bearer token before invoking verifyJWT.
+		if raw == "" {
+			return nil, errors.New("missing bearer token")
+		}
+		// Replace verifyJWT with your identity provider's verification logic.
+		sub, role, err := verifyJWT(ctx, raw)
+		// Propagate token verification failures as HTTP 401 Unauthorized.
+		if err != nil {
+			return nil, err
+		}
+		return &harnest.AuthPrincipal{
+			UserID: sub,
+			Claims: map[string]any{"role": role},
+		}, nil
+	})
+}
+```
+
+```python lifecycle/auth.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
+
+
+@lifecycle.authenticate
+async def authenticate_request(ctx: UnitContext, request: dict) -> dict:
+    """Verify the incoming bearer token and return the caller principal."""
+    headers = request.get("headers") or {}
+    auth_header = str(headers.get("authorization") or "")
+    token = auth_header.removeprefix("Bearer ").strip()
+    # Reject requests that omit a Bearer token.
+    if not token:
+        return {"status_code": 401, "error": "missing bearer token"}
+    # Replace verify_jwt with your identity provider's verification logic.
+    sub, role = await verify_jwt(token)
+    return {
+        "principal": {
+            "user_id": sub,
+            "claims": {"role": role},
+        }
+    }
+```
+
+```ts lifecycle/auth.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.authenticate({
+  description: "Verify the incoming bearer token and attach caller claims.",
+  /** Authenticate protected HTTP requests from the Authorization header. */
+  async run(_ctx, request) {
+    const headers = (request.headers as Record<string, string> | undefined) ?? {};
+    const authHeader = headers.authorization ?? headers.Authorization ?? "";
+    const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+    // Reject requests that omit a Bearer token.
+    if (!token) {
+      return { status_code: 401, error: "missing bearer token" };
+    }
+    // Replace verifyJWT with your identity provider's verification logic.
+    const { sub, role } = await verifyJWT(token);
+    return {
+      principal: {
+        user_id: sub,
+        claims: { role },
+      },
+    };
+  },
+});
+```
+
+</CodeGroup>
+
+See [authentication and credentials](/harnest/runtime/authentication-and-credentials). To restrict which tools each user can call, also configure [Agent Runtime Principals](/harnest/runtime/agent-runtime-principals).
+
+---
+
+## 2. Persist conversations and work in progress
+
+Configure persistent storage for the records you need to keep. For a multi-replica deployment, use shared backends for the stores those replicas use. [Memory and storage](/harnest/runtime/checkpoints-and-storage#configure-persistent-storage)
+
+---
+
+## 3. Require approvals for irreversible actions
+
+Review every tool that charges money, deletes records, or sends external messages. Add [human approvals](/harnest/build/human-in-the-loop) anywhere a mistaken tool call would be costly.
+
+---
+
+## 4. Configure limits and network binding
+
+[Configure the server](/harnest/runtime/serving/server-configuration): bind host, port, `allowRemote`, request timeout, concurrency cap, and payload size limit.
+
+---
+
+## 5. Enable observability and evaluations
+
+Export [traces and logs](/harnest/runtime/telemetry) over OTLP to your observability backend. Run your [evaluations](/harnest/build/evaluations) before each release.
+
+---
+
+## 6. Compile and run the native binary
+
+Harnest compiles your project into a single self-contained native executable:
+
+<CodeGroup>
+
+```bash Build
+harnest compile . --output .harnest/dist/agent --format executable
+```
+
+```bash Start
+export DATABASE_URL=postgresql://...
+export OPENAI_API_KEY=...
+.harnest/dist/agent --server-config ./server.yaml serve
+```
+
+</CodeGroup>
+
+Pass launcher flags (`--server-config`, `--watch-stdin`) before the `serve` or `run` subcommand. Pass secrets via environment variables or your platform secret manager—never bake them into the binary. For embedded child-process deployments, launch with `--watch-stdin` (or `HARNEST_WATCH_STDIN=1`) so the agent shuts down cleanly if its parent process exits.
+
+---
+
+## What your platform provides
+
+- **Edge TLS termination** via your load balancer or reverse proxy (or configure `server.tls` directly).
+- **Process supervision and restarts**, monitoring `GET /healthz`.
+- **Horizontal scaling** across replicas sharing the same persistent store.
+- **Database backups and retention.**
+
+---
+
+## Where to run it
 
 <CardGroup cols={2}>
-  <Card title="Authentication" icon="key" href="/harnest/runtime/authentication-and-credentials">
-    Establish caller identity and resolve downstream credentials.
+  <Card title="Compile an agent" icon="box" href="/harnest/build/compile">
+    Build standalone artifact directories or self-contained executables for containers and VMs.
   </Card>
-  <Card title="Storage" icon="database" href="/harnest/runtime/checkpoints-and-storage">
-    Replace process-local state with a durable backend.
-  </Card>
-  <Card title="Durable execution" icon="rotate" href="/harnest/runtime/durable-execution">
-    Resume queued and external waits across replicas.
-  </Card>
-  <Card title="Telemetry" icon="chart-line" href="/harnest/runtime/telemetry">
-    Export privacy-safe logs, traces, and audit signals.
-  </Card>
-  <Card title="Server properties" icon="sliders" href="/harnest/runtime/serving/server-configuration">
-    Keep local runtime settings separate from platform operations.
+  <Card title="Hostlier" icon="cloud-arrow-up" href="/harnest/runtime/serving/hostlier">
+    Deploy to your own server with managed Redis and TLS.
   </Card>
 </CardGroup>

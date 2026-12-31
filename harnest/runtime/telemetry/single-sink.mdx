@@ -1,45 +1,72 @@
 ---
-icon: "chart-line"
-title: "Configure one telemetry sink"
-sidebarTitle: "One sink"
-description: "Send Harnest traces and logs to one OTLP collector."
+title: "Send traces to one place"
+sidebarTitle: "One destination"
+description: "Set an OTLP collector address, and Harnest starts exporting traces."
 ---
 
-From the agent folder, set one shared OTLP endpoint to export both traces and logs:
+Most teams send OpenTelemetry traces to one observability platform, such as Grafana, Datadog, or Honeycomb. All of these accept the OpenTelemetry protocol (OTLP) over HTTP. You need no code, only the address:
 
 ```bash
 export OTEL_SERVICE_NAME=support-agent
-export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
-export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.example.com
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer your-token"
 harnest serve .
 ```
 
-Setting an OTLP endpoint enables export automatically. Harnest includes the OTLP/HTTP exporter; no additional package is required. `OTEL_SERVICE_NAME` is optional and defaults to the compiled application name.
+Ask the agent something, and look for a trace from `support-agent`. The service's documentation tells you the address and the header. Per the OpenTelemetry specification, header values are trimmed and URL-unescaped (so `%20` becomes a space, and quoted literal spaces work too).
 
-## Send only one signal
+In production, keep the token in your secret store.
 
-Use a signal-specific endpoint when the collector routes traces and logs separately, or when you want only one signal:
+---
 
-```bash Traces only
-export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://otel.example.com/v1/traces
-export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer%20${OTLP_TOKEN}"
-export OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf
+## Try it on your machine
+
+Jaeger shows traces in your browser:
+
+```bash
+docker run --rm -p 16686:16686 -p 4318:4318 jaegertracing/all-in-one
+
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces
+harnest serve .
 ```
 
-```bash Logs only
-export OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=https://otel.example.com/v1/logs
-export OTEL_EXPORTER_OTLP_LOGS_HEADERS="Authorization=Bearer%20${OTLP_TOKEN}"
-export OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/protobuf
+Open `http://127.0.0.1:16686`. Jaeger takes only traces, which is why this example sets only their address.
+
+---
+
+## Set the trace endpoint directly
+
+If your collector expects a full trace path or trace-specific headers, set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` directly. They take precedence over `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS`:
+
+```bash
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://otlp.example.com/v1/traces
+export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer%20your-token"
 ```
 
-If only one signal-specific endpoint is set, Harnest disables export of the other signal.
+<Note>
+  `harnest serve` automatically exports trace spans over OTLP/HTTP (`/v1/traces`) and forwards worker unit logs emitted via `ctx.Log` (Go) or `ctx.log` (Python and TypeScript) to OTLP/HTTP (`/v1/logs`) correlated with the active `trace_id` and `span_id` whenever `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT` with logs enabled) is configured.
+</Note>
 
-## Runtime controls
+---
 
-Use the [telemetry environment controls](/harnest/reference/api/telemetry#environment-controls) to set log level, console output, service identity, or disable the environment-configured sink.
+## Other settings
 
-Standard OTLP headers, compression, timeout, resource, and sampling environment variables are passed to OpenTelemetry. Store tokens in deployment secrets.
+| Variable | Purpose |
+|---|---|
+| `OTEL_SERVICE_NAME` | Service name attached to exported traces and logs (`service.name`). Defaults to the agent name. |
+| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS` | Direct OTLP/HTTP `/v1/logs` endpoint and headers for trace-correlated unit `ctx.Log` / `ctx.log` export. |
+| `HARNEST_LOG_LEVEL` | Minimum log severity exported to OTLP logs (`debug`, `info`, `warn`, `error`; default `info`). |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Sampling mode (`always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio`) and ratio in `[0, 1]`. |
+| `HARNEST_OTEL_ENABLED=false`, `OTEL_SDK_DISABLED=true` | Disable OTLP export completely (custom span exporters registered via `lifecycle` still run). |
 
-<Card title="Need fan-out?" icon="arrows-split-up-and-left" href="/harnest/runtime/telemetry/multiple-sinks">
-  Configure multiple in-process destinations.
-</Card>
+See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), [Node SDK reference](/harnest/reference/api/node-sdk), and [CLI reference](/harnest/reference/api/cli) for telemetry options.
+
+---
+
+## Nothing arrives?
+
+- Is it the right port? `4318` is for OTLP/HTTP, which Harnest uses. `4317` is for gRPC.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` is a base URL (Harnest appends `/v1/traces` automatically). `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` accepts the complete `/v1/traces` URL.
+- Traces are sent in batches, so they can take a moment to appear.
+
+To send the same spans to more than one system, see [several destinations](/harnest/runtime/telemetry/multiple-sinks).

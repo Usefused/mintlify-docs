@@ -1,105 +1,180 @@
 ---
-icon: "sliders"
-title: "Server configuration"
-sidebarTitle: "Server config"
-description: "Override standalone server defaults in your project config."
+title: "Configure the server"
+sidebarTitle: "Configure the server"
+description: "Change the port, the limits, and which parts of the API are on."
 ---
 
-Local `harnest serve` listens on `127.0.0.1:1907` with the playground enabled by default. Compiled launchers serve the agent API without the playground. You do not need a separate server configuration file.
-
-Add a root `server:` section to `config.yaml` only when you want to change a default. Each section and setting is optional:
-
-```yaml config.yaml
-# Alongside apiVersion, kind, metadata, and spec:
-server:
-  http:
-    port: 9090
-  limits:
-    maxRequestBytes: 10MiB
-```
-
-This changes the port and request-size limit. Every other server setting retains its default.
-
-## Enable WebSockets
-
-AG-UI is enabled by default. Set `server.agui: false` to disable `POST /agui` and remove its discovery entry. It accepts a boolean or an exact environment reference such as `${AGUI_ENABLED}`. Embedding applications can pass `agui_enabled=False` to `create_fastapi_app` or `create_neutral_app`. Rebuild and restart after changing authored settings.
-
-Set `live: true` under `server` to enable live WebSocket connections:
+By default, the server listens on `127.0.0.1:1907` so only your local machine can reach it. Before deploying, adjust network binding, concurrency limits, timeouts, and enabled protocol surfaces in `config.yaml`, `server.yaml`, or code.
 
 ```yaml config.yaml
 server:
   live: true
-```
-
-This enables `WS /live` on the same host and port as HTTP, such as `ws://127.0.0.1:1907/live`. It does not open a second listener or require another port. Use `wss://` when your deployment terminates TLS.
-
-With `live: false`, HTTP and SSE remain available, but all WebSocket routes are disabled. The playground hides its live transport.
-
-## Hide API documentation
-
-```yaml config.yaml
-server:
-  openapi: false
-```
-
-This disables `/docs`, `/redoc`, `/openapi.json`, and `/openapi.yaml`, and removes their links from the playground, `/agent`, and startup output. The agent API still works. Hiding documentation is not authentication; protect the API separately for deployment.
-
-With `openapi: true`, local and compiled servers expose both schema formats. Local startup prints their URLs.
-
-## Server properties
-
-See the [server settings reference](/harnest/reference/server-configuration) for all properties and defaults. Configure only the values your deployment needs; omitted settings retain their defaults.
-
-## Environment references
-
-Use exact `${NAME}` values when a setting comes from the server's startup environment:
-
-```yaml config.yaml
-server:
-  live: ${LIVE_ENABLED}
   http:
-    port: ${PORT}
-  playground:
-    enabled: ${PLAYGROUND_ENABLED}
+    host: 0.0.0.0
+    port: 8080
+    allowRemote: true
+    requestTimeoutSeconds: 600
+    maxConcurrentRequests: 50
+  limits:
+    maxRequestBytes: 10485760
 ```
-
-Compilation preserves these references. The standalone launcher resolves and type-checks them at startup. Partial interpolation and missing, empty, or invalid values fail. Boolean environment values must be `true` or `false`.
-
-## Concurrency and throughput
-
-`server.http.maxConcurrentRequests` limits concurrent in-flight requests in each server process. It counts requests in progress, not open connections, so idle keep-alive connections do not use slots. The limit applies to Harnest's routes and ADK's native routes alike. Requests over the limit receive HTTP `503 Service Unavailable`.
-
-With `harnest serve`, Playground page and file loads (`GET /` and `/_harnest/*`) do not count toward the limit. Playground actions, such as evaluation runs, still count.
-
-This is an admission limit, not a requests-per-second rate limit or a throughput promise. Tune concurrency against model quotas and downstream capacity; raising it can worsen saturation.
-
-Choose the value from load tests that use representative agents and production dependencies. Scale replicas separately through your deployment platform.
-
-## Configuration boundary
-
-| Put in `config.yaml` → `server` | Configure elsewhere |
-|---|---|
-| Bind address | Authentication |
-| Timeout and concurrency | TLS |
-| Request-size limits | Secrets |
-| Playground toggle | Durable storage |
-| Local operator settings | Replicas and network policy |
-
-Use [`harnest-deployment.yaml`](/harnest/runtime/serving/provisioning) for infrastructure limits and replicas.
 
 <Warning>
-  `allowRemote: true` only permits the bind. It does not add authentication, TLS, or network policy.
+  `allowRemote: true` exposes the network listener; it does not add authentication. Always configure [authentication](/harnest/runtime/authentication-and-credentials) and HTTPS before accepting external traffic.
 </Warning>
 
-Explicit serve flags temporarily override server settings.
+---
 
-## Separate server configuration
+## Server settings
 
-An authored `server.yaml` can supply server settings. It is mutually exclusive with the root `server:` section in `config.yaml`. In `server.yaml`, `live` defaults to `true`.
+All `server:` properties accepted in `config.yaml` and `server.yaml`, including [WebSocket `/live`](/harnest/runtime/serving/neutral-api#keep-one-connection-open) and [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals) enforcement:
 
-## Compiled artifacts
+```yaml title="config.yaml — all server: settings" expandable
+server:
+  live: false                      # optional (default: false)       — enable bidirectional WebSocket endpoint at /live
+  agui: false                      # optional (default: false)       — enable POST /agui transport
+  a2a: false                       # optional (default: false)       — enable A2A Agent Card and RPC/HTTP+JSON routes
+  openapi: false                   # optional (default: false)       — enable /docs, /redoc, /openapi.json, and /openapi.yaml
+  agentPrincipal: optional         # optional (default: "optional")  — set "required" to reject requests missing an Agent Runtime Principal
+  protectedStatePrefixes:          # optional — reject client session-state reads/writes matching these prefixes
+    - auth_
+    - secret_
+  playground:
+    enabled: true                  # optional (default: true in dev) — serve the local Playground UI
+  http:
+    host: 127.0.0.1                # optional (default: "127.0.0.1") — TCP bind host (requires allowRemote: true for non-loopback)
+    port: 1907                     # optional (default: 1907)        — listening port (override at runtime with --port)
+    allowRemote: false             # optional (default: false)       — explicit opt-in required alongside non-loopback host
+    requestTimeoutSeconds: 300     # optional (default: 300)         — maximum duration in seconds for one request
+    maxConcurrentRequests: 8       # optional (default: 8)           — concurrent request cap per replica; excess requests receive 503
+  limits:
+    maxRequestBytes: 1048576       # optional (default: 1048576)     — max accepted request body in integer bytes (e.g. 10485760 for 10 MiB)
+  tls:
+    certFile: /etc/certs/tls.crt   # optional — PEM server certificate path (must be paired with keyFile)
+    keyFile: /etc/certs/tls.key    # optional — PEM server private key path (must be paired with certFile)
+    caCerts: /etc/certs/ca.pem     # optional — PEM CA bundle for client certificate verification
+    clientAuth: none               # optional (default: "none")      — none, optional, or required (requires caCerts)
+```
 
-Compilation writes `server.yaml` beside the launcher. Operators can replace it and restart, or edit project configuration and recompile.
+---
 
-Python applications that directly embed `create_fastapi_app` or `create_neutral_app` can pass `live_enabled=False` to disable WebSockets. `live_enabled` defaults to `True` in these embedding APIs; the standalone launcher passes its resolved server setting.
-Pass `agent_principal_required=True` to apply the same [invocation grant policy](/harnest/reference/server-configuration) when embedding the server directly.
+## Configure in code
+
+To configure runtime server settings in code — including code-only options such as `feedback`, `onlineEval`, and `cors` — register them in `lifecycle/`:
+
+<CodeGroup dropdown>
+
+```go lifecycle/server.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init configures production HTTP surfaces, limits, and feedback endpoints.
+func init() {
+	harnest.Lifecycle.ServerConfig(harnest.ServerConfig{
+		A2A:                   true,
+		AGUI:                  true,
+		Live:                  true,
+		OpenAPI:               true,
+		Host:                  "0.0.0.0",
+		Port:                  1907,
+		AllowRemote:           true,
+		MaxRequestBytes:       10 << 20,
+		MaxConcurrentRequests: 50,
+		RequestTimeoutSeconds: 600,
+		AgentPrincipal:        "required",
+		Feedback:              true,
+	})
+}
+```
+
+```python lifecycle/server.py icon="python"
+from harnest.sdk import configure_app
+
+configure_app(runtime={
+    "server": {
+        "a2a": True,
+        "agui": True,
+        "live": True,
+        "openapi": True,
+        "host": "0.0.0.0",
+        "port": 1907,
+        "allowRemote": True,
+        "maxRequestBytes": 10 * 1024 * 1024,
+        "maxConcurrentRequests": 50,
+        "requestTimeoutSeconds": 600,
+        "agentPrincipal": "required",
+        "feedback": True,
+    },
+})
+```
+
+```ts lifecycle/server.ts icon="js"
+import { configureApp } from "@harnest/sdk";
+
+configureApp({
+  runtime: {
+    server: {
+      a2a: true,
+      agui: true,
+      live: true,
+      openapi: true,
+      host: "0.0.0.0",
+      port: 1907,
+      allowRemote: true,
+      maxRequestBytes: 10 * 1024 * 1024,
+      maxConcurrentRequests: 50,
+      requestTimeoutSeconds: 600,
+      agentPrincipal: "required",
+      feedback: true,
+    },
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Enable WebSockets, AG-UI, and OpenAPI
+
+- Set `live: true` to serve `/live` WebSockets on the same port (`wss://` behind HTTPS).
+- Set `agui: true` to expose `POST /agui` (disabled by default).
+- Set `openapi: true` to expose `/docs`, `/redoc`, `/openapi.json`, and `/openapi.yaml` (disabled by default).
+
+---
+
+## TLS and CORS
+
+Configure CORS in code using `ServerConfig.CORS` in Go or `runtime.server.cors` in Python (`configure_app`) and TypeScript (`configureApp`). Configure TLS either in code (`ServerConfig.TLS` / `runtime.server.tls`) or in `config.yaml`:
+
+```yaml config.yaml
+server:
+  tls:
+    certFile: /etc/certs/tls.crt
+    keyFile: /etc/certs/tls.key
+    caCerts: /etc/certs/ca.pem
+    clientAuth: required
+```
+
+`certFile` and `keyFile` must be supplied together, and `clientAuth: required` also requires `caCerts`.
+
+---
+
+## Parent-exit watchdog
+
+When embedding a compiled binary as a child process, pass launcher flags before `serve` or `run` (or set `HARNEST_WATCH_STDIN=1`):
+
+```bash
+./dist/agent --server-config ./server.yaml --watch-stdin serve
+```
+
+Closing stdin shuts the agent down cleanly so it never becomes an orphaned background process.
+
+---
+
+## Compiled server overrides
+
+Pass `--server-config ./server.yaml` before `serve` to override `http` (`host`, `port`, `allowRemote`, `requestTimeoutSeconds`, `maxConcurrentRequests`), `limits.maxRequestBytes`, `tls`, and `protectedStatePrefixes` on a compiled executable without rebuilding. Both `config.yaml` and `server.yaml` support `${VAR}` environment variable expansion (for example, `port: ${PORT}`) alongside concrete YAML values, and you can also override individual bind settings with CLI flags such as `--host`, `--port`, and `--allow-remote`. Enable protocol surfaces (`a2a`, `agui`, `live`, `openapi`) in `config.yaml` or code before compiling so they are linked into the binary.
+
+See the [server configuration reference](/harnest/reference/server-configuration), [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), [Node SDK reference](/harnest/reference/api/node-sdk), and [CLI reference](/harnest/reference/api/cli) for all fields and serve flags.

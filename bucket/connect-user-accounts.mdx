@@ -1,34 +1,31 @@
 ---
-title: "Connect a user's account"
-description: "Run OAuth once, per end user, and let Fused keep the tokens working."
+title: "Connect user accounts"
+sidebarTitle: "Connect user accounts"
+description: "Run OAuth or OIDC consent per end user, let Engine coordinate refresh automatically, and bind runtime calls safely."
 ---
 
-When your product acts on behalf of individual users, each one needs their own provider connection. Fused owns the consent round trip, encrypted token storage, and refresh. Tokens are never returned to your application.
+When a backend or AI agent acts on behalf of individual end users, each user owns their own provider OAuth/OIDC grant inside a Fused Bucket. Engine handles the browser consent round trip, encrypted token storage, and background token refresh—provider access and refresh tokens never enter your application code or agent context.
 
-There are two separate things here, easy to conflate:
+Keep two concepts distinct:
 
-- **The app credentials** — the provider's `client_id` and `client_secret`. Your own pair lives in your bucket; a Fused Managed App's client secret stays on the broker.
-- **A user connection** — one person's grant against that registration. Many per registration.
+- **Application credentials** (`client_id`, `client_secret`) — stored once in your Bucket via `fused-cli connect` (or operated by Fused for a [Managed service](/workspace/use-managed-service)).
+- **User connections** — one encrypted provider grant per `(bucket, service, auth_name, end_user_ref)`.
 
-## Choose a provider application
+## 1. Store OAuth/OIDC application credentials
 
-Use a [Managed service](/workspace/use-managed-service) where Fused offers the exact service and auth scheme, or register your own provider app using the steps below. Both choices store user connections in your Fused deployment and use its existing refresh coordination. Managed auth still requires user consent; it does not expose Fused's application secret to your bucket.
+Register your application with the provider and configure its redirect URI to:
 
-For managed CLI consent, pass `--auth-ref '${fused.bucket.auth.<service>.<auth-name>}'`. SDK and MCP connections use the reference from their applied app config. The [Managed service guide](/workspace/use-managed-service#connect-a-user) covers enrollment, callback requirements, and the complete command.
-
-## Store the OAuth app credentials
-
-Register your app with the provider, then store its complete client pair through `connect`. This saves the application credentials immediately; end-user consent is a separate `service connect` step.
-
-```bash
-fused-cli connect jira --bucket prod-credentials
+```text
+<engine.public_url>/workspace/connect/callback
 ```
 
-Choose the OAuth or OIDC method from the picker. Configured methods have a checkmark and an **edit** label, so you can select an existing pair to replace it. Secret fields are masked, and existing values are never displayed or prefilled. See [credential setup and editing](/bucket/store-credentials#set-up-or-edit-provider-credentials) for all picker statuses.
-
-For automation, provide both fields in one quoted, comma-separated argument:
+Store the atomic `client_id` and `client_secret` pair in the target Bucket:
 
 ```bash
+# Interactive setup
+fused-cli connect jira --bucket prod-credentials
+
+# Non-interactive automation
 fused-cli connect jira "client_id=$CLIENT_ID, client_secret=$CLIENT_SECRET" \
   --bucket prod-credentials \
   --type oauth \
@@ -36,80 +33,11 @@ fused-cli connect jira "client_id=$CLIENT_ID, client_secret=$CLIENT_SECRET" \
   --no-input
 ```
 
-Use `--type oidc` for an OIDC scheme. The argument must contain exactly `client_id` and `client_secret`; blank, partial, or extra fields, including `redirect_uri`, are invalid. The shell expands environment variables before the CLI receives the values. Use interactive entry for values containing literal commas.
+Use `--type oidc` for OIDC schemes. Both fields are required atomically; existing OAuth pairs can never be read back in plaintext.
 
-<Note>
-  Configure the provider with `<engine.public_url>/workspace/connect/callback`. Fused derives this callback from its validated canonical public URL and pins it to the consent session. You do not send it as credential input.
-</Note>
+## 2. Connect an end user
 
-`--bucket` defaults to `default`. `--type` and `--auth-name` narrow the available methods; without them, interactive mode lets you choose. Non-interactive mode needs an unambiguous selection. The [connect flags reference](/bucket/store-credentials#connect-flags) also covers expiry and JSON output.
-
-The pair is atomic. Supply both values when creating or rotating it. OAuth credentials cannot be read back. Use `fused-cli bucket secret list prod-credentials` to inspect metadata, or `fused-cli bucket services prod-credentials` to see application-credential counts by service.
-
-## Reuse an OAuth app for another service
-
-Compatible services can share one client pair without copying it. Store the
-pair under the source service, then reference that complete credential family
-from the target service in the SDK or MCP app configuration. Provider
-credentials and references never belong in `.fused/workspace.yaml`:
-
-```yaml
-apiVersion: fused/v1
-kind: sdk
-name: sheets-reader
-version: 1.0.0
-language: typescript
-bucket: default
-services:
-  google-sheets:
-    version: v4
-    operations:
-      - spreadsheets.get
-    auth:
-      type: oauth
-      name: oauth2
-      ref: "${bucket.auth.gmail.oauth2}"
-    connect:
-      scopes:
-        - https://www.googleapis.com/auth/spreadsheets.readonly
-```
-
-For a generated SDK runtime, pin the reference by planning and applying the app
-configuration:
-
-```bash
-fused-cli app plan -f .fused/sdks/sheets-reader.yaml
-fused-cli app apply -f .fused/sdks/sheets-reader.yaml
-```
-
-For a standalone CLI connection, pass the same reference explicitly. The
-command does not load an SDK or MCP app and cannot infer the mapping from app
-identity:
-
-```bash
-fused-cli service connect google-sheets \
-  --bucket default \
-  --user-ref user_123 \
-  --type oauth \
-  --auth-name oauth2 \
-  --auth-ref '${bucket.auth.gmail.oauth2}'
-```
-
-The reference always uses the app's selected bucket. `gmail.oauth2` selects
-the source service and its exact auth scheme. The destination declares its own
-exact scheme, and Fused verifies that both credential families are
-compatible. The source service must be workspace-enabled and hold credentials
-directly, but it does not need to appear in the app's `services` selection.
-References cannot chain through another reference.
-
-Consent, callback exchange, managed refresh, SDK readiness, and MCP readiness
-all resolve the same reference. Rotating the source pair therefore reaches the
-target without copying credentials or applying the workspace again. Publish a
-new immutable app version when its reference changes. Each
-service still stores its connected users' access, refresh, and ID tokens
-separately from the shared app credentials.
-
-## Connect a user
+Initiate browser consent for a stable `end_user_ref` (use the same stable identifier your IdP puts in `sub` or your backend uses for that user):
 
 ```bash
 fused-cli service connect jira \
@@ -119,39 +47,35 @@ fused-cli service connect jira \
   --scope write:jira-work
 ```
 
-Omit `--scope` to request the service's declared scope catalogue. OIDC subsets must include `openid`.
+| Flag | Purpose |
+|---|---|
+| `--bucket` | Bucket holding the OAuth app credentials (or target bucket for managed auth) |
+| `--user-ref` | Stable end-user reference |
+| `--scope` | Requested provider scope (repeatable; omit to use the service's declared scopes) |
+| `--auth-ref` | Reuse a compatible local source app (`'${bucket.auth.gmail.oauth2}'`) or select a [Managed service](/workspace/use-managed-service) (`'${fused.bucket.auth.slack.oauth2}'`) |
+| `--resource-input` | Provider tenant input as `key=value` (repeatable) |
 
-### `service connect` flags
+On single `POST /mcp`, clients that advertise MCP URL elicitation can also prompt users inline when a call encounters `connection_required` or `reconnect_required`. See [Handle provider OAuth on `/mcp`](/mcp/use-the-server/provider-oauth).
 
-| Flag | What it does | Example |
-|---|---|---|
-| `--bucket` | Bucket holding or referencing the app credentials (required) | `fused-cli service connect jira --bucket prod --user-ref user_123` |
-| `--user-ref` | Stable end-user reference (required) | `fused-cli service connect jira --bucket prod --user-ref user_123` |
-| `--scope` | Requests one scope; repeatable | `fused-cli service connect jira --bucket prod --user-ref user_123 --scope read:jira-work` |
-| `--auth-ref` | Selects a local source registration or a Fused Managed App | `fused-cli service connect slack --bucket prod --user-ref user_123 --type oauth --auth-name oauth2 --auth-ref '${fused.bucket.auth.slack.oauth2}'` |
-| `--resource-input` | Tenant input as `key=value`; repeatable | `fused-cli service connect jira --bucket prod --user-ref user_123 --resource-input site=acme` |
+## 3. Route runtime calls to the right connected user
 
-The command has no SDK or MCP identity selector. Generated runtimes use the
-`auth.ref` in their immutable app configuration; standalone initialization
-resolves reuse only from the explicit `--auth-ref` shown above and sends no app
-ID. Only a generated SDK attaches its embedded immutable app ID as provenance;
-the connected-user grant remains owned by the bucket.
+In Fused v1, there are three ways to bind a runtime call to a connected user—ordered from strongest cryptographic guarantee to flexible dynamic selection:
 
-That `--user-ref` is the same value your application later sends as `endUserRef`, or an agent sends as `X-Fused-End-User-Ref`. Keep it stable.
+1. **Cryptographically verified `actor_token` (recommended for production & agents):** Configure `actorMode: "required"` (or `"optional"`) plus `actorProvider` on your [Execution Grant's OIDC trust binding](/app/issue-tokens). When your backend exchanges its workload JWT + the end user's OIDC `actor_token` at `POST /v1/tokens/exchange` (or `fused.auth.mint({ actorToken })`), Engine verifies the end user's JWT signature, derives `end_user_ref` from the verified `actorClaimKey` (default `sub`), and locks the minted runtime JWT strictly to that user's connection.
+2. **Fixed binding on a depth-1 substitute token:** An orchestrator with a delegable root token calls `fused.tokens.createSubstitute({ bindings: [{ service: "jira", authName: "JiraOAuth", endUserRef: "user_123" }], ... })` to hand a short-lived agent token locked to one user.
+3. **Per-call `selector` (dynamic mode):** When an Execution Grant uses `bindingMode: "dynamic"` and `actorMode: "none" | "optional"`, Runtime SDK and Fused App callers pass `selector: { endUserRef: "user_123", authName: "JiraOAuth" }` per call.
 
-## Refresh happens without you
+## Automatic background refresh
 
-Nobody refreshes a token through the CLI or the SDK. Fused refreshes eligible connections at startup and hourly, scheduling from whichever expires first.
-
-An expired access token is not a reconnect — Fused can rotate it while the refresh token is still good. A connection becomes `reconnect_required` only when refresh material is missing, expired, revoked, or rejected. Then you run the same connect flow again for that bucket, service, auth name, and user reference.
+Applications never refresh provider tokens manually. Engine refreshes eligible connections at startup and on a rolling schedule ahead of expiry. A connection only transitions to `reconnect_required` when refresh material is missing, expired, revoked, or rejected by the provider—at which point the user re-runs consent.
 
 <Warning>
-  Never treat an unexpected provider 401 or 403 as permission to replay a mutation.
+  Never treat a provider `401` or `403` as permission to blindly replay a mutating operation. Inspect the structured error code and handle `reconnect_required` explicitly.
 </Warning>
 
-## One user, several tenants
+## Multi-tenant resources per user
 
-A single OAuth token can front several provider sites, shops, or accounts. Fused discovers them and picks a default when there is exactly one.
+A single OAuth connection (such as Atlassian Cloud or Shopify) can grant access to multiple sites or accounts. Engine discovers resources automatically and picks the default when exactly one exists:
 
 ```bash
 fused-cli workspace connection resources list <connection-id> --json
@@ -159,19 +83,16 @@ fused-cli workspace connection resources set-default <connection-id> <resource-i
 fused-cli workspace connection resources rediscover <connection-id>
 ```
 
-With several resources and no default, a call must pass an explicit `X-Fused-Resource-ID` or `resourceId`, or it fails with a structured ambiguity error. `rediscover` drops resources the provider no longer returns; if the default disappears, selection falls back to the ordinary rules rather than routing to a stale tenant.
+When multiple resources exist and no default is set, callers must pass `selector.resourceId` (or pin `resourceId` on a fixed token binding), or Engine fails closed with an ambiguity error.
 
-## Who has connected
+## Inspect connected users
 
 ```bash
 fused-cli bucket connections prod-credentials --service jira
 fused-cli bucket connections prod-credentials --service jira,github@v3
-fused-cli bucket connections prod-credentials --service jira --service github@v3
 fused-cli bucket connections prod-credentials --user user_123
 ```
 
-`--service` accepts comma-separated values or repeated flags. Use `<service>@<version>` to match only one immutable service version; a service without a version matches all of its versions. The resulting union is paginated by Fused. This lists every matching end user who has connected through the bucket, and whether their token is healthy. Do not confuse it with `workspace connection resources`, which is about one already-connected user's reachable tenants.
-
-<Card title="Share the bucket" icon="users" href="/bucket/share-a-bucket">
-  Let other teams select this bucket without handing them its contents.
+<Card title="Share a bucket safely" icon="users" href="/bucket/share-a-bucket">
+  Let teams bind Execution Grants to your bucket without granting access to view or edit its secrets.
 </Card>

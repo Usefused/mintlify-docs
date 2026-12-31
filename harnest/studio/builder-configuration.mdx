@@ -1,53 +1,89 @@
 ---
-title: "Configure the builder"
-description: "Choose the Studio builder model, endpoint, credentials, certificate trust, and budgets."
+title: "Choose the assistant's model"
+sidebarTitle: "Choose the assistant's model"
+description: "Configure the coding model that Studio uses in Build agent, including OpenAI, Anthropic, Gemini, Ollama, and company gateways."
 ---
 
-Studio's builder model creates and edits agent source. Its settings are independent of the model configured inside each agent you build.
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-## Choose a model and endpoint
+Studio uses two separate models: your agent's own runtime model (configured in `config.yaml` or code) and the coding model powering **Build agent** to propose source changes. Configure a strong coding model here for **Build agent**, even if the agent you are building runs on a smaller model.
 
-Set builder defaults in the environment before launching Studio:
+---
 
-```bash
-export HARNEST_BUILDER_MODEL=openai/your-model
-export HARNEST_BUILDER_API_BASE=https://ai.company.example/v1
-harnest studio --workspace /path/to/agents
-```
+## Set it before you start Studio
 
-Use a provider/model identifier supported by your model service. Set the service's base URL when using a company gateway or custom endpoint. Supply credentials through the launch environment, using the provider's credential variable or `HARNEST_BUILDER_API_KEY`. Provider credentials remain server-side.
-
-| Environment variable | Purpose |
-| --- | --- |
-| `HARNEST_BUILDER_MODEL` | Default builder model, with provider prefix |
-| `HARNEST_BUILDER_API_BASE` | Model service base URL |
-| `HARNEST_BUILDER_API_KEY` | Builder-specific API key |
-| `HARNEST_BUILDER_CA_BUNDLE` | Path to a PEM file containing trusted CA certificates |
-| `HARNEST_BUILDER_TIMEOUT_SECONDS` | Per-call timeout in seconds |
-| `HARNEST_BUILDER_MAX_TOKENS` | Maximum output tokens per call |
-
-Restart Studio after changing its launch environment.
-
-## Trust a company certificate authority
-
-Set `HARNEST_BUILDER_CA_BUNDLE` to your organization's PEM CA bundle when the model service uses a private certificate authority. Certificate and hostname verification remain enabled. This configures server trust; it does not configure an mTLS client certificate or private key.
-
-## Set request budgets
-
-Click **Configure** in **Build agent** to choose a model timeout of 1–1800 seconds and a maximum output budget of 1–131072 tokens. Defaults are 120 seconds and 12000 tokens. These settings apply to subsequent requests; your provider can impose a lower output limit. The timeout applies to each provider call, and a proposal may involve multiple calls or source-reading rounds.
-
-Set host defaults before starting Studio:
+Export `HARNEST_BUILDER_MODEL` with a provider prefix and your API key before launching Studio:
 
 ```bash
-export HARNEST_BUILDER_TIMEOUT_SECONDS=240
-export HARNEST_BUILDER_MAX_TOKENS=16000
+export HARNEST_BUILDER_MODEL=openai/gpt-5
+export HARNEST_BUILDER_API_KEY=your-key
 harnest studio
 ```
 
-Saved browser choices override these defaults. Studio restarts its builder when the model or budgets change.
+If `HARNEST_BUILDER_MODEL` is unset and no trusted Pack configures a builder model, Studio falls back to `OPENAI_MODEL` (along with `OPENAI_API_KEY` and `OPENAI_BASE_URL`). Your API key stays inside the local Go Studio server and is never sent to the browser. Studio reads environment variables at startup—restart Studio after changing them.
 
-## Supply defaults through a company pack
+<ExpandableTable title="Builder environment variables" preview={3}>
 
-Your [pack's Studio section](/harnest/studio/packs#configure-the-studio-builder-for-your-team) can supply some or all builder settings, including the model, base URL, API-key environment variable name, bundled CA certificates, and budgets. Teams receive these defaults when they launch Studio with your pack, for example `acme studio`.
+| Variable | What it does | Default |
+| --- | --- | --- |
+| `HARNEST_BUILDER_MODEL` | Assistant model as `provider/model` | None (falls back to Pack `builder.model`, then `OPENAI_MODEL`) |
+| `HARNEST_BUILDER_API_KEY` | Explicit API key (overrides provider variables and Pack `api_key_env`) | None |
+| `HARNEST_BUILDER_API_BASE` | Custom HTTP/HTTPS model endpoint (no credentials, query string, or fragment) | Provider default |
+| `HARNEST_BUILDER_CA_BUNDLE` | Path to a PEM certificate file for company CAs (no private keys) | None |
+| `HARNEST_BUILDER_TIMEOUT_SECONDS` | Per-model-call timeout in seconds (`1`–`1800`) | `120` |
+| `HARNEST_BUILDER_MAX_TOKENS` | Maximum output tokens per model call (`1`–`131072`) | `12000` |
 
-Local environment settings override pack defaults. Model and budget choices saved in Studio override launch defaults for subsequent requests. Keep actual credentials on each device or in your organization's credential system.
+</ExpandableTable>
+
+---
+
+## Supported providers
+
+Prefix `HARNEST_BUILDER_MODEL` with one of the supported providers below:
+
+| Prefix | Provider API | Standard API key variable (if `HARNEST_BUILDER_API_KEY` is unset) | Default endpoint |
+| --- | --- | --- | --- |
+| `openai/<model>` | OpenAI Chat Completions | `OPENAI_API_KEY` | `https://api.openai.com/v1` (or `OPENAI_BASE_URL`) |
+| `anthropic/<model>` | Anthropic Messages | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` |
+| `gemini/<model>` | Gemini API | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `https://generativelanguage.googleapis.com` |
+| `ollama/<model>` | Local Ollama (OpenAI-compatible) | None required | `http://127.0.0.1:11434/v1` |
+
+Explicit prefixes (`openai/`, `anthropic/`, `gemini/`, `ollama/`) always select that provider's protocol, even when `HARNEST_BUILDER_API_BASE` or a trusted Pack's `builder.api_base` is set. If you omit the provider prefix and neither custom base URL is set, Studio routes `claude-*` models to Anthropic, `gemini-*` models to Gemini, and all other model names to OpenAI. When `HARNEST_BUILDER_API_BASE` or a trusted Pack's `builder.api_base` is set with an unprefixed model name, Studio uses the OpenAI Chat Completions protocol against that endpoint.
+
+---
+
+## Use a company gateway
+
+Point `HARNEST_BUILDER_API_BASE` at your internal OpenAI-compatible gateway, and prefix the model name with `openai/`:
+
+```bash
+export HARNEST_BUILDER_MODEL=openai/company-coding-model
+export HARNEST_BUILDER_API_BASE=https://ai.acme.example/v1
+export HARNEST_BUILDER_API_KEY=your-gateway-key
+export HARNEST_BUILDER_CA_BUNDLE=/etc/ssl/acme-ca.pem
+harnest studio
+```
+
+If your gateway does not require an API key, omit `HARNEST_BUILDER_API_KEY`. Set `HARNEST_BUILDER_CA_BUNDLE` only when the gateway presents a certificate signed by an internal CA that your system does not already trust. The file must contain PEM certificates only (never a private key or client certificate), and TLS certificate verification remains enabled.
+
+---
+
+## Adjust timeouts and token budgets in Studio
+
+Click **Configure** below the **MODEL** input in **Build agent** to open **Connect your model**:
+
+- **Model timeout (seconds)**: `1`–`1800` seconds per provider call (one proposal can take several calls when reading files or correcting syntax).
+- **Maximum output tokens**: `1`–`131072` tokens per call (subject to your provider's own ceiling).
+
+Click **Save** to store these limits in your browser. Settings resolve in this order:
+
+1. Browser **MODEL** input and **Configure** limits
+2. `HARNEST_BUILDER_*` environment variables
+3. Trusted Pack `builder` defaults in `studio/studio.yaml`
+4. Standard provider environment variables (`OPENAI_MODEL`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`)
+
+---
+
+## Set defaults for a whole team
+
+Put shared settings under `builder` in your Pack agent's `studio/studio.yaml` so engineers do not have to copy endpoints or CA bundles by hand. Use `api_key_env` to name the environment variable each engineer sets locally—never put an API key in `studio.yaml`. See [set up the assistant for your team](/harnest/studio/packs#set-up-the-assistant).

@@ -1,48 +1,217 @@
 ---
-icon: "arrows-rotate"
-title: "Share state and context"
-description: "Send session-state patches and application context, and receive authored agent state through AG-UI."
+title: "Share data with the page"
+sidebarTitle: "Share data with the page"
+description: "Tell the agent what the user is looking at, and show data that the agent changes."
 ---
 
-Use `state` for session data that your agent and UI share. Use [`context`](/harnest/reference/api/context), `tools`, and `forwardedProps` for application data that your agent's context providers can read.
+Pass live page context (such as the open order ID) to your agent with each AG-UI run using `context`, or synchronize conversation-scoped data in both directions using `state`. That way users can type "where is it?" without repeating what is already on their screen.
 
-## Send application data
+---
 
-Include these fields alongside the new user turn:
+## Tell the agent what is on the screen
 
-```json
-{
-  "threadId": "demo-thread",
-  "runId": "demo-run-2",
-  "messages": [
-    {"id": "user-2", "role": "user", "content": "Help me review this draft."}
+Send screen context from the browser with each AG-UI run:
+
+```js In the browser
+await agent.runAgent({
+  context: [
+    { description: 'Current page', value: 'Order A-100' },
   ],
-  "state": {"selectedDraft": "draft-42"},
-  "context": [
-    {"description": "Current page", "value": "Draft editor"}
-  ],
-  "tools": [],
-  "forwardedProps": {"view": "review"}
-}
+  forwardedProps: { language: 'fr' },
+});
 ```
 
-| Field | Harnest behavior |
-| --- | --- |
-| `state` | Apply a shallow session-state patch when starting a new turn. Omitted keys remain unchanged. |
-| `context` | Expose an array of objects with string `description` and `value` fields under invocation metadata `agui.context`. |
-| `tools` | Expose frontend tool descriptions under `agui.tools`. Each entry requires a non-empty `name` and a `parameters` object. |
-| `forwardedProps` | Expose client-supplied application properties under `agui.forwardedProps`. |
+Read `agui.context` inside a tool on the server:
 
-Harnest makes context available to your context providers; it does not automatically inject it into model instructions. Tool descriptions advertise frontend capabilities but do not register executable tools. Declare browser capabilities in your agent with [`@client_tool`](/harnest/build/agent-tools/client-tools).
+<CodeGroup dropdown>
 
-## Receive agent state
+```go tools/current_page.go icon="golang"
+// Package tools reads the active AG-UI page context from invocation metadata.
+package tools
 
-Harnest streams authored portable graph state from both ADK and LangGraph. ADK's native bookkeeping is excluded. Your UI can use the outgoing state to update counters, selected records, or the outcome of an interaction.
+import "github.com/usefused/harnest/sdk/go/harnest"
 
-Treat incoming state as a shallow patch: sending a value for a key replaces that key's value, rather than recursively merging a nested object. Keep the current message history and state when [resuming an interaction](/harnest/runtime/ag-ui/interactions) so the snapshots retain the UI's conversation.
+// CurrentPage returns the page description sent by the browser in AG-UI context.
+var CurrentPage = harnest.NewTool(func(ctx *harnest.Ctx, _ struct{}) (any, error) {
+	agui, _ := ctx.Metadata()["agui"].(map[string]any)
+	items, _ := agui["context"].([]any)
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		// Skip malformed context entries without failing the turn.
+		if !ok {
+			continue
+		}
+		// Return the value attached to the "Current page" descriptor.
+		if item["description"] == "Current page" {
+			if value, ok := item["value"].(string); ok {
+				return value, nil
+			}
+		}
+	}
+	return "unknown", nil
+}).WithDescription("Say which page the user is looking at.")
+```
 
-## Keep authority on the server
+```python tools/current_page.py icon="python"
+from harnest.sdk import UnitContext, tool
 
-Client context, state, and tool advertisements are untrusted application data. They do not change the authenticated user or authorize an action. Validate access to any resource named by the client in your server-side logic.
 
-State keys starting with `_`, `app:`, `user:`, or `temp:` are reserved and rejected on input.
+@tool(description="Say which page the user is looking at.")
+async def current_page(ctx: UnitContext) -> str:
+    """Return the active page value supplied in AG-UI context metadata."""
+    agui = ctx.metadata.get("agui") or {}
+    for item in agui.get("context") or []:
+        # Match the browser's Current page descriptor entry.
+        if item.get("description") == "Current page":
+            return item.get("value", "unknown")
+    return "unknown"
+```
+
+```ts tools/current_page.ts icon="js"
+import { tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Say which page the user is looking at.",
+  /** Return the active page value supplied in AG-UI context metadata. */
+  async run(ctx) {
+    const agui = (ctx.metadata.agui ?? {}) as {
+      context?: Array<{ description: string; value: string }>;
+    };
+    const match = agui.context?.find((item) => item.description === "Current page");
+    return match?.value ?? "unknown";
+  },
+});
+```
+
+</CodeGroup>
+
+Harnest places these client fields under `ctx.metadata.agui` instead of injecting them into the prompt automatically, so the model sees them only when your tool or a [model hook](/harnest/runtime/lifecycle/invocation-hooks) reads them:
+
+```js title="AG-UI run input fields -> ctx.metadata.agui" expandable
+await agent.runAgent({
+  context: [{ description: 'Current page', value: 'Order A-100' }], // read at ctx.metadata.agui.context (not kept between runs)
+  forwardedProps: { language: 'fr' },                               // read at ctx.metadata.agui.forwardedProps (arbitrary JSON object)
+  tools: [],                                                        // read at ctx.metadata.agui.tools (informational only; declare callable tools in your agent)
+});
+```
+
+---
+
+## Share state
+
+Set `agent.state` in the browser to send state updates with the next run. Only top-level keys you send are updated; nested objects replace the previous object for that key:
+
+```js In the browser
+agent.state = { selectedDraft: 'draft-42' };
+```
+
+In the other direction, update public session state inside a tool (or via `StateDelta` in lifecycle hooks) to emit `STATE_DELTA` / `STATE_SNAPSHOT` events back to the client. In CopilotKit, `useAgent()` reflects the update automatically:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang"
+// Update public session state streamed back to AG-UI clients as STATE_DELTA / STATE_SNAPSHOT:
+err := ctx.Session().Set("selectedDraft", "draft-42")
+// Or merge multiple top-level keys at once:
+err = ctx.Session().Update(map[string]any{"selectedDraft": "draft-42", "step": 2})
+```
+
+```python Python icon="python"
+# Update public session state streamed back to AG-UI clients as STATE_DELTA / STATE_SNAPSHOT:
+await ctx.state.set("selectedDraft", "draft-42")
+# Or merge multiple top-level keys at once:
+await ctx.state.update({"selectedDraft": "draft-42", "step": 2})
+```
+
+```ts TypeScript icon="js"
+// Update public session state streamed back to AG-UI clients as STATE_DELTA / STATE_SNAPSHOT:
+await ctx.state.set("selectedDraft", "draft-42");
+// Or merge multiple top-level keys at once:
+await ctx.state.update({ selectedDraft: "draft-42", step: 2 });
+```
+
+</CodeGroup>
+
+Keys starting with `_`, `app:`, `user:`, or `temp:` are reserved and rejected by Harnest. Choose `context` vs `state` based on whether the value should persist across turns:
+
+| | `context` | `state` |
+|---|---|---|
+| For | What is true right now, such as the open page | Data that belongs to the conversation, such as a draft or counter |
+| Direction | From the page to the agent | Both ways |
+| Kept between messages | No—send it with each run | Yes |
+
+---
+
+## Verify ownership of every value
+
+A user can edit anything sent from the browser. Treat `selectedDraft: "draft-42"` as a request, never proof of ownership, and always filter lookups by `ctx.Principal()` (Go) or `ctx.principal` (Python and TypeScript):
+
+<CodeGroup dropdown>
+
+```go tools/read_draft.go icon="golang"
+// Package tools reads a user-owned draft after verifying caller ownership.
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// ReadDraftInput identifies the draft requested by the caller.
+type ReadDraftInput struct {
+	DraftID string `json:"draft_id" desc:"Draft identifier."`
+}
+
+// ReadDraft fetches a draft only when it belongs to the authenticated principal.
+var ReadDraft = harnest.NewTool(func(ctx *harnest.Ctx, in ReadDraftInput) (any, error) {
+	var result struct {
+		Text string `json:"text"`
+	}
+	err := ctx.Storage("drafts").Call("find", map[string]any{
+		"draft_id": in.DraftID,
+		"owner":    ctx.Principal(),
+	}, &result)
+	// Surface storage failures instead of misreporting them as missing drafts.
+	if err != nil {
+		return nil, err
+	}
+	// Return a neutral message when the draft does not exist or belongs to another user.
+	if result.Text == "" {
+		return "There is no such draft.", nil
+	}
+	return result.Text, nil
+}).WithDescription("Read one of the user's drafts.")
+```
+
+```python tools/read_draft.py icon="python"
+from harnest.sdk import UnitContext, tool
+
+
+@tool(description="Read one of the user's drafts.")
+async def read_draft(ctx: UnitContext, draft_id: str) -> str:
+    """Fetch a draft scoped to the verified caller principal."""
+    result = await ctx.storage("drafts").find(
+        draft_id=draft_id,
+        owner=ctx.principal,
+    )
+    # Return a neutral message when the draft is absent or owned by another user.
+    return (result or {}).get("text") or "There is no such draft."
+```
+
+```ts tools/read_draft.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Read one of the user's drafts.",
+  input: {
+    draft_id: s.string().describe("Draft identifier."),
+  },
+  /** Fetch a draft scoped to the verified caller principal. */
+  async run(ctx, { draft_id }) {
+    const result = await ctx.storage("drafts").find<{ text?: string }>({
+      draft_id,
+      owner: ctx.principal,
+    });
+    return result?.text ?? "There is no such draft.";
+  },
+});
+```
+
+</CodeGroup>

@@ -1,89 +1,147 @@
 ---
-icon: "desktop"
-title: "Client-hosted tools"
-sidebarTitle: "Client-hosted"
-description: "Declare typed work that runs in a browser, desktop, or mobile client."
+title: "Run tools in the client"
+sidebarTitle: "Client tools"
+description: "Let the user's browser, desktop, or phone execute a tool on the client side."
 ---
 
-Use [`@client_tool`](/harnest/reference/api/agent#client_tool) for a capability executed by the connected client.
+Use a client tool when an action can only run in the user's browser, desktop app, or mobile device—such as opening a tab, reading local state, or accessing a camera. Harnest pauses the turn with a `client_tool` action, waits for your app to run the step and post back the result, and then resumes the agent.
 
-```python
-from harnest.agent import client_tool
+---
 
-@client_tool(permission="browser.open")
-def browser_open(url: str) -> dict[str, str]:
-    """Open a URL and return visible page data."""
-    ...
+## Declare a client tool
+
+Declare the tool in `tools/` using Go, Python, or TypeScript. For inline Go declarations inside `agent.go`, use `harnest.ClientTool[BrowserOpenInput](name, description).ClientToolTimeout(120)`.
+
+<CodeGroup dropdown>
+
+```go tools/browser_open.go icon="golang"
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// BrowserOpenInput specifies the URL that the client application should open.
+type BrowserOpenInput struct {
+	URL string `json:"url" desc:"Absolute HTTPS URL to open in the user's browser."`
+}
+
+// BrowserOpen opens a page in the user's browser and returns its title and visible text.
+var BrowserOpen = harnest.NewClientTool[BrowserOpenInput]().
+	ClientToolTimeout(120) // optional — wait timeout in seconds (default: 300)
 ```
 
-Harnest never executes the declaration body. It suspends the invocation and asks the client to run the tool.
+```python tools/browser_open.py icon="python"
+from harnest.sdk import tool
 
-## Client-tool properties
 
-| Property | Rule |
-|---|---|
-| Declaration | Typed stub under `tools/` |
-| Execution | Connected browser, desktop, or mobile host |
-| Output | Validated before the agent resumes |
-| Policy | Client owns local execution and sandboxing |
-| Runtime permission | `@client_tool(permission="browser.open")`; required when the tool must be available under an Agent Runtime Principal |
-| Runtime requirement | Active Harnest invocation; advanced targets own capability wiring |
-
-## Transport flow
-
-| Transport | Request | Resume |
-|---|---|---|
-| JSON | `requires_action` | `POST /client-tools/{requestId}` |
-| SSE | `client_tool` required action | `POST /client-tools/{requestId}` |
-| WebSocket | `client_tool.requested` | `client_tool.result` |
-
-The submitted result is identity-bound, one-time, and validated against the declared return type.
-
-With an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals), client tools need an explicit permission held by that principal. Harnest checks it before exposure and execution; the client must still authorize the local action.
-
-## Private client input
-
-Use [`@client_input`](/harnest/reference/api/agent#client_input) to collect a password, token, or other private client value for trusted application code. Harnest delivers the validated input to the handler and exposes only a separately declared response to the model.
-
-```python
-from pydantic import BaseModel
-from harnest.agent import client_input
-from my_app.accounts import connect_account
-
-class ConnectionInput(BaseModel):
-    token: str
-
-@client_input(
-    input_schema=ConnectionInput,
-    response={"status": "connected"},
-    permission="accounts.connect",
+@tool(
+    description="Open a page in the user's browser and return its title and visible text.",
+    client_tool=True,                # delegates execution to the connected client app
+    client_tool_timeout_seconds=120, # optional — wait timeout in seconds (default: 300)
 )
-async def connect(private: ConnectionInput, service: str) -> None:
-    """Connect the requested service using credentials supplied by the client."""
-    await connect_account(service, private.token)
+def browser_open(url: str) -> dict[str, str]:
+    """Schema stub for the client-executed browser_open tool."""
+    # Execution happens on the connected client; this stub satisfies tool registration.
+    return {}
 ```
 
-`connect_account` is your server-side integration. Its first parameter receives the private Pydantic value and is hidden from the model. Other parameters, such as `service`, are public arguments sent to the client.
+```ts tools/browser_open.ts icon="js"
+import { s, tool } from "@harnest/sdk";
 
-Private input is delivered once to an async server handler and is not staged into history, checkpoints, or telemetry. It cannot be used inside durable tools. See the [client_input contract](/harnest/reference/api/agent#private-client-input-contract) for handler, response, timeout, and failure rules.
+export default tool({
+  description: "Open a page in the user's browser and return its title and visible text.",
+  clientTool: true,              // delegates execution to the connected client app
+  clientToolTimeoutSeconds: 120, // optional — wait timeout in seconds (default: 300)
+  input: {
+    url: s.string("Absolute HTTPS URL to open in the user's browser."),
+  },
+});
+```
 
-Successful handlers return the authored `response` to the model; failures do not. Do not stack [`@tool`](/harnest/reference/api/agent#tool) or `@client_tool` on `@client_input`.
+</CodeGroup>
 
-Your handler and client remain responsible for their own logging, storage, and outbound calls. Keep private input out of prompts, public state, chat history, and telemetry. Delivery is process-local: it offers neither secure memory erasure nor restart recovery.
+For languages without a built-in SDK (Ruby, Rust, Java, etc.), include `"options": { "client_tool": true }` in the tool's `describe.units[]` entry — see the [Unit protocol reference](/harnest/reference/unit-protocol#unit-descriptors-describeunits). You can also invoke a client tool dynamically from inside any server tool via `ctx.RequestClientTool(...)` (Go), `await ctx.client_tool(...)` (Python), `await ctx.clientTool(...)` (TypeScript), or the `client_tool.request` Unit protocol callback.
 
-Private prompts use the same JSON, SSE, and WebSocket transport as client tools, with `privateInput: true` and `inputSchema` on the requested action. AG-UI uses an explicit [`private_input` interrupt](/harnest/runtime/ag-ui/interactions#private-client-input), rather than the automatic frontend tool-result loop.
+---
 
-## Combine with approval
+## Handle the action in your app
 
-`@client_tool` and [`@require_human_approval`](/harnest/reference/api/agent-approval#require_human_approval) can appear in either decorator order. Approval runs first. After approval, the host receives the client-tool request.
+When the agent pauses with `status: "requires_action"`, inspect `requiredAction`, run the tool locally, and post the output back to resume the turn:
 
-`@client_input` supports the same approval decorator ordering and runtime permission checks.
+<CodeGroup>
 
-<CardGroup cols={2}>
-  <Card title="Human approvals" icon="user-check" href="/harnest/build/agent-tools/human-approvals">
-    Bind approval to the exact user, session, invocation, action, and arguments.
-  </Card>
-  <Card title="Serving agents" icon="server" href="/harnest/runtime/serving/approvals-and-client-tools">
-    Implement approval and client-tool responses over each transport.
-  </Card>
-</CardGroup>
+```js Your app
+// Submit user input and resume any client-tool actions until the turn completes.
+async function ask(input, sessionId) {
+  let response = await post("/responses", { input, sessionId });
+
+  // Continue handling client actions until the agent returns a final reply.
+  while (response.status === "requires_action") {
+    const action = response.requiredAction;
+    const output = await runLocally(action);
+    response = await post(`/client-tools/${action.id}`, { output });
+  }
+  return response.outputText;
+}
+
+// Dispatch an allowlisted client action and reject unknown tool names.
+async function runLocally(action) {
+  // Only execute explicitly supported client tools.
+  if (action.name === "browser_open") {
+    const page = await openPage(action.arguments.url);
+    return { title: page.title, text: page.text };
+  }
+  throw new Error(`Unknown tool: ${action.name}`);
+}
+
+// Send a JSON POST request to the Harnest HTTP API.
+async function post(path, body) {
+  const reply = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  // Surface non-2xx API responses directly to the caller.
+  if (!reply.ok) throw new Error(await reply.text());
+  return reply.json();
+}
+```
+
+```json Response payload
+{
+  "id": "resp_a1b66c68",
+  "sessionId": "851eaf97",
+  "status": "requires_action",
+  "requiredAction": {
+    "type": "client_tool",
+    "id": "ct_resp_a1b66c68_call_1",
+    "callId": "resp_a1b66c68",
+    "name": "browser_open",
+    "arguments": {"url": "https://example.com"},
+    "expiresAt": "2026-12-17T17:13:02+00:00"
+  }
+}
+```
+
+</CodeGroup>
+
+Attach an output schema to validate the client's submitted payload before handing it back to the model: `.WithOutputSchema(schema)` in Go, `output_schema=...` in Python, or `outputSchema` in TypeScript.
+
+---
+
+## Keep the client safe
+
+Arguments come from a model, so treat them as untrusted input in your client application. Validate URLs, file paths, and commands before acting on them.
+
+Require an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals) grant with `.Permission("browser.open")` (Go), `permission="browser.open"` (Python), or `permission: "browser.open"` (TypeScript). Add human confirmation before the client runs the action with `.Approval("Open {url}?")` (Go), `approval="Open {url}?"` (Python), or `approval: "Open {url}?"` (TypeScript).
+
+---
+
+## Transport mapping
+
+| Transport | Request arrives as | Submit result via |
+|---|---|---|
+| JSON | `status: "requires_action"` | `POST /client-tools/{id}` |
+| SSE | `client_tool.requested` event | `POST /client-tools/{id}` |
+| WebSocket | `client_tool.requested` frame | `client_tool.result` frame |
+
+See [Respond from your app](/harnest/runtime/serving/approvals-and-client-tools#submit-a-client-tool-result) for payload details, or [AG-UI interactions](/harnest/runtime/ag-ui/interactions) when using frontend tools with AG-UI.

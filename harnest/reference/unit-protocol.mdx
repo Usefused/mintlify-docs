@@ -1,0 +1,412 @@
+---
+title: "Unit protocol reference"
+sidebarTitle: "Unit protocol"
+description: "Protocol v1 wire contract, spec.units configuration, unit descriptors, and reverse host callbacks for running units in any language."
+tag: "Beta"
+---
+
+Use **Unit protocol v1** to run **tools, background tasks, cron jobs, private lifecycle hooks, or full app workers** written in any language (such as Ruby, Rust, Java, or C#) over newline-delimited JSON on stdin and stdout. Harnest discovers your worker's units, routes calls, and applies approvals, retries, and durable recovery identically to native units.
+
+For Go (`github.com/usefused/harnest/sdk/go/harnest`), Python (`harnest.sdk`), and TypeScript/JavaScript (`@harnest/sdk`), Harnest handles this automatically — see [Multi-language tools and units](/harnest/build/agent-tools/multi-language).
+
+<Note>
+  Go folder units (`tools/*.go`, `tasks/*.go`, `cron/*.go`, `lifecycle/*.go`) compile directly into the agent binary and do not run over stdio. To expose a standalone external Go binary over this protocol (`spec.units.<lang>`), call `harnest.RunUnits(...)` from `github.com/usefused/harnest/sdk/go/harnest`.
+</Note>
+
+---
+
+## Configuration (spec.units)
+
+Declare external workers under `spec.units.<lang>` in `config.yaml`, using a lowercase identifier such as `ruby`, `rust`, or `java`. Setting an explicit `artifact` on `go` or `node` overrides that built-in builder.
+
+### All settings
+
+```yaml title="config.yaml spec.units — all settings" expandable
+spec:
+  units:
+    java:
+      artifact: build/libs/tools.jar          # required — single project-relative regular file (no absolute paths, "..", or symlinks)
+      build: ["./gradlew", "shadowJar"]       # optional — argv run once per active program in a temp copy (5m timeout); omit if prebuilt
+      command: ["java", "-jar", "{artifact}"] # optional — discovery & run argv; "{artifact}" is substituted (default: ["{artifact}"])
+      suffixes: [".java"]                     # optional — source extensions triggering build (default: [".<lang>"]); ignores "." and "_" files
+      sourceDir: src/main/java                # optional — activate only when this project-relative dir exists (overrides file detection)
+      mode: serve                             # optional — "exec" (fresh process per call, default) or "serve" (persistent process)
+      target: process                         # optional — "process" (OS subprocess, default) or "wasm" (in-process wazero module)
+      timeoutSeconds: 60                      # optional — per-call execution budget in seconds (1–3600, default: 60)
+      maxConcurrency: 8                       # optional — concurrent calls in "serve" mode (1–256, default: 8)
+```
+
+Arguments are passed directly without shell expansion. With no `build` or `sourceDir`, a prebuilt worker is always active and its `artifact` must exist. During compilation, Harnest packages the artifact, records its digest, and saves discovered declarations so deployed agents run without invoking `build`. To share a worker across projects via a company CLI, include `spec.units` and its build inputs in the original Pack agent before [compiling the company CLI](/harnest/build/project-packs/cli).
+
+### Common setups
+
+<CodeGroup dropdown>
+
+```yaml Ruby
+# config.yaml — interpreted script (prebuilt, no build step)
+spec:
+  units:
+    ruby:
+      artifact: bin/quote_worker.rb
+      command: ["ruby", "{artifact}"]
+      mode: serve
+```
+
+```yaml Rust
+# config.yaml — compiled native executable (built during compile, or omit build for prebuilt binary)
+spec:
+  units:
+    rust:
+      build: ["cargo", "build", "--release"]
+      artifact: target/release/quote-worker
+      mode: serve
+```
+
+```yaml Java (Gradle)
+# config.yaml — shadow JAR built from src/main/java (omit build & sourceDir for a prebuilt JAR)
+spec:
+  units:
+    java:
+      build: ["./gradlew", "shadowJar"]
+      sourceDir: src/main/java
+      artifact: build/libs/tools.jar
+      command: ["java", "-jar", "{artifact}"]
+      mode: serve
+```
+
+</CodeGroup>
+
+<Warning>
+  Build commands and workers run as the local user. Review untrusted agent or Pack code before compiling, and keep credentials out of command arguments and protocol logs.
+</Warning>
+
+---
+
+## Wire transport and operations
+
+Read one UTF-8 JSON object per line from stdin, flush each single-line JSON response to stdout, and send diagnostics to stderr. Accept a final request terminated by EOF (including during discovery) and keep each response within 4 MiB.
+
+Check `HARNEST_UNIT_MODE` at startup:
+- `exec`: handle one request (and any reverse callbacks it makes), then exit when stdin closes.
+- `serve`: loop until EOF; multiple requests may run concurrently, so match replies by `id` even out of order.
+
+```jsonc title="Unit protocol v1 — all 4 operations" expandable
+{
+  // Every message carries v: 1 and echoes the request id verbatim.
+  // Return failed with retryable: false and kind: "unsupported_op" | "unsupported_version" | "app_description_failed" on protocol errors.
+  // Hosts send describe.app first and fall back to describe when a unit-only worker replies with kind: "unsupported_op".
+
+  // 1. Unit discovery:
+  "describe": {
+    "request":  { "v": 1, "id": "d1", "op": "describe" },
+    "response": { "v": 1, "id": "d1", "describe": { "units": [ /* UnitDescriptor[] */ ] } }
+  },
+
+  // 2. Unit + optional app discovery (unit-only workers return app: null):
+  "describe.app": {
+    "request":  { "v": 1, "id": "d2", "op": "describe.app" },
+    "response": { "v": 1, "id": "d2", "describe": { "units": [ /* UnitDescriptor[] */ ], "app": null } }
+  },
+
+  // 3. Execute a tool, task, cron, or hook unit:
+  "invoke": {
+    "request":  { "v": 1, "id": "r1", "op": "invoke", "unit": "quote_shipping", "input": { "parcels": 3 }, "ctx": { /* ExecutionCtx */ } },
+    "response": { "v": 1, "id": "r1", "done": { "total_pence": 1500 } } // or "suspend" (resumable tools only) or "failed"
+  },
+
+  // 4. Resume a suspended tool after human approval:
+  "resume": {
+    "request":  { "v": 1, "id": "r2", "op": "resume", "unit": "refund_order", "state": { "order_id": "A1" }, "decision": { "approved": true, "reason": "" }, "ctx": { /* ExecutionCtx */ } },
+    "response": { "v": 1, "id": "r2", "done": { "status": "refunded" } } // or "failed"
+  }
+}
+```
+
+---
+
+## Unit descriptors (describe.units)
+
+During compilation, Harnest runs discovery in `exec` mode with a 30-second timeout. Keep `describe` and `describe.app` pure metadata queries with no network, model, or business side effects, and never embed literal secrets. Give each unit a unique lowercase `snake_case` `name`, non-empty `description`, and object-valued JSON Schema `input_schema`.
+
+```jsonc title="describe.units[] — all 4 unit kinds & options" expandable
+[
+  {
+    "name": "refund_order",
+    "kind": "tool",                             // model-callable tool
+    "description": "Refund an order by ID.",
+    "input_schema": { "type": "object", "properties": {} },
+    "output_schema": {},                        // optional — JSON Schema for tool output
+    "resumable": true,                          // optional — set true to suspend/resume for mid-call approval
+    "options": {
+      "approval": "Approve refund?",            // optional — pre-call confirmation prompt
+      "on_deny": "tell_model",                  // optional — "tell_model" (default) or "end_run"
+      "client_tool": false,                     // optional — true if executed by the client
+      "permission": "orders.refund",            // optional — required Agent Runtime Principal permission
+      "private_input": false,                   // optional — implies client_tool: true; redact client output from model & history
+      "private_input_response": "[redacted]",   // optional — canned confirmation text returned to the model when private_input is true
+      "approval_timeout_seconds": 300,          // optional — max wait for human approval
+      "client_tool_timeout_seconds": 60,        // optional — max wait for client tool output
+      "timeout_seconds": 60,                    // optional — per-invocation timeout
+      "durable": false                          // optional — persist outcome before applying effects/approvals
+    }
+  },
+  {
+    "name": "send_receipt",
+    "kind": "task",                             // queued background task
+    "description": "Send a receipt email.",
+    "input_schema": { "type": "object", "properties": {} },
+    "resumable": false,
+    "options": {
+      "queue": "default",                       // optional — worker queue name (default: "default")
+      "max_retries": 3,                         // optional — retry attempts on failure (0–100, default: 3)
+      "timeout_seconds": 60,                    // optional — per-attempt timeout
+      "durable": false                          // optional — durable execution checkpointing
+    }
+  },
+  {
+    "name": "daily_report",
+    "kind": "cron",                             // fixed or dynamic schedule (use empty input_schema properties)
+    "description": "Generate the weekday report.",
+    "input_schema": { "type": "object", "properties": {} },
+    "resumable": false,
+    "options": {
+      "schedule": "0 2 * * *",                  // five-field UTC expression (mutually exclusive with dynamic: true)
+      // "dynamic": true,                       // or allow runtime scheduling (with optional "agent_managed": true)
+      "queue": "default",                       // optional — worker queue name (default: "default")
+      "max_retries": 3,                         // optional — retry attempts (0 disables retries)
+      "timeout_seconds": 60,                    // optional — per-run timeout
+      "durable": false                          // optional — durable execution checkpointing
+    }
+  },
+  {
+    "name": "audit_model_call",
+    "kind": "hook",                             // private host-invoked lifecycle/eval/feature hook (never model-visible)
+    "description": "Audit outgoing model calls.",
+    "input_schema": { "type": "object", "properties": {} },
+    "resumable": false,                         // always false for hooks (never queued or scheduled)
+    "options": {
+      "timeout_seconds": 30,                    // optional — per-call timeout
+      "durable": false                          // optional — durable execution checkpointing
+    }
+  }
+]
+```
+
+Workerless scheduled tasks and future agent turns belong in the app's `crons` map rather than a unit declaration.
+
+---
+
+## Execution context and outcomes
+
+Every `invoke` and `resume` request supplies a `ctx` object and expects exactly one terminal outcome frame (`done`, `suspend`, or `failed`). Pause your local deadline timer while awaiting a reverse host callback reply.
+
+```jsonc title="Incoming ctx & terminal outcome frames (done, suspend, failed)" expandable
+{
+  // Incoming ctx on invoke and resume:
+  "ctx": {
+    "invocation_id": "run-1",         // required — shared across all calls in one agent run
+    "call_id": "c1",                  // required — unique per logical call; preserved across suspend/resume for deduplication
+    "principal": "user-1",            // required — authenticated caller ID string or null
+    "deadline_ms": 60000,             // required — integer milliseconds remaining or null
+    "session_id": "sess-1",           // optional — owning conversation session ID
+    "framework": "harnest",           // optional — executing runtime name
+    "agent_name": "support",          // optional — active agent name
+    "parent_agent_name": "",          // optional — delegating parent agent name
+    "depth": 0,                       // optional — subagent nesting depth (0 for root)
+    "is_root": true,                  // optional — true when running in the root agent
+    "idempotency_key": "run-1:c1",    // optional — replay-stable key for external writes
+    "metadata": {}                    // optional — invocation metadata map
+  },
+
+  // Outcome 1 — success (optional ordered effects applied only after success, keyed by "<call_id>:<index>"):
+  "done_frame": {
+    "v": 1, "id": "r5",
+    "done": { "status": "paid" },
+    "effects": [
+      { "defer_task": { "task": "send_receipt", "input": { "order_id": "A1" } } },
+      { "ui_event": { "type": "progress", "pct": 100 } }
+    ]
+  },
+
+  // Outcome 2 — mid-call suspension (resumable tools only; return minimal JSON state needed in a fresh process):
+  "suspend_frame": {
+    "v": 1, "id": "r3",
+    "suspend": { "reason": "approval", "message": "Refund order A1?", "state": { "order_id": "A1" } }
+  },
+
+  // Outcome 3 — failure (safe error message; retryable is advisory, tasks follow max_retries):
+  "failed_frame": {
+    "v": 1, "id": "r6",
+    "failed": { "message": "Payment service timed out", "retryable": true }
+  }
+}
+```
+
+With [durable execution](/harnest/runtime/durable-execution) and `options.durable: true`, Harnest journals the worker's response before applying `effects` or requesting approval. Use `ctx.call_id` (or `ctx.idempotency_key`) to deduplicate external writes in case a process stops before Harnest saves the response.
+
+---
+
+## Reverse host callbacks
+
+Before sending a terminal outcome, a worker can issue one or more `call` frames back into Harnest using a unique `seq` per outstanding call within the same request `id`. Each `reply` contains either `ok` or `error` (`kind`: `not_found`, `denied`, `forbidden`, `unavailable`, `cancelled`, `suspend`, or `error`; plus `message`).
+
+```jsonl title="Reverse callback exchange"
+{"v":1,"id":"r2","call":{"seq":1,"op":"tool.call","args":{"name":"lookup_order","input":{"order_id":"A1"}}}}
+{"v":1,"id":"r2","reply":{"seq":1,"ok":{"status":"paid"}}}
+```
+
+```jsonc title="Reverse host callback operations (call.op)" expandable
+{
+  // Tools, sandboxes, custom stores, MCP & managed resources:
+  "tool.call":           { "args": { "name": "lookup_order", "input": {} }, "ok": "tool result (approvals still apply)" },
+  "sandbox.run":         { "args": { "name": "py", "code": "...", "files": [] }, "ok": { "status": "succeeded", "exit_code": 0, "stdout": "", "stderr": "", "files": [] } },
+  "storage.call":        { "args": { "name": "orders", "method": "get", "args": {} }, "ok": "custom store method result" },
+  "mcp.call":            { "args": { "server": "catalog", "tool": "...", "args": {} }, "ok": "MCP tool result" },
+  "mcp.read_resource":   { "args": { "server": "catalog", "uri": "..." }, "ok": "MCP resource content" },
+  "mcp.get_prompt":      { "args": { "server": "catalog", "name": "...", "args": {} }, "ok": "MCP prompt messages" },
+  "resource.get":        { "args": { "name": "db" }, "ok": "invocation-scoped managed resource projection" },
+
+  // Session state, leases, subagents, journal, assets, credentials, memory & skills:
+  "state.get":           { "args": {}, "ok": "public session state map (also state.set, state.update, state.delete)" },
+  "state.server_get":    { "args": { "key": "..." }, "ok": { "found": true, "value": "..." } }, // also state.server_set, state.server_delete, state.server_snapshot
+  "session.lease":       { "args": { "action": "snapshot | patch_state | replace_state | replace_application_data | patch_server_state | replace_server_state", "data": {} }, "ok": { "id": "...", "state": {}, "server_state": {} } },
+  "subagent.call":       { "args": { "action": "start | run | resume | close", "name": "...", "handle": "...", "input": {}, "timeout_seconds": 60 }, "ok": "turn-local child handle or turn result" },
+  "journal.get":         { "args": { "key": "..." }, "ok": { "found": true, "value": "..." } }, // also journal.put { key, value } -> { saved: true }
+  "asset.put":           { "args": { "filename": "...", "mime_type": "...", "data_base64": "..." }, "ok": "asset metadata (also asset.get, asset.stat, asset.delete, asset.url)" },
+  "credential.get":      { "args": { "name": "...", "scopes": [] }, "ok": { "name": "...", "value": "..." } },
+  "memory.search":       { "args": { "scope": "...", "prefix": "", "limit": 10 }, "ok": "scoped memory map (also memory.store { scope, key, value })" },
+  "skill.list":          { "args": {}, "ok": "skill descriptors (also skill.load, skill.load_resource, skill.record_outcome, skill.propose)" },
+
+  // Tasks, dynamic crons, UI, live HITL, decisions, streaming & feature steps:
+  "task.defer":          { "args": { "task": "send_receipt", "input": {}, "queue": "default", "delay_ms": 0 }, "ok": { "task_id": "..." } },
+  "task.create":         { "args": { "name": "...", "target": "...", "arguments": {}, "durable": false, "max_retries": 3 }, "ok": { "task_id": "...", "name": "...", "durable": false } }, // run with task.run { task_id } -> { output }
+  "cron.create":         { "args": { "name": "...", "target": "...", "schedule": "0 9 * * *", "arguments": {} }, "ok": { "id": "...", "status": "active" } },
+  "ui.emit":             { "args": { "event": {} }, "ok": { "emitted": true } }, // max 64 KiB JSON object
+  "approval.request":    { "args": { "message": "...", "tool_name": "...", "input": {}, "state": {} }, "ok": { "approved": true, "reason": "" } }, // or error kind: "suspend"
+  "client_tool.request": { "args": { "name": "...", "input": {} }, "ok": "client tool output (or error kind: \"suspend\")" },
+  "decision.evaluate":   { "args": { "input": {}, "questions": [] }, "ok": { "answers": {} } },
+  "model.delta":         { "args": { "text": "...", "type": "text.delta | reasoning.delta" }, "ok": "emits incremental chunk from active modelProvider" },
+  "step.run":            { "args": { "step": "memory.extract", "input": {}, "builtin": "...", "with": {} }, "ok": "built-in lifecycle step result" }
+}
+```
+
+---
+
+## Minimal worker example
+
+A runnable worker exposing `quote_shipping` (`kind: "tool"`). Add entries with `kind: "task"`, `"cron"`, or `"hook"` in `describe.units` to expose background tasks, schedules, or private lifecycle/eval hooks from the same binary.
+
+<CodeGroup dropdown>
+
+```ruby Ruby expandable
+# bin/quote_worker.rb (zero external dependencies)
+require "json"
+
+TOOL = {
+  "name" => "quote_shipping",
+  "kind" => "tool",
+  "description" => "Quote shipping in pence.",
+  "input_schema" => {
+    "type" => "object",
+    "properties" => { "parcels" => { "type" => "integer", "minimum" => 1 } },
+    "required" => ["parcels"],
+  },
+  "resumable" => false,
+  "options" => {},
+}
+
+# Route protocol v1 describe, describe.app, and invoke frames for quote_shipping.
+def handle(request)
+  # Answer discovery queries with the worker's static unit catalog.
+  return { "describe" => { "units" => [TOOL] } } if request["op"] == "describe"
+  # Unit-only workers return app: null for describe.app negotiation.
+  return { "describe" => { "units" => [TOOL], "app" => nil } } if request["op"] == "describe.app"
+  if request["op"] == "invoke" && request["unit"] == TOOL["name"]
+    count = request.dig("input", "parcels")
+    # Require a positive integer parcel count before calculating the quote.
+    return { "done" => { "total_pence" => 500 * count } } if count.is_a?(Integer) && count > 0
+  end
+  { "failed" => { "message" => "Invalid request", "retryable" => false } }
+end
+
+$stdin.each_line do |line|
+  request = JSON.parse(line)
+  response = { "v" => 1, "id" => request["id"] }.merge(handle(request))
+  $stdout.puts(JSON.generate(response))
+  $stdout.flush
+end
+```
+
+```rust Rust expandable
+// src/main.rs (depends on serde_json)
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+fn tool_spec() -> Value {
+    json!({
+        "name": "quote_shipping",
+        "kind": "tool",
+        "description": "Quote shipping in pence.",
+        "input_schema": {
+            "type": "object",
+            "properties": { "parcels": { "type": "integer", "minimum": 1 } },
+            "required": ["parcels"]
+        },
+        "resumable": false,
+        "options": {}
+    })
+}
+
+// Route protocol v1 describe, describe.app, and invoke frames for quote_shipping.
+fn handle(req: &Value) -> Value {
+    match req["op"].as_str() {
+        // Answer discovery queries with the worker's static unit catalog.
+        Some("describe") => json!({ "describe": { "units": [tool_spec()] } }),
+        // Unit-only workers return app: null for describe.app negotiation.
+        Some("describe.app") => json!({ "describe": { "units": [tool_spec()], "app": null } }),
+        Some("invoke") if req["unit"].as_str() == Some("quote_shipping") => {
+            // Require a positive integer parcel count before calculating the quote.
+            match req["input"]["parcels"].as_i64() {
+                Some(n) if n > 0 => json!({ "done": { "total_pence": 500 * n } }),
+                _ => json!({ "failed": { "message": "Invalid parcel count", "retryable": false } }),
+            }
+        }
+        _ => json!({ "failed": { "message": "Invalid request", "retryable": false } }),
+    }
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let req: Value = serde_json::from_str(&line).expect("valid JSON line");
+        let mut res = handle(&req);
+        res["v"] = json!(1);
+        res["id"] = req["id"].clone();
+        writeln!(stdout, "{res}").unwrap();
+        stdout.flush().unwrap();
+    }
+}
+```
+
+</CodeGroup>
+
+Smoke-test the worker directly without Harnest before running `harnest serve .`:
+
+<CodeGroup dropdown>
+
+```bash Ruby
+HARNEST_UNIT_MODE=serve ruby bin/quote_worker.rb <<'EOF'
+{"v":1,"id":"d1","op":"describe"}
+{"v":1,"id":"r1","op":"invoke","unit":"quote_shipping","input":{"parcels":3},"ctx":{"invocation_id":"run-1","call_id":"c1","principal":null,"deadline_ms":60000}}
+EOF
+```
+
+```bash Rust
+HARNEST_UNIT_MODE=serve ./target/release/quote-worker <<'EOF'
+{"v":1,"id":"d1","op":"describe"}
+{"v":1,"id":"r1","op":"invoke","unit":"quote_shipping","input":{"parcels":3},"ctx":{"invocation_id":"run-1","call_id":"c1","principal":null,"deadline_ms":60000}}
+EOF
+```
+
+</CodeGroup>

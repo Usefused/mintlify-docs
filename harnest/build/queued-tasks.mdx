@@ -1,109 +1,308 @@
 ---
-icon: "list-check"
-title: "Create and run Tasks"
-sidebarTitle: "Create a Task"
-description: "Define, defer, inspect, cancel, and await retryable application work."
+title: "Run work in the background"
+sidebarTitle: "Background tasks"
+description: "Declare a task, queue it from a tool, and check its status."
 ---
 
-Queue work such as report generation when a tool needs retries or a delayed start. Calling the decorated function directly runs it inline.
+Queue a task when a tool can answer before the work finishes. Harnest runs the task in the serving process, using the queue, retry limit, and timeout from its declaration. Start with the [runnable task and tool](/harnest/build/tasks#queue-your-first-task).
 
-## Configure storage
+---
 
-Use `@task` for local jobs or `@durable.task` for replay. To survive a restart, choose a [persistent provider](/harnest/runtime/task-storage#choose-a-provider). Set [timeouts, concurrency, rate limits and priority](/harnest/runtime/task-storage#control-task-execution) on the task.
+## Declare a task
 
-## Define and call a task
+Use `harnest add task NAME` to create a starter in your project's language. Harnest discovers declarations in `tasks/`. Give each task a description and use JSON-compatible inputs and outputs. Pass the registered task ID, such as `send_receipt`, when you queue it.
 
-Run `harnest add task build-report` from the agent root to scaffold a standalone task. If a tool also imports the task, define it in `lib/` and re-export it from a same-named file in `tasks/`.
+<CodeGroup dropdown>
 
-```python lib/report_tasks.py
-from harnest import durable
+```go tasks/send_receipt.go icon="golang"
+// Package tasks declares queued background tasks for this agent.
+package tasks
 
-@durable.task(queue="reports", max_retries=3)
-async def build_report(account_id: str) -> dict:
-    """Build one account report."""
+import (
+	"fmt"
+	"time"
 
-    return {"account_id": account_id, "status": "ready"}
-```
-
-```python tasks/build_report.py
-from harnest.lib.report_tasks import build_report
-```
-
-Sync and async tasks need a docstring and JSON-safe inputs and results. See [signature restrictions](/harnest/reference/api/task#task-parameters).
-
-## Decide whether to wait
-
-<Tabs>
-  <Tab title="Return the job ID">
-    ```python tools/request_report.py
-    from harnest.agent import tool
-    from harnest.lib.report_tasks import build_report
-
-    @tool
-    async def request_report(account_id: str) -> dict:
-        """Queue a report for later delivery."""
-        handle = await build_report.defer(account_id=account_id)
-        return {"job_id": handle.id}
-    ```
-  </Tab>
-  <Tab title="Wait for the result">
-    ```python tools/request_report.py
-    from harnest.lib.report_tasks import build_report
-    from harnest import durable
-
-    @durable.tool
-    async def request_report(account_id: str) -> dict:
-        """Queue a report and return it when ready."""
-
-        handle = await build_report.defer(account_id=account_id)
-        return await handle.result()
-    ```
-
-    An unfinished job requires an async `@durable.tool`. To resume the agent too, [declare a durable entrypoint](/harnest/runtime/durable-execution#choose-what-to-recover).
-  </Tab>
-</Tabs>
-
-Use the [`TaskHandle`](/harnest/reference/api/task#taskhandle) to check status or cancel work in the active runtime. A job ID alone cannot reconstruct a handle.
-
-## Make retries safe
-
-Workers can retry a task. Make side effects idempotent, such as recording a report under a stable business key before notifying another service. An idempotency key deduplicates submission; it does not make every external effect happen exactly once.
-
-Inside a durable tool, Harnest derives a replay-stable submission key when you omit one. Use [`defer(schedule_in=...)`](/harnest/reference/api/task#taskcallable-defer) for a one-time delay. For recurring work, use [Cron schedules](/harnest/build/scheduled-tasks).
-
-## Runtime requirements
-
-Set your provider’s environment variables before serving. Managed environments include the PostgreSQL and Redis drivers. Declare custom dependencies in your project and resolve credentials at execution time.
-
-Calling `.defer()` outside an active compiled runtime raises [`TaskUnavailableError`](/harnest/reference/api/task#taskunavailableerror).
-
-## Start a fresh agent session
-
-A task can invoke the compiled root agent without an HTTP call through [`context.agent.create_session()`](/harnest/reference/api/context#localagentruntime-create_session) and [`AgentSession.invoke()`](/harnest/reference/api/context#agentsession-invoke). Pass a stable session `key` when retries should derive the same child session and invocation identities.
-
-To continue an existing conversation, use [`context.agent.open_session(session_id)`](/harnest/reference/api/context#localagentruntime-open_session) inside the task. It opens only sessions owned by the task's user, including the session that queued the task. Choose the destination explicitly; `defer()` does not select one. For example, a one-time reminder can carry the current session ID into a delayed task:
-
-```python
-# In a tool that queues the reminder:
-handle = await send_reminder.defer(
-    session_id=context.session_id,
-    text="Take a break",
-    schedule_in=60,
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-# In the compiled @task function:
-session = await context.agent.open_session(session_id)
-await session.invoke(f"Remind the user: {text}")
+// SendReceiptInput identifies the order and recipient for the receipt email.
+type SendReceiptInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier"`
+	Email   string `json:"email" desc:"Customer email address"`
+}
+
+// SendReceipt delivers an order receipt on the notifications queue with bounded retries and timeout.
+var SendReceipt = harnest.NewTask(func(ctx *harnest.Ctx, in SendReceiptInput) (any, error) {
+	// Reject blank recipients permanently so the queue does not retry invalid data.
+	if in.Email == "" {
+		return nil, harnest.NonRetryable(fmt.Errorf("missing email for order %s", in.OrderID))
+	}
+	ctx.Log("info", fmt.Sprintf("Sending receipt for %s to %s", in.OrderID, in.Email))
+	return map[string]string{"order_id": in.OrderID, "status": "sent"}, nil
+}).Queue("notifications").MaxRetries(5).Timeout(30 * time.Second)
 ```
 
-The later agent turn is saved in that session's transcript. A client that needs an immediate alert must watch that session or deliver the resulting message through its own chat transport. If the session was deleted before the task runs, opening it fails instead of creating a replacement.
+```python tasks/send_receipt.py icon="python"
+"""Send an order receipt in the background."""
 
-Deferred tasks inherit user identity and public metadata. Fixed schedules use the automation identity; dynamic schedules use their creator with fresh context and empty grants.
+from harnest.sdk import UnitContext, task
 
-When `.defer()` runs under an [Agent Runtime Principal](/harnest/runtime/agent-runtime-principals), Harnest stores only its permission names and reconstructs a fresh principal for each worker attempt. Agent calls made by the Task inherit that restriction unless trusted task code passes a narrower principal. A Task deferred without an active principal preserves compatibility behavior.
 
-An agent invoked by a task can return `in_progress` for external work. Avoid approvals and client tools in unattended turns because the task has no connected client to answer them.
+@task(queue="notifications", max_retries=5, timeout_seconds=30)
+async def send_receipt(ctx: UnitContext, order_id: str, email: str) -> dict[str, str]:
+    """Deliver an order receipt on the notifications queue."""
+    # Reject blank recipients before calling a mail provider.
+    if not email.strip():
+        raise ValueError(f"missing email for order {order_id}")
+    ctx.log("info", f"Sending receipt for {order_id} to {email}")
+    return {"order_id": order_id, "status": "sent"}
+```
 
-## Test Task behavior
+```ts tasks/send_receipt.ts icon="js"
+import { s, task } from "@harnest/sdk";
 
-Call the decorated function directly to unit-test its business logic without a database. Exercise `.defer()`, retries, cancellation, and durable resume through a compiled smoke test with your chosen persistent provider so the real queue and checkpoint boundaries run together. Custom providers can use the [shared conformance suite](/harnest/runtime/task-storage#test-a-custom-adapter).
+export default task({
+  description: "Deliver an order receipt on the notifications queue.",
+  queue: "notifications",
+  maxRetries: 5,
+  timeoutSeconds: 30,
+  input: {
+    order_id: s.string("Order identifier"),
+    email: s.string("Customer email address"),
+  },
+  // Validate the recipient and log delivery progress for the background job.
+  async run(ctx, { order_id, email }) {
+    // Reject blank recipients so broken payloads fail immediately.
+    if (!email.trim()) {
+      throw new Error(`missing email for order ${order_id}`);
+    }
+    ctx.log("info", `Sending receipt for ${order_id} to ${email}`);
+    return { order_id, status: "sent" };
+  },
+});
+```
+
+</CodeGroup>
+
+### Task declaration options
+
+Each language registers tasks in `tasks/` with queue, retry, timeout, and durability options:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// Package tasks — export a package-level *harnest.TaskDef matching the file stem.
+// Use a Go struct for JSON-validated inputs; wrap permanent errors with harnest.NonRetryable(err).
+package tasks
+
+import (
+	"time"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// SendReceiptInput defines the JSON payload validated for send_receipt jobs.
+type SendReceiptInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier"`
+	Email   string `json:"email" desc:"Customer email address"`
+}
+
+// SendReceipt declares a task with every available queue, retry, timeout, and durability option.
+var SendReceipt = harnest.NewTask(func(ctx *harnest.Ctx, in SendReceiptInput) (any, error) {
+	return map[string]string{"status": "sent"}, nil
+}).
+	Description("Deliver an order receipt."). // optional — operator-facing description
+	Queue("default").                         // optional — worker queue name (default: "default")
+	MaxRetries(3).                            // optional — retry attempts on failure (default: 3, range: 0–100)
+	Timeout(60 * time.Second).                // optional — per-attempt timeout
+	Durable()                                 // optional — persist outcome before applying follow-up effects
+```
+
+```python Python icon="python" expandable
+# tasks/<name>.py — decorate a handler with @task from harnest.sdk.
+# Use typed parameters for the input schema and a docstring for the description.
+from harnest.sdk import UnitContext, task
+
+
+@task(
+    name=None,            # optional — defaults to the file stem / function name
+    description=None,     # optional — defaults to the function docstring
+    queue="default",      # optional — worker queue name (default: "default")
+    max_retries=3,        # optional — retry attempts on failure (default: 3, range: 0–100)
+    timeout_seconds=None, # optional — per-attempt timeout in seconds
+    durable=False,        # optional — persist outcome before applying follow-up effects
+)
+async def send_receipt(ctx: UnitContext, order_id: str, email: str) -> dict[str, str]:
+    """Deliver an order receipt."""
+    return {"status": "sent"}
+```
+
+```ts TypeScript icon="js" expandable
+// tasks/<name>.ts — default-export task(...) from @harnest/sdk using s.* schema builders.
+import { s, task } from "@harnest/sdk";
+
+export default task({
+  description: "Deliver an order receipt.", // required — operator-facing description
+  input: {                                  // required — JSON input schema built with s.*
+    order_id: s.string("Order identifier"),
+    email: s.string("Customer email address"),
+  },
+  queue: "default",                         // optional — worker queue name (default: "default")
+  maxRetries: 3,                            // optional — retry attempts on failure (default: 3, range: 0–100)
+  timeoutSeconds: 60,                       // optional — per-attempt timeout in seconds
+  durable: false,                           // optional — persist outcome before applying follow-up effects
+  // Deliver the order receipt once the background worker dequeues the job.
+  async run(ctx, input) {
+    return { status: "sent" };
+  },
+});
+```
+
+</CodeGroup>
+
+See [Multi-language Units](/harnest/build/agent-tools/multi-language) to add a task in a different language or configure its runtime.
+
+---
+
+## Queue work from a tool
+
+Use an after-success effect when your tool only needs to hand off work once it finishes cleanly. Use the immediate enqueue method if your tool needs the job ID right away or wants to delay execution. An immediate enqueue can still run if the tool later fails.
+
+<CodeGroup dropdown>
+
+```go tools/queue_receipt.go icon="golang"
+// Package tools declares model-callable tools for this agent.
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// QueueReceiptInput describes the receipt to enqueue and an optional delay in milliseconds.
+type QueueReceiptInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier"`
+	Email   string `json:"email" desc:"Customer email address"`
+	DelayMS int    `json:"delay_ms,omitempty" desc:"Optional delay before sending, in milliseconds"`
+}
+
+// QueueReceipt either enqueues send_receipt immediately with a delay or defers it until this tool succeeds.
+var QueueReceipt = harnest.NewTool(func(ctx *harnest.Ctx, in QueueReceiptInput) (any, error) {
+	payload := map[string]any{"order_id": in.OrderID, "email": in.Email}
+	// Use immediate TaskDefer when a delay or job ID is needed right away.
+	if in.DelayMS > 0 {
+		taskID, err := ctx.TaskDefer(ctx, "send_receipt", payload, "notifications", in.DelayMS)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": "scheduled", "task_id": taskID}, nil
+	}
+	// Otherwise attach an after-success effect so failed calls never queue work.
+	ctx.DeferTask("send_receipt", payload)
+	return map[string]any{"status": "queued"}, nil
+})
+```
+
+```python tools/queue_receipt.py icon="python"
+"""Queue or delay the send_receipt background task."""
+
+from harnest.sdk import UnitContext, tool
+
+
+@tool
+async def queue_receipt(
+    ctx: UnitContext,
+    order_id: str,
+    email: str,
+    delay_ms: int = 0,
+) -> dict[str, str]:
+    """Queue an order receipt now or after a delay in milliseconds."""
+    payload = {"order_id": order_id, "email": email}
+    # Use immediate tasks.defer when a delay or job ID is needed right away.
+    if delay_ms > 0:
+        job = await ctx.tasks.defer("send_receipt", payload, queue="notifications", delay_ms=delay_ms)
+        return {"status": "scheduled", "task_id": job["task_id"]}
+    # Otherwise record a post-success effect that drops if this tool raises.
+    ctx.defer_task("send_receipt", payload)
+    return {"status": "queued"}
+```
+
+```ts tools/queue_receipt.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Queue an order receipt now or after a delay in milliseconds.",
+  input: {
+    order_id: s.string("Order identifier"),
+    email: s.string("Customer email address"),
+    delay_ms: s.integer("Optional delay before sending, in milliseconds").optional(),
+  },
+  // Choose between immediate delayed enqueueing and post-success deferral.
+  async run(ctx, { order_id, email, delay_ms }) {
+    const payload = { order_id, email };
+    // Use ctx.tasks.defer when the caller needs a delay or immediate job ID.
+    if (delay_ms && delay_ms > 0) {
+      const { task_id } = await ctx.tasks.defer("send_receipt", payload, {
+        queue: "notifications",
+        delay_ms,
+      });
+      return { status: "scheduled", task_id };
+    }
+    // Otherwise record a post-success effect so failed calls do not queue work.
+    ctx.deferTask("send_receipt", payload);
+    return { status: "queued" };
+  },
+});
+```
+
+</CodeGroup>
+
+### Enqueue methods
+
+Compare after-success deferral (dropped if the tool fails) with immediate enqueueing (returns the job ID and supports a delay):
+
+<CodeGroup dropdown>
+
+```go Go icon="golang"
+// Enqueue only after this tool call returns without error:
+ctx.DeferTask(task, input)
+
+// Enqueue immediately (even if the tool later fails) and receive the job ID:
+taskID, err := ctx.TaskDefer(ctx, task, input, queue, delayMS)
+```
+
+```python Python icon="python"
+# Enqueue only after this tool call returns without raising:
+ctx.defer_task(task, input)
+
+# Enqueue immediately (even if the tool later raises) and receive {"task_id": ...}:
+job = await ctx.tasks.defer(task, input, queue="notifications", delay_ms=5000)
+```
+
+```ts TypeScript icon="js"
+// Enqueue only after this tool call resolves without throwing:
+ctx.deferTask(task, input);
+
+// Enqueue immediately (even if the tool later throws) and receive { task_id }:
+const { task_id } = await ctx.tasks.defer(task, input, {
+  queue: "notifications",
+  delay_ms: 5000,
+});
+```
+
+</CodeGroup>
+
+Use a live tool context so Harnest can reach the scheduler, and pass all required data in `input` because the queued job runs outside the interactive turn.
+
+---
+
+## Do it later
+
+To delay a job once, pass a delay in milliseconds to the immediate enqueue method: `delayMS` in Go, `delay_ms` in Python, and `{ delay_ms }` in TypeScript. Use a [fixed schedule](/harnest/build/scheduled-tasks) or [dynamic schedule](/harnest/build/dynamic-schedules) for recurring work.
+
+---
+
+## Check on a task or cancel it
+
+Open **Work** in the Playground, or use the [Work HTTP API](/harnest/reference/http-api#local-playground-and-dev-routes). The API lists job IDs, task names, statuses, and attempts. Use the cancel endpoint for pending or running jobs. Cancellation stops queued work or signals a running handler. Any external changes already made still need to be handled by your application.
+
+If the agent needs a result during the current turn, call the logic in a server tool or use a [bound task](/harnest/build/dynamic-schedules#bind-inputs-for-reuse) and run it explicitly. An enqueued job ID identifies a background job in **Work**.
+
+For retry counts, named queues, and restart behavior, see [Storage and limits](/harnest/runtime/task-storage#control-task-execution).

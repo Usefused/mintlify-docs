@@ -1,0 +1,104 @@
+---
+title: "React when data on an MCP server changes"
+sidebarTitle: "React to changes"
+description: "Subscribe to MCP resource URIs so Harnest tracks upstream changes while the server runs."
+---
+
+Declare MCP [resource](/harnest/build/mcp-client/resources-and-prompts) URIs in `subscriptions` so your agent tracks upstream document changes automatically instead of polling. Harnest opens these subscriptions when `harnest serve` or an embedded runtime starts and closes them cleanly on shutdown.
+
+---
+
+## Declare resource subscriptions
+
+Add the URIs you want to subscribe to under `subscriptions` in `mcp/catalog.yaml` (with `resources: true`):
+
+```yaml mcp/catalog.yaml
+transport: sse
+url: https://mcp.example.com/sse
+headersEnv:
+  Authorization: "Bearer ${CATALOG_MCP_TOKEN}"
+resources: true
+subscriptions:
+  - "catalog://prices"
+  - "catalog://inventory"
+```
+
+Folder projects in Go, Python, and TypeScript all discover `mcp/catalog.yaml` automatically. To declare `Subscriptions` / `subscriptions` in code (`mcp/catalog.go` in Go, or `agent.py` / `agent.ts` for code-only or embedded apps without an `mcp/` folder):
+
+<CodeGroup dropdown>
+
+```go mcp/catalog.go icon="golang"
+package mcp
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Catalog subscribes to live price and inventory resource updates on startup.
+var Catalog = harnest.NewMCP(harnest.MCPConfig{
+	Transport:     "sse",
+	URL:           "https://mcp.example.com/sse",
+	HeadersEnv:    map[string]string{"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+	Resources:     true,
+	Subscriptions: []string{"catalog://prices", "catalog://inventory"},
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model, configure_app
+
+configure_app(
+    mcp_servers={
+        "catalog": {
+            "transport": "sse",
+            "url": "https://mcp.example.com/sse",
+            "headersEnv": {"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+            "resources": True,
+            "subscriptions": ["catalog://prices", "catalog://inventory"],
+        }
+    }
+)
+
+root_agent = Agent(
+    "support",
+    instructions="Answer product pricing and stock questions.",
+    model=Model(),
+    mcp_servers=["catalog"],
+)
+```
+
+```ts agent.ts icon="js"
+import { agent, configureApp, model } from "@harnest/sdk";
+
+configureApp({
+  mcpServers: {
+    catalog: {
+      transport: "sse",
+      url: "https://mcp.example.com/sse",
+      headersEnv: { Authorization: "Bearer ${CATALOG_MCP_TOKEN}" },
+      resources: true,
+      subscriptions: ["catalog://prices", "catalog://inventory"],
+    },
+  },
+});
+
+export default agent({
+  name: "support",
+  instructions: "Answer product pricing and stock questions.",
+  model: model(),
+  mcpServers: ["catalog"],
+});
+```
+
+</CodeGroup>
+
+---
+
+## How subscriptions work at runtime
+
+- **Startup handshake and initial read:** When the runtime starts, Harnest subscribes to every URI listed in `subscriptions` and performs an initial `resources/read` so the initial state is fetched immediately. If a configured subscription fails during startup, runtime initialization fails fast rather than running silently without updates.
+- **Automatic protocol fallback:** Harnest calls `resources/subscribe` first. If the upstream MCP server responds with method-not-found (`-32601`) or unsupported, Harnest automatically falls back to `subscriptions/listen`—no extra configuration is required.
+- **Push notifications over streaming transports:** On streaming transports (`sse` and `stdio`) that receive server-pushed frames, Harnest listens for `notifications/resources/updated` events and re-reads the updated URI automatically.
+- **Latest state, not an event log:** Subscriptions deliver the latest document contents rather than every intermediate change. If a resource updates several times while disconnected, a reconnect fetches the current state.
+
+<Note>
+  When a tool needs the latest copy of a resource on demand during a turn, call `ctx.MCP("catalog").ReadResource(uri)` (Go), `await ctx.mcp("catalog").read_resource(uri)` (Python), or `await ctx.mcp("catalog").readResource(uri)` (TypeScript). See [Documents and prompts](/harnest/build/mcp-client/resources-and-prompts).
+</Note>

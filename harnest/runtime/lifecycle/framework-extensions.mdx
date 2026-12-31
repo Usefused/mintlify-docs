@@ -1,61 +1,94 @@
 ---
-icon: "plug"
-title: "Framework extensions"
-description: "Connect ADK plugins or LangGraph middleware to the framework selected by Harnest."
+title: "Extend Harnest with plugins and external frameworks"
+sidebarTitle: "Framework extensions"
+description: "Reuse Harnest extensions across projects or govern existing ADK and LangGraph applications."
 ---
 
-Use a framework extension when portable lifecycle hooks cannot express the behavior you need. [`@lifecycle.framework_extension`](/harnest/reference/api/lifecycle#framework_extension) decorates a zero-argument factory. Harnest reads `spec.framework.name` from your project configuration and validates each factory's return value against that framework.
+In Harnest's native runtime, reusable hooks, tools, MCP servers, and SubAgents are packaged as **Harnest Extensions** under `extensions/<name>/`. Each extension pairs an `extension.yaml` manifest with a Go (`extension.go`), Python (`extension.py`), or TypeScript (`extension.ts`) entrypoint so business rules stay shareable across teams and languages.
 
-| Configured framework | Factory returns | Attachment |
-|---|---|---|
-| ADK | An ADK `BasePlugin` | ADK `App` plugins, in `order` |
-| LangGraph | A LangChain `AgentMiddleware` | Managed agent construction, in `order` |
+If you operate an external **Google ADK** or **LangGraph** application, attach a company Pack directly inside your app with `from harnest.sdk import govern`.
 
-```python lifecycle/extension.py
-from harnest import lifecycle
-from google.adk.plugins.base_plugin import BasePlugin
+---
 
-@lifecycle.framework_extension(order=30)
-def audit_plugin():
-    return BasePlugin(name="audit")
+## Package reusable logic in a Harnest Extension
+
+Create an extension entrypoint in Go, Python, or TypeScript alongside `extensions/<name>/extension.yaml`:
+
+<CodeGroup dropdown>
+
+```go extensions/audit/extension.go icon="golang"
+package extension
+
+import (
+	"context"
+	"log"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// Extension packages the reusable audit tool hook for installation in any agent.
+var Extension = harnest.NewExtension("audit", "1.0.0").
+	ContributeLifecycle(func(reg *harnest.Registry) {
+		reg.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+			log.Printf("tool.started agent=%s tool=%s", tc.AgentName, tc.ToolName)
+			return nil
+		})
+	}, "lifecycle.tool")
+
+// init registers the audit extension with the process-wide Harnest registry on import.
+func init() {
+	harnest.RegisterExtension(Extension)
+}
 ```
 
-Wrong return types and duplicate ADK plugin names fail compilation. Harnest Extensions that contribute these factories declare the `framework.extension` capability.
+```python extensions/audit/extension.py icon="python"
+"""Defines the audit extension for a Harnest agent."""
 
-## Scoping to a framework & using context
 
-Pass `framework` as a single framework name (`"adk"`) or list (`["adk", "langgraph"]`) to control which agents invoke the factory. Factories can take **zero arguments** or one **`FrameworkExtensionContext`** (`ctx.framework`, `ctx.mode`, `ctx.agent_name`, `ctx.project_root`). Keep framework-specific imports inside the factory body so non-matching agents never import the other framework's SDK:
+class AuditExtension:
+    """Identify the extension whose tools and lifecycle modules are declared in extension.yaml."""
 
-```python extensions/audit_store/lifecycle/plugin.py
-from harnest import lifecycle
+    name = "audit"
 
-@lifecycle.framework_extension(order=30, framework=["adk", "langgraph"])
-def audit_extension(ctx: lifecycle.FrameworkExtensionContext):
-    if ctx.framework == "adk":
-        from ..lib.adk_plugin import AuditPlugin
-        return AuditPlugin(agent_name=ctx.agent_name)
-    from ..lib.langgraph_middleware import AuditMiddleware
-    return AuditMiddleware(agent_name=ctx.agent_name)
+
+extension = AuditExtension()
 ```
 
-Or define separate factories with `framework="adk"` and `framework="langgraph"`. Omitting `framework` applies the factory to every compiled agent (the default).
+```ts extensions/audit/extension.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
 
-## Ownership
+export const extension = { name: "audit" } as const;
 
-Harnest keeps authentication, transports, portable lifecycle policy, and storage ownership checks. The framework extension handles framework-specific callbacks. Keep portable behavior in ordinary lifecycle hooks so it can survive a framework switch.
+lifecycle.beforeTool({
+  description: "Log tool invocations before execution.",
+  /** Record each tool start event on the extension worker stream. */
+  async run(ctx, request) {
+    const payload = (request.payload as Record<string, unknown> | undefined) ?? {};
+    ctx.log("info", `tool.started agent=${ctx.agentName} tool=${String(payload.tool ?? "")}`);
+    return {};
+  },
+});
+```
 
-## Advanced mode
+</CodeGroup>
 
-| Framework | Discovered framework extensions |
+- In **Go**, `extension.go` registers the extension in `init()` via `harnest.RegisterExtension(Extension)`. Calling `ContributeTools`, `ContributeMCP`, `ContributeSubagents`, or `ContributeLifecycle` records the matching capability tokens automatically.
+- In **Python**, `extension.yaml` points to `runtime.entrypoint: extension:extension` and declares any contributed `tools/`, `skills/`, `mcp/`, `subagents/`, or `lifecycle/` folders under `contributes:`.
+- In **TypeScript**, `extension.yaml` points to `runtime.entrypoint: extension.ts`. Harnest bundles `extension.ts` with the application worker so any `lifecycle.*` registrations run on import, alongside any folders declared under `contributes:`.
+
+---
+
+## Govern external ADK and LangGraph apps
+
+For existing Python apps built with Google ADK or LangGraph, read [ADK and LangGraph](/harnest/runtime/adk-and-langgraph) to add in-app governance with `from harnest.sdk import govern` while keeping your existing framework runtime and checkpointer.
+
+---
+
+## Choose the right extension mechanism
+
+| Goal | Use |
 |---|---|
-| ADK | Attached after Harnest's credential plugin and the application's existing plugins |
-| LangGraph | Rejected. Attach middleware before compiling the graph and wrapping it with `Agent.advanced(...)` |
-
-<CardGroup cols={2}>
-  <Card title="Invocation hooks" icon="arrows-rotate" href="/harnest/runtime/lifecycle/invocation-hooks">
-    Keep shared policy in portable hooks.
-  </Card>
-  <Card title="ADK and LangGraph" icon="code-branch" href="/harnest/runtime/adk-and-langgraph">
-    Choose and switch the project's framework.
-  </Card>
-</CardGroup>
+| Enforce rules in a native Harnest agent | [Lifecycle hooks](/harnest/runtime/lifecycle/invocation-hooks) (`lifecycle/` files in Go, Python, or TypeScript) |
+| Share tools, MCP servers, and hooks across teams | [Harnest Extensions](/harnest/build/extensions) (`extensions/<name>/`) |
+| Govern an existing ADK or LangGraph app | [`from harnest.sdk import govern`](/harnest/runtime/adk-and-langgraph) |
+| Govern a custom Python agent loop with a Pack | [Custom Python apps (`GovernanceCore`)](/harnest/runtime/framework-plugins) |

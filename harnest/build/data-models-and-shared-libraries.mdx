@@ -1,67 +1,199 @@
 ---
-icon: "layer-group"
-title: "Data models and shared libraries"
-sidebarTitle: "Overview"
-description: "Share Pydantic contracts and ordinary Python implementation across an agent bundle."
+title: "Shared libraries and data types"
+sidebarTitle: "Shared libraries"
+description: "Share structs, schemas, helpers, and domain logic across Go, Python, and TypeScript units."
 ---
 
-Use `models/` for shared Pydantic contracts and `lib/` for reusable Python. Neither folder is scanned for capabilities.
+Put shared domain logic — such as order types, schemas, HTTP clients, or pricing calculations — in top-level `lib/` (or folder-local `_lib/`) instead of duplicating it inside every tool, task, or hook. Harnest makes `lib/` importable across `agent.*`, `tools/`, `tasks/`, `cron/`, and `lifecycle/` without exposing helper files as model-callable tools.
 
-| Folder | Put here | Import from | Discovered as a capability? |
-|---|---|---|---:|
-| `models/` | Pydantic contracts | `harnest.models` | No |
-| `lib/` | Reusable Python | `harnest.lib` | No |
+---
 
-## `models/`
+## Example: share order lookup logic
 
-Import root `models/` files through `harnest.models`. For example:
+### 1. Define shared domain logic in `lib/`
 
-```python models/orders.py
-from pydantic import BaseModel
+<CodeGroup dropdown>
 
-class OrderStatus(BaseModel):
-    order_id: str
-    status: str
+```go lib/orders.go icon="golang"
+package lib
+
+// Order captures the canonical order shape shared across Go tools, tasks, and hooks.
+type Order struct {
+	ID     string  `json:"id"`
+	Status string  `json:"status"`
+	Total  float64 `json:"total"`
+}
+
+var fixtureOrders = map[string]Order{
+	"A-100": {ID: "A-100", Status: "shipped", Total: 42.0},
+}
+
+// FindOrder returns an order by ID and reports whether it exists.
+func FindOrder(id string) (Order, bool) {
+	order, ok := fixtureOrders[id]
+	return order, ok
+}
 ```
 
-Use these contracts for agent, graph, tool, and client-tool input or output. The folder is root-only and needs no `__init__.py`.
+```python lib/orders.py icon="python"
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Order:
+    """Canonical order record shared across Python tools, tasks, and hooks."""
+
+    id: str
+    status: str
+    total: float
+
+
+_ORDERS = {
+    "A-100": Order(id="A-100", status="shipped", total=42.0),
+}
+
+
+def find_order(order_id: str) -> Order | None:
+    """Return an order by ID, or None when no matching record exists."""
+    return _ORDERS.get(order_id)
+```
+
+```ts lib/orders.ts icon="js"
+export interface Order {
+  id: string;
+  status: string;
+  total: number;
+}
+
+const orders = new Map<string, Order>([
+  ["A-100", { id: "A-100", status: "shipped", total: 42.0 }],
+]);
+
+/** Return an order by ID, or undefined when no matching record exists. */
+export function findOrder(orderId: string): Order | undefined {
+  return orders.get(orderId);
+}
+```
+
+</CodeGroup>
+
+### 2. Import the shared module from a tool
+
+<CodeGroup dropdown>
+
+```go tools/order_status.go icon="golang"
+package tools
+
+import (
+	"example.com/support/lib"
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+type OrderInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier, for example A-100"`
+}
+
+// Return the shipping status of an order.
+var OrderStatus = harnest.NewTool(func(_ *harnest.Ctx, in OrderInput) (any, error) {
+	order, ok := lib.FindOrder(in.OrderID)
+	// Return a clear not-found message instead of an empty string when the ID is unknown.
+	if !ok {
+		return "Order not found.", nil
+	}
+	return order.Status, nil
+})
+```
+
+```python tools/order_summary.py icon="python"
+from harnest.sdk import tool
+from lib.orders import find_order
+
+
+@tool(description="Return a one-line summary for an order.")
+def order_summary(order_id: str) -> str:
+    """Look up an order from lib/orders.py and format its status and total."""
+    order = find_order(order_id)
+    # Return a clear not-found message when no order matches order_id.
+    if order is None:
+        return "Order not found."
+    return f"{order.id}: {order.status} (${order.total:.2f})"
+```
+
+```ts tools/order_total.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+import { findOrder } from "../lib/orders.js";
+
+export default tool({
+  description: "Return the formatted total for an order.",
+  input: {
+    order_id: s.string("Order identifier, for example A-100"),
+  },
+  /** Look up an order from lib/orders.ts and format its total amount. */
+  async run(_ctx, { order_id }) {
+    const order = findOrder(order_id);
+    // Return a clear not-found message when no order matches order_id.
+    if (!order) return "Order not found.";
+    return order.total.toFixed(2);
+  },
+});
+```
+
+</CodeGroup>
+
+<Note>
+  If you place Python helpers in a folder-local `tools/_lib/orders.py` instead of top-level `lib/orders.py`, import them with `from _lib.orders import find_order` (no leading dot). Harnest loads each unit file with its directory and the project root on `sys.path`, so leading-dot relative imports fail.
+</Note>
+
+### Where shared code lives
+
+Inside unit folders (`tools/`, `tasks/`, `cron/`, `lifecycle/`), Harnest skips any file or directory prefixed with `_` or `.` so folder-local `_lib/` helpers never register as units.
+
+| Language | Where to put shared code | How to import it |
+|---|---|---|
+| Go (`agent.go` and `tools/*.go`) | Top-level `lib/` (`package lib`) or `internal/` in your Go module | Standard module imports from `go.mod` (`<module>/lib` or `<module>/internal/orders`); reflect structs with `harnest.SchemaFor[lib.T]()` |
+| Python (`agent.py` and `tools/*.py`) | Top-level `lib/` (shared project-wide) or folder-local `tools/_lib/` | `from lib.orders import find_order` (or `from _lib.orders import find_order` inside `tools/`) |
+| TypeScript / JavaScript (`agent.ts` and `tools/*.ts`) | Top-level `lib/` (shared project-wide) or folder-local `tools/_lib/` | Relative imports (`../lib/orders.js` or `./_lib/orders.js`, compatible with esbuild and strict `tsc` under `Bundler` or `NodeNext`) |
+
+---
+
+## Shared JSON Schemas in `models/`
+
+When you want declarative, language-neutral JSON Schemas discovered directly into your compiled agent IR (instead of Go structs or Python/TypeScript types in `lib/`), drop `*.schema.json` files into `models/`:
+
+```json models/order.schema.json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "id": { "type": "string" },
+    "status": { "type": "string", "enum": ["pending", "shipped", "delivered"] },
+    "total": { "type": "number" }
+  },
+  "required": ["id", "status", "total"]
+}
+```
+
+Harnest registers every `models/<name>.schema.json` file under `<name>` in `agent-ir.json`'s `dataModels` map. Non-schema files (such as `.go`, `.py`, or `.ts` modules) are ignored by `models/` discovery and belong in `lib/` instead.
+
+---
+
+## Python environments and third-party packages
+
+`harnest.sdk` uses only the Python standard library and runs directly on Python 3.13+ with no virtual environment required. When your Python tools or `lib/` helpers need third-party packages (such as `httpx`, `litellm`, or `boto3`):
+
+1. Create a project `.venv` using Python 3.13+ and install your packages there (or set `HARNEST_PYTHON` to that interpreter). Harnest automatically discovers `.venv/bin/python` when loading Python units.
+2. Install the offline `harnest.sdk` package into that environment with `harnest sdk install python` so tests, scripts, and embedded apps import `harnest.sdk` cleanly.
+3. Run `harnest units sync` whenever you add a unit in a new language so local editor shims in `.harnest/sdk` stay up to date.
+
+---
+
+## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Accept multimodal data" icon="shapes" href="/harnest/build/models-and-libraries/typed-multimodal-contracts">
-    Validate images, audio, video, files, and custom data with Pydantic.
+  <Card title="Imports and editor setup" icon="code" href="/harnest/build/python-imports">
+    Configure Go, Python, and TypeScript SDK imports and IDE completion.
   </Card>
-  <Card title="Store and retrieve media" icon="database" href="/harnest/build/models-and-libraries/store-and-retrieve-media">
-    Choose a named store and access scoped assets.
+  <Card title="Structured output" icon="brackets-curly" href="/harnest/build/agents/structured-output">
+    Define typed response contracts for your agent.
   </Card>
 </CardGroup>
-
-## `lib/`
-
-Import root `lib/` files through `harnest.lib`. Keep discovered tools in `tools/`:
-
-<Steps>
-  <Step title="Create lib/storage/queries.py">
-```python lib/storage/queries.py
-def load_order(order_id: str) -> dict:
-    """Load one order from application storage."""
-
-    return {"order_id": order_id, "status": "processing"}
-```
-  </Step>
-  <Step title="Create tools/lookup_order.py">
-```python tools/lookup_order.py
-from harnest.lib.storage.queries import load_order
-from harnest.agent import tool
-
-@tool
-def lookup_order(order_id: str) -> dict:
-    """Load one order."""
-
-    return load_order(order_id)
-```
-  </Step>
-</Steps>
-
-These imports work in compilation, tests, evaluations, and serving. `lib/` is root-only.
-
-Add third-party packages used by either namespace to the agent's `pyproject.toml`. Add `__init__.py` only for intentional library initialization, not to make discovery work.

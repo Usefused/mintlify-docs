@@ -1,99 +1,129 @@
 ---
-icon: "filter"
-title: "Output policy"
-description: "Control SubAgent narration, tool activity, decision results, provider reasoning, and metadata disclosure."
+title: "Choose what clients see"
+sidebarTitle: "Output policy"
+description: "Show or hide tool calls, thinking, and SubAgent messages in responses."
 ---
 
-Output policy changes which events and metadata Harnest publishes. It does not
-change prompts or model responses.
+While an agent runs, it calls tools, delegates to SubAgents, and may emit reasoning tokens. An output policy controls which execution signals leave the server across HTTP, SSE, WebSockets, AG-UI, and Studio without changing what the agent itself sees or does.
 
-Define one policy in `lifecycle/output.py`. See [OutputPolicy](/harnest/reference/api/output#outputpolicy) for every option and default.
+---
 
-## Choose SubAgent narration
+## Example
 
-| Value | Behavior |
-|---|---|
-| `False` | Hide provisional SubAgent narration; the default |
-| `True` | Publish that narration to neutral transports and the playground |
+Register an output policy in `lifecycle/` using `harnest.Lifecycle.OutputPolicy` (Go), `lifecycle.output_policy` (Python), or `lifecycle.outputPolicy` (TypeScript). This example configures a customer-facing chat policy that hides tool activity and suppresses provider metadata:
 
-```python
-from harnest import lifecycle
-from harnest.output import AgentMetadataMode, OutputPolicy
+<CodeGroup dropdown>
 
-@lifecycle.output_policy
-def output_policy():
-    return OutputPolicy(
-        subagent_messages=True,
-        tool_activity=True,
-        agent_metadata=AgentMetadataMode.NORMALIZED,
-    )
+```go lifecycle/output_policy.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init configures a customer-facing output policy that hides tool activity and metadata.
+func init() {
+	harnest.Lifecycle.OutputPolicy(harnest.OutputPolicy{
+		ToolActivity:      false,
+		AgentMetadataMode: harnest.AgentMetadataModeSuppress,
+	})
+}
 ```
 
-## Choose provider reasoning
+```python lifecycle/output_policy.py icon="python"
+from harnest.sdk import lifecycle
 
-Set `thinking=True` only when callers may receive provider-exposed reasoning and provisional narration.
+lifecycle.output_policy({
+    "tool_activity": False,
+    "agent_metadata_mode": "suppress",
+})
+```
 
-This controls readable ADK thought parts and LangGraph reasoning content. It
-does not enable model reasoning or expose provider signatures.
+```ts lifecycle/output_policy.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
 
-## Choose tool activity
+lifecycle.outputPolicy({
+  toolActivity: false,
+  agentMetadataMode: "suppress",
+});
+```
 
-Set `tool_activity=False` to hide tool progress while keeping execution enabled.
+</CodeGroup>
 
-The default publishes `tool_call` and `tool_result` events. A2A always keeps tool arguments and results private.
+For an internal workbench, enable `ToolActivity`/`tool_activity`/`toolActivity`, `SubagentMessages`/`subagent_messages`/`subagentMessages`, `Thinking`/`thinking`, and set `AgentMetadataMode`/`agent_metadata_mode`/`agentMetadataMode` to `"normalized"`.
 
-## Choose decision results
+---
 
-Decision results stay private by default. Set `decision_results=True` to publish results from [`context.decisions.evaluate(...)`](/harnest/reference/api/decisions#decisioncontext-evaluate) separately from the final answer.
+## Output policy fields
 
-Published events include typed answers, policy outcomes, and timing, excluding request state and raw provider payloads. See [decision event details](/harnest/reference/api/output#decision-events).
+Every field supported on `OutputPolicy`, shown with its default value:
 
-Visibility does not redact values copied into tool results, final responses, or model text, or delete earlier disclosures. Opted-in events can persist in durable output. Direct [`Decisions.evaluate(...)`](/harnest/reference/api/decisions#decisions-evaluate) calls do not publish events.
+<CodeGroup dropdown>
 
-See the [Jev example](/harnest/build/models-and-libraries/typed-decisions/jev)
-for a decision followed by an LLM reply.
+```go Go icon="golang" expandable
+// Register inside func init() in lifecycle/:
+harnest.Lifecycle.OutputPolicy(harnest.OutputPolicy{
+	ToolActivity:            true,                              // default: true        — tool calls, arguments, and results
+	SubagentMessages:        false,                             // default: false       — intermediate messages from SubAgents before final reply
+	Thinking:                false,                             // default: false       — model reasoning/thinking deltas when emitted
+	DecisionResults:         false,                             // default: false       — outputs from typed decisions
+	AgentMetadataMode:       harnest.AgentMetadataModeSuppress, // default: ""          — "suppress", "normalized", or "raw" model/token metadata
+	PersistRawAgentMetadata: false,                             // default: false       — save raw provider metadata on durable run records
+})
+```
 
-## Choose agent metadata
+```python Python icon="python" expandable
+from harnest.sdk import lifecycle
 
-Choose an `agent_metadata` mode on [`OutputPolicy`](/harnest/reference/api/output#outputpolicy).
+lifecycle.output_policy({
+    "tool_activity": True,                # default: True        — tool calls, arguments, and results
+    "subagent_messages": False,           # default: False       — intermediate messages from SubAgents before final reply
+    "thinking": False,                    # default: False       — model reasoning/thinking deltas when emitted
+    "decision_results": False,            # default: False       — outputs from typed decisions
+    "agent_metadata_mode": "suppress",    # default: ""          — "suppress", "normalized", or "raw" model/token metadata
+    "persist_raw_agent_metadata": False,  # default: False       — save raw provider metadata on durable run records
+})
+```
 
-| Mode | Published fields |
-| --- | --- |
-| `AgentMetadataMode.NORMALIZED` (default) | Reported model, provider, finish reason and token counts |
-| `AgentMetadataMode.SUPPRESS` | Hides provider metadata and aggregate usage, including in completion snapshots |
-| `AgentMetadataMode.RAW` | Normalized fields plus the [native provider payload](/harnest/reference/api/output#raw-metadata) |
+```ts TypeScript icon="js" expandable
+import { lifecycle } from "@harnest/sdk";
 
-For a durable run, completion snapshots follow the declaration’s [retention period](/harnest/runtime/durable-execution#choose-what-to-record) and are limited to 4 MiB. To retain raw metadata, set both `agent_metadata=AgentMetadataMode.RAW` and `persist_raw_agent_metadata=True`.
+lifecycle.outputPolicy({
+  toolActivity: true,                // default: true        — tool calls, arguments, and results
+  subagentMessages: false,           // default: false       — intermediate messages from SubAgents before final reply
+  thinking: false,                   // default: false       — model reasoning/thinking deltas when emitted
+  decisionResults: false,            // default: false       — outputs from typed decisions
+  agentMetadataMode: "suppress",     // default: ""          — "suppress", "normalized", or "raw" model/token metadata
+  persistRawAgentMetadata: false,    // default: false       — save raw provider metadata on durable run records
+});
+```
+
+</CodeGroup>
+
+<Note>
+  In Go, `harnest.OutputPolicy` uses plain `bool` fields, so omitting `ToolActivity` sets it to `false` and hides tool calls and results. When changing other fields while keeping `ToolActivity: true`, start from `policy := harnest.DefaultOutputPolicy()`, update the fields you need, and pass `policy` to `harnest.Lifecycle.OutputPolicy(policy)`.
+</Note>
+
+The final assistant reply is always returned. If the model copies sensitive data from a tool result into its final text, hiding tool activity will not conceal it—return only safe data from your tools or redact it in an `after_tool` hook.
+
+[A2A](/harnest/runtime/a2a) endpoints are stricter and never forward raw tool inputs or outputs to remote agents.
+
+---
+
+## Metadata modes
+
+| Mode value | Go constant | Clients receive |
+|---|---|---|
+| `"suppress"` | `harnest.AgentMetadataModeSuppress` | No model or token metadata. |
+| `"normalized"` | `harnest.AgentMetadataModeNormalized` | Normalized model name, provider, stop reason, and token counts. |
+| `"raw"` | `harnest.AgentMetadataModeRaw` | Full raw metadata emitted by the model provider. |
 
 <Warning>
-  Raw metadata can include provider identifiers and reasoning annotations. Every enabled neutral transport can expose it, and remote A2A stores can retain it. Restrict access to authorized callers. Playground trace history excludes raw values.
+  `"raw"` (`harnest.AgentMetadataModeRaw`) can expose internal request IDs and provider reasoning fields. Enable it only for trusted internal clients.
 </Warning>
 
-## What remains visible
+---
 
-| Event | Default | Suppression control |
-|---|---:|---|
-| Root-agent messages | Visible | Always visible |
-| Tool calls and results | Visible | `tool_activity=False` |
-| Final answer or structured result | Visible | Always visible |
-| Intermediate SubAgent narration | Hidden | `subagent_messages=False` |
-| Decision results | Hidden | `decision_results=False` |
-| Provider-exposed reasoning | Hidden | `thinking=False` |
-| Model/provider metadata and usage | Visible, normalized | `agent_metadata=AgentMetadataMode.SUPPRESS` |
+## Good to know
 
-<Warning>
-  Intermediate narration may be provisional and later revised. Use
-  `True` only when your product deliberately presents progress.
-</Warning>
-
-Use keyword arguments, booleans, and [`AgentMetadataMode`](/harnest/reference/api/output#agentmetadatamode) values. For older positional or string forms, run `harnest upgrade AGENT_DIR --apply`.
-
-## Scope
-
-| Property | Rule |
-|---|---|
-| Factory | Synchronous and zero-argument |
-| Allowed | Zero or one per root agent |
-| Frameworks | Managed and advanced roots through neutral routes |
-| Native routes | Framework-owned |
-| Tests | Does not change authored fixtures |
+- To modify or block content, use a [lifecycle hook](/harnest/runtime/lifecycle/invocation-hooks). Output policy only filters visibility.
+- Telemetry traces are configured independently. See [telemetry](/harnest/runtime/telemetry).
+- See the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk) for full `OutputPolicy` types.

@@ -1,128 +1,189 @@
 ---
-title: "Use it in your app"
-sidebarTitle: "Use it in your app"
-description: "Install the generated package and stand up a client your application can hold."
+title: "Initialize the Runtime SDK"
+sidebarTitle: "Use in your app"
+description: "Configure @fused/runtime, fused-runtime, and fused-go with zero-secret OIDC auto-minting, one-off token minting, and depth-1 substitute delegation."
 ---
 
-The CLI builds and ships the SDK. Your application is what actually calls it. This page gets the package installed and a client running; [run an operation](/app/run-an-operation) is the call itself.
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-The generated SDK is an npm package, a Python package, or a Go module. It opens a shared gRPC connection to your Fused deployment for physical service calls. Hosted Unified App calls use Fused's HTTP endpoint.
+Once you have installed the [static Runtime SDK](/app/runtime-sdks) and synced local types, initialize one shared client in your service or agent orchestrator.
 
-## Install it
+## Configure zero-secret OIDC authentication (`auth: oidc(...)`)
 
-`app download <name@version>` extracts the package to `fused-sdks/<name>`. The `app apply --download` convenience form does the same after an explicit apply. The package is not published anywhere, so install it from that path.
+In production, configure `auth: oidc({ grant })`. The SDK automatically detects your runtime environment's OIDC identity assertion—**Kubernetes projected ServiceAccount token**, **GitHub Actions OIDC**, **GCP metadata identity token**, or **AWS EKS Web Identity / IRSA**—exchanges it at `POST /v1/tokens/exchange`, caches the short-lived Ed25519 JWT strictly in memory, and refreshes it ahead of expiry.
 
-<CodeGroup>
+<Tabs>
+  <Tab title="TypeScript (@fused/runtime)">
+    ```typescript
+    import { createFused, oidc } from "@fused/runtime";
+    import "./fused/generated";
 
-```bash TypeScript
-cd fused-sdks/support-sdk
-npm install && npm run build
+    // Auto-detects workload OIDC assertions and refreshes short-lived Ed25519 JWTs in memory.
+    export const fused = createFused({
+      engineUrl: process.env.FUSED_ENGINE_URL!,
+      auth: oidc({ grant: "billing-workload" }),
+    });
+    ```
+  </Tab>
+  <Tab title="Python (fused-runtime)">
+    ```python
+    import os
+    from fused_runtime import create_async_fused, create_fused, oidc
 
-cd ../../
-npm install ./fused-sdks/support-sdk
-```
+    # Synchronous client (stdlib HTTP, zero dependencies)
+    fused = create_fused(
+        engine_url=os.environ["FUSED_ENGINE_URL"],
+        auth=oidc(grant="billing-workload"),
+    )
 
-```bash Python
-pip install ./fused-sdks/support-sdk
-```
+    # Asynchronous client for asyncio apps
+    async_fused = create_async_fused(
+        engine_url=os.environ["FUSED_ENGINE_URL"],
+        auth=oidc(grant="billing-workload"),
+    )
+    ```
+  </Tab>
+  <Tab title="Go (fused-go)">
+    ```go
+    package runtimeclient
 
-```bash Go
-# Run from your application's existing Go module to use the downloaded SDK locally.
-FUSED_SDK_MODULE=$(cd ./fused-sdks/support-sdk && go list -m)
-go mod edit -require="${FUSED_SDK_MODULE}@v0.0.0"
-go mod edit -replace="${FUSED_SDK_MODULE}=./fused-sdks/support-sdk"
-```
+    import (
+    	"os"
 
-</CodeGroup>
+    	fused "github.com/Usefused/fused-go"
+    )
 
-Go requires version 1.24 or later. After importing the generated module in your application, run `go mod tidy`. Use the exact module path from its `go.mod` or generated README; it includes a suffix derived from the SDK name.
+    // NewClient initializes one goroutine-safe Fused client authenticated via OIDC workload identity.
+    func NewClient() (*fused.Client, error) {
+    	return fused.New(fused.Config{
+    		EngineURL: os.Getenv("FUSED_ENGINE_URL"),
+    		Auth: fused.OIDC(fused.OIDCConfig{
+    			Grant: "billing-workload",
+    		}),
+    	})
+    }
+    ```
+  </Tab>
+</Tabs>
 
-Vendor the package, or publish it to your own private registry. The generated `package.json`, `pyproject.toml`, or `go.mod` records its package identity.
+### Explicit OIDC assertion adapters & local dev
 
-## Create the client
+You can also select an explicit workload adapter instead of auto-detection, or use `cliDevAuth` during local development:
 
-One client, one gRPC channel, shared by every service on it.
+<ExpandableTable preview={3}>
 
-<CodeGroup>
+| Environment | TypeScript | Python | Go |
+|---|---|---|---|
+| Kubernetes SA | `k8sServiceAccount({ path? })` | `k8s_service_account(path=...)` | `fused.K8sServiceAccount(paths...)` |
+| GitHub Actions | `githubActions({ audience? })` | `github_actions(...)` | `fused.GitHubActions(opts...)` |
+| GCP Cloud Run / GKE / GCE | `gcpMetadata({ audience? })` | `gcp_metadata(...)` | `fused.GCPMetadata(opts...)` |
+| AWS EKS / IRSA | `awsWebIdentity({ tokenFile? })` | `aws_web_identity(...)` | `fused.AWSWebIdentity(files...)` |
+| Custom assertion source | `custom(fn)` | `custom(fn)` | custom `fused.AssertionProvider` |
+| Local dev (`fused-cli grant mint`) | `cliDevAuth({ grant })` | `cli_dev_auth(grant=...)` | `fused.CLIDevAuth(fused.CLIDevAuthConfig{Grant: ...})` |
 
-```typescript TypeScript
-import { FusedSDK } from 'support-sdk';
+</ExpandableTable>
 
-const sdk = new FusedSDK({
-  grpcUrl: process.env.FUSED_ENGINE_GRPC_URL,
-  token: process.env.FUSED_APP_TOKEN!,
-});
-```
+<Note>
+  `cliDevAuth` requires `FUSED_ALLOW_CLI_DEV_AUTH=1` in your local environment and fails closed if accidentally deployed to production. Static break-glass tokens (`token: process.env.FUSED_EXECUTION_TOKEN`) are mutually exclusive with `auth` and should only be used when OIDC is unavailable.
+</Note>
 
-```python Python
-import os
-from fused.support_sdk import FusedSDK
+## Mint one-off narrowed tokens (`fused.auth.mint`)
 
-sdk = FusedSDK({
-    "grpc_url": os.environ["FUSED_ENGINE_GRPC_URL"],
-    "token": os.environ["FUSED_APP_TOKEN"],
-})
-```
+When an orchestrator using `auth: oidc(...)` needs to mint a separate, short-lived narrowed JWT for an end-user MCP agent session—without mutating the orchestrator's own cached token—call `fused.auth.mint(...)`:
 
-```go Go
-package main
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    // Mint a user-locked, MCP-only JWT using the user's verified OIDC actorToken.
+    const agentJwt = await fused.auth.mint({
+      transports: ["mcp"],
+      allow: ["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+      actorToken: req.headers.authorization?.replace(/^Bearer\s+/i, ""),
+      expiresIn: 600,
+    });
+    // Hand agentJwt.accessToken to the agent's POST /mcp client configuration.
+    ```
+  </Tab>
+  <Tab title="Python">
+    ```python
+    agent_jwt = fused.auth.mint(
+        transports=["mcp"],
+        allow=["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+        actor_token=end_user_oidc_jwt,
+        expires_in=600,
+    )
+    ```
+  </Tab>
+  <Tab title="Go">
+    ```go
+    expires := 600
+    agentJWT, err := client.MintToken(ctx, fused.MintTokenRequest{
+    	Transports: []fused.RuntimeTransport{fused.TransportMCP},
+    	Allow:      []string{"acme-billing:getInvoice", "billing-ops:refundInvoice"},
+    	ActorToken: endUserOIDCJWT,
+    	ExpiresIn:  &expires,
+    })
+    ```
+  </Tab>
+</Tabs>
 
-import (
-	"context"
-	"log"
-	"os"
+## Derive depth-1 substitute tokens (`fused.tokens.createSubstitute`)
 
-	fusedsdk "fused.local/support-sdk-01e60d53"
-)
+When a Grant enables `canDelegate: true`, an orchestrator holding a delegable root token can derive a depth-1 narrowed substitute token (`POST /v1/tokens/substitute`, `canDelegate: false`) strictly via the SDK:
 
-// main opens one authenticated client for the generated support-sdk package.
-func main() {
-	ctx := context.Background()
-	sdk, err := fusedsdk.New(ctx, fusedsdk.Config{
-		EngineURL: os.Getenv("FUSED_ENGINE_GRPC_URL"),
-		Token:     os.Getenv("FUSED_APP_TOKEN"),
-	})
-	// Do not use the client unless its immutable app handshake succeeds.
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer sdk.Close(ctx)
-
-	// Call the service methods listed in the generated README here.
-}
-```
-
-</CodeGroup>
-
-`token` (`Token` in Go) is the execution token from apply. In TypeScript and Python, the optional gRPC address falls back to `FUSED_ENGINE_GRPC_URL`, then `FUSED_ENGINE_URL`, then localhost. Set it explicitly; [the fallback has a trap](/app/build-an-sdk#point-the-client-at-the-engine).
-
-The Go import above is for an SDK named `support-sdk`; replace it with the module path in your generated `go.mod`. `Config.EngineURL` takes Fused's gRPC address. Set `Config.HTTPURL` to the HTTP address when calling hosted Unified Apps.
-
-## Shut it down
-
-The channel is long-lived, so close it when your process does. Go uses `sdk.Close(ctx)`, as shown by the deferred call above.
-
-<CodeGroup>
-
-```typescript TypeScript
-process.on('SIGTERM', () => sdk.close());
-```
-
-```python Python
-async with FusedSDK(config) as sdk:
-    ...
-
-# or explicitly
-await sdk.close()
-```
-
-</CodeGroup>
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    const sub = await fused.tokens.createSubstitute({
+      name: `triage-agent-${endUserRef}`,
+      allow: ["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+      events: [],
+      transports: ["mcp"],
+      bindings: [
+        { service: "acme-billing", authName: "acme_oauth", endUserRef },
+      ],
+      expiresIn: 900,
+      rateLimitRpm: 20,
+    });
+    ```
+  </Tab>
+  <Tab title="Python">
+    ```python
+    sub = fused.tokens.create_substitute({
+        "name": f"triage-agent-{end_user_ref}",
+        "allow": ["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+        "events": [],
+        "transports": ["mcp"],
+        "bindings": [
+            {"service": "acme-billing", "auth_name": "acme_oauth", "end_user_ref": end_user_ref},
+        ],
+        "expires_in": 900,
+        "rate_limit_rpm": 20,
+    })
+    ```
+  </Tab>
+  <Tab title="Go">
+    ```go
+    ttl := 900
+    rpm := 20
+    sub, err := client.Tokens().CreateSubstitute(ctx, fused.CreateSubstituteTokenRequest{
+    	Name:         "triage-agent-" + endUserRef,
+    	Allow:        []string{"acme-billing:getInvoice", "billing-ops:refundInvoice"},
+    	Events:       []string{},
+    	Transports:   []fused.RuntimeTransport{fused.TransportMCP},
+    	Bindings:     []fused.SubstituteTokenBinding{{Service: "acme-billing", AuthName: "acme_oauth", EndUserRef: endUserRef}},
+    	ExpiresIn:    &ttl,
+    	RateLimitRPM: &rpm,
+    })
+    ```
+  </Tab>
+</Tabs>
 
 <CardGroup cols={2}>
-  <Card title="Run an operation" icon="code" href="/app/run-an-operation">
-    The call itself: what you pass, what comes back, and what can go wrong.
+  <Card title="Run operations" icon="code" href="/app/run-an-operation">
+    Execute native service operations and Fused Apps with `fused.call` and `fused.executeRaw`.
   </Card>
-  <Card title="Receive events" icon="webhook" href="/app/receive-events">
-    The other half of your application code: reacting to what the provider sends you.
+  <Card title="Stream webhook events" icon="webhook" href="/app/receive-events">
+    Consume verified bucket webhooks over `GET /v1/events/stream`.
   </Card>
 </CardGroup>

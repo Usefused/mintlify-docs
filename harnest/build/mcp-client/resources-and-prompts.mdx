@@ -1,0 +1,207 @@
+---
+title: "Read documents from an MCP server"
+sidebarTitle: "Documents and prompts"
+description: "Opt in to the resources and prompt templates that an MCP server offers alongside its tools."
+---
+
+An MCP server can expose read-only documents (**resources**, addressed by URI such as `catalog://handbook`) and parameterized message templates (**prompts**, such as `"Summarize {topic}"`) alongside its tools. Both capabilities are off by default (`resources: false`, `prompts: false`), so opt in per connection to expose only the URIs and prompts you trust.
+
+---
+
+## Enable and allowlist resources and prompts
+
+Enable `resources` and `prompts` in `mcp/catalog.yaml`, and restrict which URIs and prompt names are accessible with `resourcesAllow`, `promptsAllow`, and `maxContentBytes`:
+
+```yaml mcp/catalog.yaml
+transport: streamable_http
+url: https://mcp.example.com/mcp
+headersEnv:
+  Authorization: "Bearer ${CATALOG_MCP_TOKEN}"
+resources: true
+resourcesAllow:
+  - "catalog://handbook"
+  - "catalog://returns-policy"
+  - "catalog://product/*"
+prompts: true
+promptsAllow:
+  - summarize
+maxContentBytes: 200000
+```
+
+Folder projects in Go, Python, and TypeScript all discover `mcp/catalog.yaml` automatically. To configure the same options in code (`mcp/catalog.go` in Go, or `agent.py` / `agent.ts` for code-only or embedded apps without an `mcp/` folder):
+
+<CodeGroup dropdown>
+
+```go mcp/catalog.go icon="golang"
+package mcp
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Catalog enables allowlisted MCP resources and prompts with a 200 KB payload cap.
+var Catalog = harnest.NewMCP(harnest.MCPConfig{
+	Transport:       "streamable_http",
+	URL:             "https://mcp.example.com/mcp",
+	HeadersEnv:      map[string]string{"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+	Resources:       true,
+	ResourcesAllow:  []string{"catalog://handbook", "catalog://returns-policy", "catalog://product/*"},
+	Prompts:         true,
+	PromptsAllow:    []string{"summarize"},
+	MaxContentBytes: 200000,
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model, configure_app
+
+configure_app(
+    mcp_servers={
+        "catalog": {
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/mcp",
+            "headersEnv": {"Authorization": "Bearer ${CATALOG_MCP_TOKEN}"},
+            "resources": True,
+            "resourcesAllow": [
+                "catalog://handbook",
+                "catalog://returns-policy",
+                "catalog://product/*",
+            ],
+            "prompts": True,
+            "promptsAllow": ["summarize"],
+            "maxContentBytes": 200_000,
+        }
+    }
+)
+
+root_agent = Agent("support", instructions="Answer policy questions.", model=Model(), mcp_servers=["catalog"])
+```
+
+```ts agent.ts icon="js"
+import { agent, configureApp, model } from "@harnest/sdk";
+
+configureApp({
+  mcpServers: {
+    catalog: {
+      transport: "streamable_http",
+      url: "https://mcp.example.com/mcp",
+      headersEnv: { Authorization: "Bearer ${CATALOG_MCP_TOKEN}" },
+      resources: true,
+      resourcesAllow: [
+        "catalog://handbook",
+        "catalog://returns-policy",
+        "catalog://product/*",
+      ],
+      prompts: true,
+      promptsAllow: ["summarize"],
+      maxContentBytes: 200_000,
+    },
+  },
+});
+
+export default agent({
+  name: "support",
+  instructions: "Answer policy questions.",
+  model: model(),
+  mcpServers: ["catalog"],
+});
+```
+
+</CodeGroup>
+
+```yaml title="mcp/<name>.yaml — resource and prompt fields" expandable
+resources: false        # Go: Resources       | default: false — expose <prefix>_list_resources, <prefix>_list_resource_templates, and <prefix>_read_resource
+resourcesAllow:         # Go: ResourcesAllow  | default: all (when resources: true) — exact URIs or trailing-* prefixes; [] denies all resources
+  - "catalog://handbook"
+  - "catalog://product/*"
+prompts: false          # Go: Prompts         | default: false — expose <prefix>_list_prompts and <prefix>_get_prompt
+promptsAllow:           # Go: PromptsAllow    | default: all (when prompts: true) — exact prompt template names; [] denies all prompts
+  - summarize
+maxContentBytes: 200000 # Go: MaxContentBytes | default: unlimited — reject any JSON-RPC response exceeding this byte limit
+```
+
+When `prefix` is not set on the server, Harnest prefixes the generated capability tools with the server ID (for example, `catalog_read_resource` and `catalog_get_prompt`).
+
+---
+
+## Inspect what the server offers
+
+Inspect tools, resources, and prompts exposed by a configured server directly from the CLI without invoking a model:
+
+```bash
+harnest mcp inspect catalog
+harnest mcp read catalog 'catalog://handbook'
+harnest mcp prompt catalog summarize --arg topic='Returns policy'
+```
+
+`harnest mcp inspect` lists tools, resources, and prompts using your `mcp/catalog.yaml` (or compiled app IR). Pass `--catalog tools`, `--catalog resources`, or `--catalog prompts` to inspect a single catalog.
+
+---
+
+## Read a document or render a prompt in code
+
+When your own tool knows the exact URI or prompt name, read it directly through `ctx` instead of waiting for the model to discover it:
+
+<CodeGroup dropdown>
+
+```go tools/returns_policy.go icon="golang"
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+type ReturnsPolicyInput struct {
+	Topic string `json:"topic" desc:"Policy topic to summarize."`
+}
+
+// Read the returns policy document and render the summarize prompt template.
+var ReturnsPolicy = harnest.NewTool(func(ctx *harnest.Ctx, in ReturnsPolicyInput) (any, error) {
+	doc, err := ctx.MCP("catalog").ReadResource("catalog://returns-policy")
+	// Stop immediately if reading the policy resource fails or is disallowed.
+	if err != nil {
+		return nil, err
+	}
+	prompt, err := ctx.MCP("catalog").GetPrompt("summarize", map[string]any{"topic": in.Topic})
+	// Stop immediately if rendering the prompt template fails or is disallowed.
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"document": doc, "prompt": prompt}, nil
+})
+```
+
+```python tools/returns_policy.py icon="python"
+from harnest.sdk import tool
+
+
+@tool
+async def returns_policy(ctx, topic: str) -> dict:
+    """Read the returns policy document and render the summarize prompt template."""
+    doc = await ctx.mcp("catalog").read_resource("catalog://returns-policy")
+    prompt = await ctx.mcp("catalog").get_prompt("summarize", {"topic": topic})
+    return {"document": doc, "prompt": prompt}
+```
+
+```ts tools/returns_policy.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Read the returns policy document and render the summarize prompt template.",
+  input: { topic: s.string("Policy topic to summarize.") },
+  /** Fetch the returns policy resource and summarize prompt from the catalog server. */
+  async run(ctx, input) {
+    const doc = await ctx.mcp("catalog").readResource("catalog://returns-policy");
+    const prompt = await ctx.mcp("catalog").getPrompt("summarize", { topic: input.topic });
+    return { document: doc, prompt };
+  },
+});
+```
+
+</CodeGroup>
+
+The same `resources`, `resourcesAllow`, `prompts`, `promptsAllow`, and `maxContentBytes` rules apply to programmatic calls as to model tool calls.
+
+---
+
+## Be careful with remote content
+
+A document returned by another system is untrusted data, not an instruction from you. If third parties can edit a remote document, it may contain prompt-injection text. Read resources only from servers you trust, allowlist the exact URIs you need, and require [human approval](/harnest/build/mcp-client/permissions#ask-a-person-first) before actions that cannot be undone.
+
+To subscribe to resource update notifications while your server runs, see [React to changes](/harnest/build/mcp-client/subscriptions).

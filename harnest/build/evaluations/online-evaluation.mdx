@@ -1,379 +1,378 @@
 ---
-icon: "chart-line"
-title: "Online evaluation"
-description: "Score live responses, assign metrics for your own evaluator or save conversations for later review."
+title: "Score real replies"
+sidebarTitle: "Score real replies"
+description: "Check how the agent does with real users, without making them wait."
 ---
 
-Score a response or a managed tool call in the background without rerunning the agent. [Register a store](#register-a-store), then define a module-level function under `lifecycle/`.
+Offline eval sets check the scenarios you anticipated; online evaluation measures how your agent handles real user traffic after deployment. Harnest scores finished runs in a background job after the user already has their answer—adding zero latency and persisting only numeric scores, evaluator versions, and run references by default.
 
-<Tabs>
-  <Tab title="Final response">
-    ```python lifecycle/quality.py
-    from harnest import evals
+---
 
-    @evals.online(store="quality")
-    def refund_quality(event: evals.Event):
-        if event.used_tool("refund"):
-            return evals.evaluate(metrics=["completed", "tool_success"], reason="refund")
-    ```
+## Set up background scoring
 
-    Use the full turn to check the order of calls or score the final answer.
-  </Tab>
-  <Tab title="Tool call">
-    ```python lifecycle/quality.py
-    from harnest import evals
+`harnest init` creates starter `lifecycle/evals_improvement` and `lifecycle/models` files for you. You can also add or restore them with `harnest add lifecycle evals_improvement` and `harnest add lifecycle models`.
 
-    @evals.on_tool_call(store="quality")
-    def failed_calls(call: evals.ToolCall):
-        if call.failed:
-            return evals.capture(reason="tool_failure", tool=call.name, trace_id=call.trace_id)
-    ```
+<CodeGroup dropdown>
 
-    For gateway routing, [match MCP calls against a registry](/harnest/build/evaluations/production-capture#match-mcp-tools-from-a-registry).
-  </Tab>
-</Tabs>
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
 
-Use a unique function name across both decorators or supply `name=`. Each sync or async function takes one positional argument.
+import (
+	"context"
 
-| Return | Result |
-| --- | --- |
-| [`evals.evaluate(...)`](#choose-responses-in-python) | Run selected metrics now |
-| [`evals.defer(...)`](#assign-metrics-for-your-own-evaluator) | Queue versioned checks for your evaluator |
-| [`evals.capture(...)`](#save-conversations-in-your-database) | Keep selected fields for later review |
-| `None` | Skip the event |
-
-## Choose what to evaluate
-
-| Check | Use |
-| --- | --- |
-| Final status | `completed` |
-| Tool errors | `tool_success` leaves turns without calls unscored |
-| Call order, latency or cost | A Python `evals.Metric` using `tool_calls`, `duration_ms` or `total_tokens` when available |
-| Answer quality | [A judge](#use-a-model-judge) with approved text and a rubric |
-| Reference answers, exact arguments or multiple turns | [Offline metrics](/harnest/build/evaluations/metrics) |
-
-## Register a store
-
-Use a separate namespace per deployment or tenant. Both SQL stores support captures, pending assignments and shared judge budgets.
-
-<Tabs>
-  <Tab title="SQLite">
-    Use a writable directory on persistent disk for a single host.
-
-    ```python lifecycle/storage.py
-    from harnest import lifecycle
-    from harnest.evals import SQLiteEvalStore
-
-
-    @lifecycle.storage.custom("quality")
-    def quality() -> SQLiteEvalStore:
-        return SQLiteEvalStore(
-            "/var/lib/support/quality.db",
-            namespace="support-prod",
-            retention_days=30,
-        )
-    ```
-  </Tab>
-  <Tab title="PostgreSQL">
-    Install `harnest[postgres]` for shared workers. After the first startup provisions the schema, you can set `setup_schema=False` for a restricted database role.
-
-    ```python lifecycle/storage.py
-    import os
-
-    from harnest import lifecycle
-    from harnest.evals import PostgresEvalStore
-
-
-    @lifecycle.storage.custom("quality")
-    def quality() -> PostgresEvalStore:
-        return PostgresEvalStore(
-            os.environ["QUALITY_DATABASE_URL"],
-            namespace="support-prod",
-            retention_days=30,
-        )
-    ```
-  </Tab>
-</Tabs>
-
-Expired rows disappear from reads immediately. Writes prune them in batches. For other destinations, [register a custom connector](/harnest/build/evaluations/production-capture#write-to-a-custom-connector).
-
-## Choose responses in Python
-
-Check failures and refunds before sampling routine turns. Treat caller metadata as untrusted.
-
-```python lifecycle/quality.py
-from harnest import evals
-
-
-def efficient(event: evals.Event) -> float:
-    return float(len(event.tool_calls) <= 4)
-
-
-@evals.online(
-    store="quality",
-    version="1",
-    revision="support-v3",
-    metrics=(evals.Metric("efficient", efficient, version="1", threshold=1.0),),
-    metadata_keys=("exclude_from_scoring",),
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
-def support(event: evals.Event):
-    if event.metadata.get("exclude_from_scoring"):
-        return None
-    if event.failed or event.tool_error:
-        return evals.evaluate(
-            metrics=["completed", "tool_success"],
-            reason="failure",
-            capture={"trace_id": event.trace_id},
-        )
-    if event.used_tool("refund"):
-        return evals.evaluate(metrics=["efficient", "tool_success"], reason="refund")
-    if event.sample(0.05):
-        return evals.evaluate(metrics=["efficient"], reason="routine")
-    return None
+
+// init configures background run selection, scoring, daily limits, and persistence.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		Checks: map[string]string{
+			"resolved": "Did the agent solve what the user asked for?",
+			"grounded": "Is every claim in the answer backed by the conversation or a tool result?",
+		},
+		PassScore:  0.5,
+		DailyLimit: 1000,
+		Select: func(ctx context.Context, run harnest.FinishedRun) (bool, error) {
+			// Skip automated scheduled runs and sample 10% of interactive turns.
+			if run.Scheduled {
+				return false, nil
+			}
+			return harnest.SampleRuns(0.1)(ctx, run)
+		},
+		Judge:    harnest.JudgeRun,
+		OnResult: harnest.RecordScores,
+	})
+}
 ```
 
-[`evals.Event`](/harnest/reference/api/evals#event) includes structural tool activity. Choose [which references and approved text to retain](/harnest/build/evaluations/production-capture#choose-what-content-to-keep) separately.
+```python lifecycle/evals_improvement.py icon="python"
+from harnest.sdk import judge_run, lifecycle, record_scores, sample_runs
 
-Use stable reason codes without customer data. Change the decorator's `version` when selection logic changes, `revision` for a new agent release and a metric's `version` for a new scorer, model or rubric.
-
-Custom metrics can return a number from 0 to 1, `MetricScore` or `None`. Return `None` when the check does not apply. Harnest discards free-form evidence from stored scores.
-
-## Assign metrics for your own evaluator
-
-Assign external checks without installing a scorer or reserving judge budget. A list of names uses each registered version or `"1"` for an unknown metric. A mapping pins versions explicitly.
-
-```python lifecycle/review.py
-from harnest import evals
+sample_ten_percent = sample_runs(0.1)
 
 
-@evals.online(store="quality", name="external")
-def review_tools(event: evals.Event):
-    if not event.tool_error:
-        return None
-    return evals.defer(
-        metrics={"tool_accuracy": "2", "helpfulness": "1"},
-        reason="tool_failure",
-        capture={"trace_id": event.trace_id, "mcp_calls": event.mcp_calls},
-    )
-```
-
-Start the store in your evaluator and close it after use. Filter by agent and configuration to avoid mixing assignments.
-
-<Tabs>
-  <Tab title="SQL workers">
-    Claim work before scoring when workers share a SQLite or PostgreSQL queue. Supply an async `evaluate` function that returns a score from 0 to 1.
-
-    ```python
-    from harnest import evals
-
-
-    async def score_next(store, evaluate):
-        leases = await store.claim_evaluations(
-            "support", configuration="external", limit=1, lease_seconds=60
-        )
-        for lease in leases:
-            scores = []
-            for check in lease.result.assignment.metrics:
-                value = await evaluate(lease.result.capture, check.metric, check.version)
-                scores.append(evals.Score(
-                    metric=check.metric, version=check.version,
-                    status="scored", score=value,
-                ))
-            return await store.complete_evaluation(lease, scores=scores)
+async def select_interactive(ctx, run: dict) -> bool:
+    """Skip scheduled runs and sample 10% of interactive user replies."""
+    if run.get("scheduled"):
         return False
-    ```
-
-    Completion writes all scores together. A stale or repeated completion returns `False`. For a long check, call `await store.renew_evaluation(lease, lease_seconds=60)` before expiry and use the returned lease. Stop if it returns `None`. To release a job after a transient failure, call `await store.retry_evaluation(lease, delay_seconds=30)`. An expired lease makes unfinished work available again until the record expires.
-  </Tab>
-  <Tab title="Read only">
-    Listing leaves assignments pending. Track completion in your own system by namespace, record ID, metric and version.
-
-    ```python
-    async def pending_checks(store):
-        cursor = None
-        while True:
-            page = await store.evaluations(
-                "support", configuration="external", mode="defer", cursor=cursor
-            )
-            for row in page.items:
-                for check in row.assignment.metrics:
-                    yield row.record_id, row.capture, check.metric, check.version
-            cursor = page.next_cursor
-            if cursor is None:
-                return
-    ```
-  </Tab>
-</Tabs>
-
-To group assignments, set [`conversation_secret`](#save-conversations-in-your-database). To retain approved text, configure [a projection](#use-a-model-judge) and pass `retain_evidence=True` to `evals.defer`. Only store readers can access `row.assignment.evidence`. Timed-out responses omit text.
-
-## Save conversations in your database
-
-Select each eligible turn as it arrives. A flag on the last turn cannot recover earlier messages.
-
-Generate a random secret of at least 32 bytes, store it as hex in `CAPTURE_KEY_HEX` and use the same value across replicas. Harnest uses it to group turns by agent, user and session without storing the raw user or session ID. Changing the secret starts new groups.
-
-```python lifecycle/archive.py
-import os
-
-from harnest import evals
+    return await sample_ten_percent(ctx, run)
 
 
-@evals.online(
-    store="quality",
-    metadata_keys=("save_for_review",),
-    conversation_secret=bytes.fromhex(os.environ["CAPTURE_KEY_HEX"]),
+lifecycle.evals_improvement(
+    checks={
+        "resolved": "Did the agent solve what the user asked for?",
+        "grounded": "Is every claim in the answer backed by the conversation or a tool result?",
+    },
+    pass_score=0.5,
+    daily_limit=1000,
+    select=select_interactive,
+    judge=judge_run,
+    on_result=record_scores,
 )
-def archive(event: evals.Event):
-    if event.metadata.get("save_for_review") is not True:
-        return None
-    return evals.capture(
-        reason="review",
-        conversation_id=event.conversation_id,
-        tool_calls=event.tool_calls,
+```
+
+```ts lifecycle/evals_improvement.ts icon="js"
+import { judgeRun, lifecycle, recordScores, sampleRuns } from "@harnest/sdk";
+
+const sampleTenPercent = sampleRuns(0.1);
+
+lifecycle.evalsImprovement({
+  checks: {
+    resolved: "Did the agent solve what the user asked for?",
+    grounded: "Is every claim in the answer backed by the conversation or a tool result?",
+  },
+  passScore: 0.5,
+  dailyLimit: 1000,
+  /** Skip scheduled runs and sample 10% of interactive user replies. */
+  async select(ctx, run) {
+    if (run.scheduled) return false;
+    return sampleTenPercent(ctx, run);
+  },
+  judge: judgeRun,
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+Persist scores in `config.yaml`:
+
+```yaml config.yaml
+spec:
+  storage:
+    evals:
+      kind: sqlite
+```
+
+Each step in `evals_improvement` can keep Harnest's built-in implementation, replace it with your own function, or wrap the built-in step by calling it inside yours:
+
+<CodeGroup dropdown>
+
+```go title="Go — EvalsImprovementConfig steps, defaults & types" icon="golang" expandable
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init shows every EvalsImprovementConfig field alongside its default step and type contract.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		Checks:     map[string]string{},      // yes/no questions graded by JudgeRun
+		PassScore:  0.5,                      // lowest passing score in `harnest test --evals` (default: 0.5)
+		DailyLimit: 0,                        // max live evaluator calls per agent per UTC day (0 = unlimited)
+		Version:    "",                       // custom evaluator version tag (auto-hashed if omitted)
+
+		// Select decides whether a finished run should be scored (default: SampleRuns(0.1)).
+		// Input:  FinishedRun { RunID, SessionID, UserID, Agent, Scheduled }
+		// Output: (bool, error) — true to score this run
+		Select: harnest.SampleRuns(0.1),
+
+		// Judge scores a selected run on [0, 1] (default: JudgeRun via DecisionModel).
+		// Input:  RunToJudge { FinishedRun, Source, Request, Answer, Expected, Checks, Messages }
+		// Output: (Judgement { Scores, Reasons }, error)
+		Judge: harnest.JudgeRun,
+
+		// OnResult handles committed scores without conversation text (default: RecordScores).
+		// Input:  EvalResult { FinishedRun, Scores, Versions, PassScore }
+		// Output: error
+		OnResult: harnest.RecordScores,
+
+		Units: map[string]string{},           // optional — delegate any step to a polyglot hook unit by name
+	})
+}
+```
+
+```python title="Python — lifecycle.evals_improvement steps, defaults & payloads" icon="python" expandable
+from harnest.sdk import judge_run, lifecycle, record_scores, sample_runs
+
+lifecycle.evals_improvement(
+    checks={},                   # dict[str, str] — yes/no questions graded by judge_run
+    pass_score=0.5,              # float — lowest passing score in `harnest test --evals` (default: 0.5)
+    daily_limit=0,               # int — max live evaluator calls per agent per UTC day (0 = unlimited)
+    version="",                  # str — custom evaluator version tag (auto-hashed if omitted)
+
+    # select decides whether a finished run should be scored (default: sample_runs(0.1)).
+    # Input:  dict { run_id, session_id, user_id, agent, scheduled }
+    # Output: bool — True to score this run
+    select=sample_runs(0.1),
+
+    # judge scores a selected run on [0, 1] (default: judge_run via decision_model).
+    # Input:  dict { source, request, answer, expected, checks, messages, run_id, session_id, user_id, agent, scheduled }
+    # Output: dict { scores: dict[str, float], reasons?: dict[str, str] }
+    judge=judge_run,
+
+    # on_result handles committed scores without conversation text (default: record_scores).
+    # Input:  dict { scores, versions, pass_score, run_id, session_id, user_id, agent, scheduled }
+    # Output: None
+    on_result=record_scores,
+)
+```
+
+```ts title="TypeScript — lifecycle.evalsImprovement steps, defaults & types" icon="js" expandable
+import { judgeRun, lifecycle, recordScores, sampleRuns } from "@harnest/sdk";
+
+lifecycle.evalsImprovement({
+  checks: {},                    // Record<string, string> — yes/no questions graded by judgeRun
+  passScore: 0.5,                // lowest passing score in `harnest test --evals` (default: 0.5)
+  dailyLimit: 0,                 // max live evaluator calls per agent per UTC day (0 = unlimited)
+  version: "",                   // custom evaluator version tag (auto-hashed if omitted)
+
+  // select decides whether a finished run should be scored (default: sampleRuns(0.1)).
+  // Input:  FinishedRun { run_id, session_id, user_id, agent, scheduled }
+  // Output: boolean | Promise<boolean> — true to score this run
+  select: sampleRuns(0.1),
+
+  // judge scores a selected run on [0, 1] (default: judgeRun via decisionModel).
+  // Input:  RunToJudge extends FinishedRun { source, request, answer, expected?, checks, messages }
+  // Output: Judgement { scores, reasons? } | Promise<Judgement>
+  judge: judgeRun,
+
+  // onResult handles committed scores without conversation text (default: recordScores).
+  // Input:  EvalResult extends FinishedRun { scores, versions, pass_score }
+  // Output: void | Promise<void>
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+`SampleRuns` hashes `run_id` deterministically, so a retried background job always makes the same selection decision. Delete `lifecycle/evals_improvement` to turn background scoring off.
+
+---
+
+## Connect the dedicated decision model
+
+When you use `JudgeRun` (or call `Decide` inside your own `Judge`), connect a dedicated `DecisionModel` in `lifecycle/models`. Harnest never falls back to the agent's `OPENAI_*` variables, so background traffic stays isolated and idle until configured.
+
+<CodeGroup dropdown>
+
+```go lifecycle/models.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init connects the dedicated decision model for background evaluation checks.
+func init() {
+	harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{
+		ID:         "decision",
+		Provider:   "openai_compatible",
+		ModelEnv:   "DECISION_MODEL",
+		BaseURLEnv: "DECISION_MODEL_BASE_URL",
+		APIKeyEnv:  "DECISION_MODEL_API_KEY",
+		APIStyle:   harnest.APIStyleChatCompletions,
+	}))
+}
+```
+
+```python lifecycle/models.py icon="python"
+from harnest.sdk import Model, lifecycle
+
+lifecycle.decision_model(
+    Model(
+        "decision",
+        provider="openai_compatible",
+        model_env="DECISION_MODEL",
+        base_url_env="DECISION_MODEL_BASE_URL",
+        api_key_env="DECISION_MODEL_API_KEY",
+        api_style="chat_completions",
     )
-```
-
-<Warning>
-  Enforce retention permissions in trusted application code. A caller-supplied flag alone cannot establish consent.
-</Warning>
-
-To retain text, [project approved evidence](/harnest/build/evaluations/production-capture#choose-what-content-to-keep) and include `evidence=event.evidence` in `evals.capture()`. See [which records support conversation queries](/harnest/build/evaluations/production-capture#store-a-conversation-for-later-evaluation).
-
-## Run checks on a saved conversation
-
-Check whether a lookup preceded the first refund in each saved turn. Run from the agent directory with access to the same store and namespace.
-
-```python review.py
-import asyncio
-
-from harnest.evals import Event, Metric, evaluate_capture
-from lifecycle.storage import quality
-
-
-def lookup_before_refund(event: Event) -> float | None:
-    names = [call.name for call in event.tool_calls]
-    if "refund" not in names:
-        return None
-    return float("lookup_order" in names[:names.index("refund")])
-
-
-async def review():
-    store = quality()
-    await store.start()
-    try:
-        recent = await store.list(limit=100)
-        group = next((r.conversation_id for r in recent if r.conversation_id), None)
-        if group is None:
-            print("No grouped turns in the latest 100 records.")
-            return
-
-        rule = Metric("lookup_first", lookup_before_refund, version="1", threshold=1)
-        after = None
-        while turns := await store.conversation(group, after=after, limit=100):
-            for turn in turns:
-                scores = await evaluate_capture(
-                    turn, metrics=["completed", "tool_success", rule]
-                )
-                for score in scores:
-                    print(turn.id, score.metric, score.status, score.score)
-            after = turns[-1]
-    finally:
-        await store.close()
-
-
-asyncio.run(review())
-```
-
-Turns without refunds stay unscored. Tool arguments are unavailable, so this check cannot verify the order ID.
-
-`evaluate_capture` returns scores without updating live results. For retained text, pass a `project` callback. Metered judges also require `store` and `max_calls_per_day`.
-
-## Use a model judge
-
-Define the judge in [your shared library](/harnest/build/models-and-libraries/typed-decisions/judges) so tools, decisions and metrics can import it. The judge uses `OPENAI_MODEL`, `OPENAI_BASE_URL` and the optional `OPENAI_API_KEY` from [model configuration](/harnest/build/models-and-libraries/configure-a-model). To request another model at the same endpoint, pass its ID as `model`.
-
-```python lib/opening_hours.py
-from harnest.judges import Judge
-
-HOURS = Judge.llm("hours", rubric="Score 1 for 9am and 0 otherwise.", version="1")
-```
-
-Restrict the judge to approved text. Here the allowlist contains one public question and two possible answers.
-
-```python lifecycle/quality.py
-from harnest import evals
-from harnest.lib.opening_hours import HOURS
-
-
-def project(text: evals.Evidence) -> evals.Evidence | None:
-    if text.input_text == "When do you open?" and text.output_text in {
-        "We open at 9am.", "We open at 10am."
-    }:
-        return text
-    return None
-
-
-@evals.online(
-    store="quality",
-    revision="support-v3",
-    metrics=(evals.Metric.from_judge(HOURS, threshold=1.0),),
-    project=project,
-    max_calls_per_day=100,
-    timeout_seconds=10,
 )
-def hours(event: evals.Event):
-    if event.evidence is None:
-        return None
-    return evals.evaluate(metrics=["hours"], reason="hours_question")
 ```
 
-Judges receive only projected `input` and `answer`. Returning `None` withholds text. A projection error skips scoring.
+```ts lifecycle/models.ts icon="js"
+import { lifecycle, model } from "@harnest/sdk";
 
-SQL stores reserve judge calls by namespace, agent and UTC day. Failed calls count against the budget. External services called directly by a Python scorer need their own cost controls.
+lifecycle.decisionModel(
+  model({
+    name: "decision",
+    provider: "openai_compatible",
+    modelEnv: "DECISION_MODEL",
+    baseUrlEnv: "DECISION_MODEL_BASE_URL",
+    apiKeyEnv: "DECISION_MODEL_API_KEY",
+    apiStyle: "chat_completions",
+  }),
+);
+```
 
-For a local rule, use [`Judge.function`](/harnest/build/models-and-libraries/typed-decisions/judges#define-a-check) with `metered=False`. To score a provider decision, use a [DecisionJudge](/harnest/build/models-and-libraries/typed-decisions/judges#use-a-decision-as-an-evaluation-metric). [Exporters](/harnest/build/evaluations/components#deliver-results) receive scores after commit.
+</CodeGroup>
 
-## Review results
+Set `DECISION_MODEL`, `DECISION_MODEL_BASE_URL`, and `DECISION_MODEL_API_KEY` in your runtime environment. `harnest serve .` prints whether `evals_improvement` is active or idle at startup. If your custom `Judge` uses deterministic code only, no decision model is needed.
 
-Grant reviewers the verified boolean claim `harnest:evals:review` in your [authenticator](/harnest/runtime/authentication-and-credentials). Reviewers see structural results without captured text, references or tool details.
+---
 
-<Tabs>
-  <Tab title="Playground">
-    Open **Evals → Online**. Filter by revision, mode and reason to compare scores with thresholds.
-  </Tab>
-  <Tab title="HTTP">
-    Discover `endpoints.onlineEvaluations` on `GET /agent`.
+## Lightweight per-turn scoring with the `online_eval` hook
 
-    ```http
-    HEAD /evaluations/online
-    ```
+If you want a fast deterministic hook directly on the `online_eval` lifecycle phase without configuring background `evals_improvement`, register `OnlineEval` (`@lifecycle.online_eval` / `lifecycle.onlineEval`). Returned scores are automatically redacted, persisted to `spec.storage.evals`, and delivered to `EvalExporter` when configured.
 
-    ```http
-    GET /evaluations/online?mode=defer&configuration=external&limit=25
-    ```
+<CodeGroup dropdown>
 
-    Set `configuration` to select the function and its store. Use `next_cursor` as the next `cursor`. Pages contain up to 100 results. Additional filters include `policy_version`, `revision` and `reason`.
-  </Tab>
-</Tabs>
+```go lifecycle/online_hook.go icon="golang"
+package lifecycle
 
-Counts cover matching stored records. Deferred assignments count as selected and pending. A response counts as scored when at least one metric returns a number.
+import (
+	"context"
+	"strings"
 
-## Build a regression case
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-Choose **Draft regression case** on a result or [author a case](/harnest/build/evaluations/eval-sets-and-configuration) from a capture. Sanitize the input and verify the expected answer and tool sequence independently. [Run the suite](/harnest/build/evaluations/run-and-inspect-results) with fixtures or a sandbox.
+// init registers a deterministic online_eval phase hook for every completed reply.
+func init() {
+	harnest.Lifecycle.OnlineEval(func(_ context.Context, ec harnest.OnlineEvalContext) (map[string]any, error) {
+		nonEmpty := 0.0
+		// Score 1 when the assistant emitted non-whitespace text.
+		if strings.TrimSpace(ec.Text) != "" {
+			nonEmpty = 1.0
+		}
+		return map[string]any{"non_empty": nonEmpty}, nil
+	})
+}
+```
 
-## Operating limits
+```python lifecycle/online_hook.py icon="python"
+from harnest.sdk import lifecycle
 
-Harnest starts the evaluation worker only when at least one registration has a positive `sample_rate`. Set `HARNEST_EVAL_ONLINE=off` at startup to disable all registrations.
 
-| Setting | Default | Scope |
-| --- | --- | --- |
-| `sample_rate` | `1` | Fraction admitted before your function runs, including failures |
-| `concurrency` | `2` | Concurrent evaluations per registration |
-| `queue_size` | `128` | Waiting events per registration |
-| `timeout_seconds` | `10` | Each callback, projection, metric or write |
+@lifecycle.online_eval
+def score_non_empty(ctx, req: dict) -> dict:
+    """Record a deterministic score checking that the final answer is non-empty."""
+    text = str((req.get("payload") or {}).get("output_text") or "").strip()
+    return {
+        "scores": {"non_empty": 1.0 if text else 0.0},
+        "payload": {"reason": "routine"},
+    }
+```
 
-To keep every failure, sample inside the function with `event.sample(0.05)` or `call.sample(0.05)` after checking errors.
+```ts lifecycle/online_hook.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
 
-Delivery is best effort. Oversized inputs, full queues and process exits can lose events. The review endpoint reports per-process counters since startup in `X-Harnest-Online-<counter>` headers. Filter `Offered`, `Admitted`, `Skipped`, `Failed` and `Persisted` by `configuration`. `Dropped` stays global. Counters can lag writes and exclude events rejected before handoff.
+lifecycle.onlineEval((_ctx, req) => {
+  const payload = (req.payload ?? {}) as Record<string, unknown>;
+  const text = String(payload.output_text ?? "").trim();
+  // Return numeric scores persisted to spec.storage.evals.
+  return {
+    scores: { non_empty: text.length > 0 ? 1 : 0 },
+    payload: { reason: "routine" },
+  };
+});
+```
+
+</CodeGroup>
+
+---
+
+## Choose an evaluation store
+
+Configure `spec.storage.evals` in `config.yaml`:
+
+```yaml config.yaml
+spec:
+  storage:
+    evals:
+      kind: postgres
+      urlEnv: EVALS_DATABASE_URL
+```
+
+```yaml title="spec.storage.evals — all storage kinds and options" expandable
+spec:
+  storage:
+    evals:
+      # kind: none     — disables score persistence; /evaluations/online returns 404.
+      #                  Best for: agents that must not store eval records.
+
+      # kind: memory   — in-process only; scores and DailyLimit counts reset on restart.
+      #                  Best for: ephemeral local runs and tests.
+
+      # kind: sqlite   — pure-Go SQLite database (default path: .harnest/evals.db).
+      #                  Optional: path (file path) or urlEnv (DSN env var).
+      #                  Best for: single-server deployments and local development.
+
+      # kind: postgres — PostgreSQL via urlEnv (auto-creates harnest_eval_captures and
+      #                  harnest_eval_daily_calls tables).
+      #                  Best for: multi-replica production deployments sharing one DailyLimit budget.
+      kind: sqlite
+      path: .harnest/evals.db      # optional for sqlite — overrides default DB file path
+      urlEnv: EVALS_DATABASE_URL   # required for postgres; optional DSN override for sqlite
+```
+
+---
+
+## Track versions, failures, and traffic
+
+- **Evaluator versioning:** Set `Version` / `version` on `evals_improvement` when you write a custom `Judge` and bump it whenever your scoring logic changes. When omitted, Harnest computes a version hash from the judge unit, decision model, and check prompt so score shifts can always be traced to a change.
+- **Missing-score transparency:** Every selected run that fails to produce scores is still saved with a non-scored status—`budget` (daily limit reached), `timeout` (evaluator timed out), or `error` (evaluator failed or returned out-of-range scores)—so missing scores never masquerade as lower traffic.
+- **Counters and kill-switch:** Send `GET /evaluations/online` (with reviewer permission) to inspect `X-Harnest-Online-Offered`, `X-Harnest-Online-Admitted`, `X-Harnest-Online-Skipped`, `X-Harnest-Online-Failed`, `X-Harnest-Online-Persisted`, and `X-Harnest-Online-Dropped` headers. Set `HARNEST_EVAL_ONLINE=off` and restart to switch off `lifecycle/evals_improvement`, `online_eval` hooks, `OnlineEvaluator` workers, policies, and local captures immediately.
+
+<CardGroup cols={2}>
+  <Card title="Judges and results" icon="scale-balanced" href="/harnest/build/evaluations/online-evaluation/judges-and-results">
+    Connect a decision model, gate privacy, and query `/evaluations/online`.
+  </Card>
+  <Card title="Use your own scorer" icon="share-from-square" href="/harnest/build/evaluations/online-evaluation/own-evaluator">
+    Call an external service from `Judge` or handle leased jobs with `OnlineEvaluator`.
+  </Card>
+  <Card title="Save details for later" icon="floppy-disk" href="/harnest/build/evaluations/production-capture">
+    Enable redacted JSONL captures or stream events with `EvalExporter`.
+  </Card>
+  <Card title="Learn from saved conversations" icon="clock-rotate-left" href="/harnest/build/evaluations/online-evaluation/saved-conversations">
+    Test a new rule on saved data and build regression cases.
+  </Card>
+</CardGroup>

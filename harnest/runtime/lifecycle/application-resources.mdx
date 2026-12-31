@@ -1,75 +1,208 @@
 ---
-icon: "boxes-stacked"
-title: "Application resources"
-sidebarTitle: "App resources"
-description: "Start dependencies once, publish them to agent code, and close them safely."
+title: "Share a connection between tools"
+sidebarTitle: "Shared resources"
+description: "Open a client once when the server starts, reuse it across requests, and close it cleanly at shutdown."
 ---
 
-Use lifecycle resources for database pools, service clients, caches, and other application-owned dependencies.
+If four tools each open a new HTTP or database client on every call, latency climbs and upstream services can throttle you. Instead, register the client once as a managed resource so Harnest initializes it before accepting traffic and closes it gracefully on shutdown.
 
-From the agent root, create an invocation-scoped provider starter:
+---
 
-```bash
-harnest add context catalog
+## Register a managed resource
+
+Register a named resource in `lifecycle/` using `harnest.Lifecycle.Resource` (Go), `lifecycle.resource` (Python), or `lifecycle.resource` (TypeScript). Supply `Start`/`start` to initialize the connection, `Get`/`get` to return the JSON projection that tools read, and `Close`/`close` to release resources on shutdown:
+
+<CodeGroup dropdown>
+
+```go lifecycle/catalog.go icon="golang"
+package lifecycle
+
+import (
+	"net/http"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+var (
+	catalogMu      sync.RWMutex
+	catalogBaseURL string
+	catalogClient  *http.Client
+)
+
+// init registers the shared catalog HTTP client and its read projection.
+func init() {
+	harnest.Lifecycle.Resource("catalog", harnest.ResourceHooks{
+		Start: func(_ *harnest.Ctx) error {
+			catalogMu.Lock()
+			defer catalogMu.Unlock()
+			catalogBaseURL = os.Getenv("CATALOG_URL")
+			// Fall back to the default catalog endpoint when no override is configured.
+			if catalogBaseURL == "" {
+				catalogBaseURL = "https://catalog.example.com"
+			}
+			catalogClient = &http.Client{Timeout: 10 * time.Second}
+			return nil
+		},
+		Get: func(_ *harnest.Ctx) (any, error) {
+			catalogMu.RLock()
+			defer catalogMu.RUnlock()
+			return map[string]any{"baseUrl": catalogBaseURL}, nil
+		},
+		Close: func(_ *harnest.Ctx) error {
+			catalogMu.Lock()
+			defer catalogMu.Unlock()
+			// Release pooled connections only when Start initialized the client.
+			if catalogClient != nil {
+				catalogClient.CloseIdleConnections()
+				catalogClient = nil
+			}
+			return nil
+		},
+	})
+}
 ```
 
-Use `--project <agent-root>` when running the command from elsewhere. Add [`@lifecycle.resource`](/harnest/reference/api/lifecycle#resource) when the value should be created once for the application instead of once per invocation.
+```python lifecycle/catalog.py icon="python"
+import os
+from harnest.sdk import lifecycle
 
-```python
-from harnest import context, lifecycle
-from harnest.lib.catalog import CatalogClient
+_state: dict[str, str] = {}
 
-@lifecycle.resource
-@context.provider("catalog")
-async def catalog():
-    client = CatalogClient()
-    try:
-        yield client
-    finally:
-        await client.close()
+
+def start_catalog() -> None:
+    """Resolve and cache the catalog endpoint before the server accepts traffic."""
+    # Fall back to the default catalog URL when CATALOG_URL is unset.
+    _state["baseUrl"] = os.environ.get("CATALOG_URL") or "https://catalog.example.com"
+
+
+def get_catalog() -> dict[str, str]:
+    """Return the read-only catalog settings exposed to tools."""
+    return {"baseUrl": _state.get("baseUrl", "https://catalog.example.com")}
+
+
+def close_catalog() -> None:
+    """Clear cached connection settings when the server shuts down."""
+    _state.clear()
+
+
+lifecycle.resource(
+    "catalog",
+    start=start_catalog,
+    get=get_catalog,
+    close=close_catalog,
+)
 ```
 
-## Resource properties
+```ts lifecycle/catalog.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
 
-| Decorator | Lifetime | Visible to agent code? |
-|---|---|---:|
-| `@lifecycle.resource` | Application | No |
-| Both decorators | Application | Yes |
-| [`@context.provider("name")`](/harnest/reference/api/context#provider) | Invocation | Yes |
+let baseUrl = "";
 
-Harnest starts application resources by ascending `order`, then source location, and closes them in reverse order.
-
-## Read a resource
-
-```python
-from harnest import context
-
-def search_catalog(query: str):
-    catalog = context.resource("catalog")
-    return catalog.search(query)
+lifecycle.resource("catalog", {
+  /** Resolve the catalog endpoint once at server startup. */
+  start() {
+    // Fall back to the default catalog URL when CATALOG_URL is unset.
+    baseUrl = process.env.CATALOG_URL || "https://catalog.example.com";
+  },
+  /** Expose the resolved catalog configuration to tools. */
+  get() {
+    return { baseUrl };
+  },
+  /** Clear cached state when the server shuts down. */
+  close() {
+    baseUrl = "";
+  },
+});
 ```
 
-| Rule | Result |
+</CodeGroup>
+
+Harnest starts registered resources in registration order before serving requests. If `Start`/`start` fails, startup stops immediately so misconfigurations surface early. On shutdown, Harnest closes started resources in reverse order. For native Go structs implementing `harnest.ManagedResource` (`Start`/`Close`), you can also register them directly with `harnest.RegisterResource(name, res)`.
+
+---
+
+## Reading resources from tools
+
+Tools in Go, Python, and TypeScript can fetch a resource's projection by name:
+
+<CodeGroup dropdown>
+
+```go tools/lookup.go icon="golang"
+package tools
+
+import (
+	"fmt"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// LookupInput defines the search query passed to the lookup tool.
+type LookupInput struct {
+	Query string `json:"query" desc:"Catalog search query."`
+}
+
+// Lookup reads the shared catalog configuration and returns it with the query.
+var Lookup = harnest.NewTool(func(ctx *harnest.Ctx, in LookupInput) (any, error) {
+	raw, err := ctx.Resource("catalog")
+	// Propagate host errors when the named resource is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	catalog, ok := raw.(map[string]any)
+	// Reject unexpected projection shapes rather than returning empty config silently.
+	if !ok {
+		return nil, fmt.Errorf("catalog resource returned unexpected shape")
+	}
+	return map[string]any{"baseUrl": catalog["baseUrl"], "query": in.Query}, nil
+}).WithDescription("Read configuration from a named runtime resource.")
+```
+
+```python tools/lookup.py icon="python"
+from harnest.sdk import UnitContext, tool
+
+
+@tool(description="Read configuration from a named runtime resource.")
+async def lookup(ctx: UnitContext, query: str) -> dict:
+    """Read the shared catalog resource projection for this tool call."""
+    catalog = await ctx.resource("catalog")
+    return {"baseUrl": catalog.get("baseUrl"), "query": query}
+```
+
+```ts tools/lookup.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Read configuration from a named runtime resource.",
+  input: {
+    query: s.string(),
+  },
+  /** Read the shared catalog resource projection for this tool call. */
+  async run(ctx, { query }) {
+    const catalog = await ctx.resource<{ baseUrl: string }>("catalog");
+    return { baseUrl: catalog.baseUrl, query };
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Rules
+
+- Do not store per-user bearer tokens inside a shared resource—shared resources serve every caller. Use [credentials](/harnest/runtime/authentication-and-credentials) instead.
+- If your resource exposes domain database queries (like orders or tickets), wrap it as a [custom store](/harnest/runtime/session-storage#register-a-domain-repository) so tools in any language can call methods via `ctx.Storage(name)` / `ctx.storage(name)`.
+
+---
+
+## Resource or something else
+
+| Need | Use |
 |---|---|
-| Unique name | Duplicate context resources fail compilation |
-| Active invocation | Access outside an invocation fails |
-| Root ownership | SubAgents use the root binding |
-| No credentials | Resolve secrets through [`context.credentials`](/harnest/reference/api/credentials#credentialcontext) |
-
-## Resource or tool?
-
-| Need | Choose |
-|---|---|
-| Dependency used by trusted Python | Resource |
-| Capability the model can invoke | Agent Tool |
-| Downstream secret or user token | Credential provider |
-| Session or checkpoint persistence | Storage factory |
-
-<CardGroup cols={2}>
-  <Card title="Agent Tools" icon="wrench" href="/harnest/build/agent-tools">
-    Expose typed capabilities to the model.
-  </Card>
-  <Card title="Auth and credentials" icon="key" href="/harnest/runtime/authentication-and-credentials">
-    Resolve private credentials inside an invocation.
-  </Card>
-</CardGroup>
+| A shared client or background pool | `harnest.Lifecycle.Resource` / `lifecycle.resource` |
+| A callable capability for the model | An [Agent Tool](/harnest/build/agent-tools) |
+| A domain database queried by tools | A [custom store](/harnest/runtime/session-storage#register-a-domain-repository) |
+| Conversation storage | [Session storage](/harnest/runtime/session-storage) |

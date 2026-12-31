@@ -1,104 +1,149 @@
 ---
-icon: "arrows-rotate"
-title: "ADK and LangGraph"
-sidebarTitle: "ADK & LangGraph"
-description: "Choose a framework, understand portability, and migrate between ADK and LangGraph."
+title: "Govern existing ADK and LangGraph apps"
+sidebarTitle: "ADK and LangGraph"
+description: "Apply a company Pack to an existing Google ADK or LangGraph app while keeping its runner, model, and tools."
 ---
 
-Select a built-in framework and authoring mode in `config.yaml`.
+Apply a company Pack's instructions, tools, rules, and hooks to an existing Google ADK or LangGraph app without replacing its runner, model, checkpointer, or own tools. The company CLI runs the Pack's tools and enforces policy checks on every model and tool call reported by the adapter.
 
-```yaml
-apiVersion: harnest.dev/v1alpha1
-kind: Agent
-spec:
-  entrypoint: agent:root_agent
-  framework:
-    name: adk          # adk or langgraph
-    mode: managed      # managed or advanced
-```
+---
 
-## Managed mode
-
-Managed mode is the portable default. Harnest discovers your resources and builds the selected framework target.
-
-| Moves between frameworks | Remains native |
-|---|---|
-| Agents, graphs, instructions, contracts, and named sandbox assignments | ADK plugins, evals, and native executor providers |
-| Tools, MCP clients, Agent Plugins, Harnest Extension content, and Agent Skills | LangGraph middleware and native nodes |
-| Portable lifecycle hooks | Framework-owned checkpoints |
-| Sessions, auth, approvals, transports, and tests | Arbitrary native framework calls |
-
-<Note>
-  A nested LangGraph [`Agent`](/harnest/reference/api/agent#agent) cannot consume a discovered child `subagents/` folder. Express that topology in the portable root graph.
-</Note>
-
-## Advanced mode
-
-In advanced mode, you construct a native target and export it through [`Agent.advanced(...)`](/harnest/reference/api/agent#agent-advanced).
-
-| Harnest still owns | Your native target owns |
-|---|---|
-| Neutral server and transports | Routing and state |
-| Sessions and request authentication | Native checkpoints |
-| Approvals and tracing | Middleware or plugins |
-| Portable invocation hooks | Capability wiring and native model calls |
-
-Advanced mode enforces [Agent Runtime Principals](/harnest/runtime/agent-runtime-principals) only at Harnest-owned boundaries. Apply equivalent policy to native paths and downstream gateways; see Agent Runtime Principals.
-
-Before moving a project from managed to advanced mode, run the read-only audit:
-
-```bash
-harnest mode advanced AGENT_DIR --check
-```
-
-Preserve `agent.py`; do not run `init` over the project.
-
-## Switch frameworks
-
-Switch a managed project by changing `spec.framework.name` and validating its framework-dependent behavior.
+## Install the SDK and company CLI
 
 <Steps>
-  <Step title="Establish the current baseline">
-    Preserve the source and run the existing unit tests.
+  <Step title="Install the SDK in your app environment">
+    Activate the Python 3.13 or newer environment that runs your app. It should already have Google ADK or LangGraph installed. Install the bundled SDK offline.
+
+    ```bash
+    harnest sdk install python
+    ```
   </Step>
-  <Step title="Find framework-specific dependencies">
-    Inspect `agent.py`, framework extensions, custom graph nodes, nested SubAgents, sandboxes, eval assets, and active checkpoints.
-  </Step>
-  <Step title="Change the framework">
-    Update only `spec.framework.name`. Do not add Harnest-owned framework packages to `pyproject.toml`.
-  </Step>
-  <Step title="Test the target">
-    Run `harnest test AGENT_DIR` and your smoke tests against the target framework. Check tool calls, persisted state, and recovery against the existing behavior.
+  <Step title="Make the company CLI available">
+    Get the [company CLI](/harnest/build/project-packs/cli) for the machine running your app. Put it on `PATH` as `acme`, or pass its executable path to `pack=`.
   </Step>
 </Steps>
 
-<Warning>
-  Committed session state can survive a switch. Active framework checkpoints cannot be translated. Finish or deliberately abandon in-progress runs first.
-</Warning>
+Supply the environment settings that the original agent requires. Its Python tools use the app's Python interpreter by default. Install any dependencies listed in the original's `pyproject.toml` in that environment. The SDK reports missing packages when the app attaches the Pack.
 
-## Choose a framework
+---
 
-| Choose | When |
-|---|---|
-| Managed ADK | You want portability plus ADK's ecosystem |
-| Managed LangGraph | You want portability plus LangGraph's ecosystem |
-| Advanced ADK | ADK-native agents, plugins, evals, or code execution define the design |
-| Advanced LangGraph | Native graph state, middleware, or graph primitives define the design |
+## Google ADK
 
-All choices use the same Harnest agent card, sessions, API, events, WebSocket protocol, and playground.
+Pass your existing ADK `App`, `Runner`, or agent to `govern()`. The root must be an `LlmAgent`. The root receives the Pack's instructions and tools, while rules and hooks also apply to its child agents.
 
-Durable managed tools use each framework's native suspension boundary. Review the different replay semantics in [Durable execution](/harnest/runtime/durable-execution).
+```python app.py
+from google.adk.agents import LlmAgent
+from google.adk.apps import App
+from harnest.sdk import govern
 
-## Version compatibility
+# Build or import your existing ADK App (the root agent must be an LlmAgent).
+root_agent = LlmAgent(
+    name="sales_agent",
+    model="gemini-2.5-flash",
+    instruction="Help customers with sales inquiries.",
+)
+app = govern(App(name="sales", root_agent=root_agent), pack="acme")
+```
 
-Harnest installs a tested framework version and records it in the manifest. Upgrade Harnest to adopt a newer version; do not override it in `pyproject.toml`.
+Continue using the returned app with your runner. Passing an existing `App` or `Runner` attaches the Pack to that object. Passing a bare agent returns an `App`.
 
-## Build using the configured framework
+---
 
-Harnest selects the framework before importing `agent.py`, library modules, and lifecycle factories. Managed projects export model connectors and agent or graph definitions. Advanced integrations obtain framework objects through `model.build()`, `agent.build()`, or `graph.build()`. `resolve_model(model)` and `bundle_agent(__file__, agent)` use the same selection.
+## LangGraph
 
-These helpers require Harnest compilation or an active invocation.
+Pass your existing compiled graph to `govern()`, or pass the builder and compile the returned builder with your usual options.
 
-Use `durable.Agent.advanced(target)` for [advanced checkpoint recovery](/harnest/runtime/checkpoints#configure-advanced-framework-ownership).
+<Tabs>
+  <Tab title="Compiled graph">
+    ```python app.py
+    from langchain_core.tools import tool
+    from langchain_openai import ChatOpenAI
+    from langgraph.prebuilt import create_react_agent
+    from harnest.sdk import govern
 
-Python hosts load an exposed framework application with `load_framework_app()`. When embedding the server, use `session_store=` for a portable store or `framework_session_storage=` for a supported framework storage factory.
+
+    @tool
+    def lookup_price(item: str) -> str:
+        """Look up the catalog price for a product item."""
+        return f"Price for {item}: $19"
+
+
+    # Build or import your existing compiled graph with at least one tool so it contains a ToolNode.
+    compiled_graph = create_react_agent(ChatOpenAI(model="gpt-4o"), [lookup_price])
+    graph = govern(compiled_graph, pack="acme")
+    ```
+  </Tab>
+  <Tab title="Graph builder">
+    ```python app.py
+    from langchain_openai import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode, tools_condition
+    from harnest.sdk import govern
+
+    model = ChatOpenAI(model="gpt-4o")
+
+
+    def call_model(state: MessagesState) -> dict[str, list]:
+        """Invoke the chat model on the current conversation state."""
+        return {"messages": [model.invoke(state["messages"])]}
+
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("agent", call_model)
+    builder.add_node("tools", ToolNode([]))
+    builder.add_edge(START, "agent")
+    builder.add_conditional_edges("agent", tools_condition)
+    builder.add_edge("tools", "agent")
+
+    graph = govern(builder, pack="acme").compile(checkpointer=InMemorySaver())
+    ```
+  </Tab>
+</Tabs>
+
+A graph receiving Pack tools needs a `ToolNode`. In a custom `StateGraph`, pass `ToolNode([])` when the app has no tools of its own (`create_react_agent` omits the tool node when given an empty tool list, so pass at least one app tool there or use the `StateGraph` builder). The Pack contributes instructions and tools to the agent's model calls. The adapter checks LangChain chat model and tool calls inside the governed run, including calls made inside nodes.
+
+---
+
+## Handle approvals and denials
+
+- **Human approvals:** Pass `approval_handler` to `govern()` to decide in your app—it receives an `ApprovalRequest` and returns a boolean (sync or async). By default, Harnest uses ADK tool confirmation or LangGraph's `interrupt()` with a checkpointer, and raises `ApprovalRequiredError` if confirmation is unavailable.
+- **Policy denials:** Rules with `onDeny: end_run` raise `PolicyDeniedError`; with the default `tell_model`, the model receives a refusal result instead.
+- **Answer hooks:** A Pack hook that checks finished answers can cause the adapter to hold streamed text until the hook completes.
+
+---
+
+## Run a turn through the SDK
+
+To attach a Pack and run a turn in one step, pass your original app or graph to `Runtime`. It provides the same async `run()` method for either framework.
+
+```python app.py
+import asyncio
+from typing import Any
+
+from harnest.sdk import Runtime
+
+
+async def run_turn(app_or_graph: Any) -> None:
+    """Attach the Pack to an existing ADK app or LangGraph graph and run one turn."""
+    # Enter Runtime as an async context manager so the company CLI sidecar closes cleanly.
+    async with Runtime(app_or_graph, pack="acme") as runtime:
+        result = await runtime.run("Check order 42", session_id="orders", user_id="ada")
+        print(result.text)
+
+
+def run_sync(app_or_graph: Any) -> None:
+    """Run one governed turn from synchronous application code."""
+    asyncio.run(run_turn(app_or_graph))
+```
+
+---
+
+## Requirements and limits
+
+- Rename any app tool whose name conflicts with a Pack tool before attaching the Pack.
+- Use an original agent with tools and instructions as the Pack root. This workflow requires an agent root.
+- The app owns its schedules and its user interface. Put required approval before a tool call so the app can handle it through its confirmation flow.
+- Route governed calls through the framework adapter. A call made directly through a provider client is outside the adapter's coverage. ADK live audio/video sessions and LangChain text-completion models are outside the supported paths.
+
+For a different Python framework, [connect your own loop](/harnest/runtime/framework-plugins). For signatures and protocol fields, see the [governance reference](/harnest/reference/api/governance).

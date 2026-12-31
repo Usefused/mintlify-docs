@@ -1,0 +1,109 @@
+---
+title: "Runtime SDKs & local type sync"
+sidebarTitle: "Runtime SDKs & type sync"
+description: "Install one zero-dependency static Runtime SDK per language and generate local static catalog types with fused-cli sync."
+---
+
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
+
+Fused v1 eliminates per-app hosted SDK package builds and download pipelines. Instead, every application installs **one zero-dependency static Runtime SDK** for its language and optionally runs `fused-cli sync` to emit local static type definitions for its exact Execution Grant catalog.
+
+| Language | Package | Runtime dependencies | Minimum version |
+|---|---|---|---|
+| **TypeScript / JS** | `@fused/runtime` | Zero (standard Web `fetch`, `ReadableStream`, `crypto.randomUUID`) | Node 24+, Edge runtimes, browsers |
+| **Python** | `fused-runtime` (`import fused_runtime`) | Zero (Python stdlib HTTP) | Python 3.10+ |
+| **Go** | `github.com/Usefused/fused-go` (`package fused`) | Zero (`net/http` stdlib) | Go 1.24+ |
+
+All three SDKs speak to Engine's single HTTPS runtime surface (`POST /v1/execute`, `GET /v1/catalog`, `GET/POST /v1/executions/{id}`, `GET /v1/events/stream`, `POST /v1/tokens/exchange`, `POST /v1/tokens/substitute`) and enforce fail-closed security invariants:
+
+- **HTTPS mandatory** (plaintext `http://` is permitted only for explicit loopback IP literals `127.x.x.x` and `::1`).
+- **Redirects rejected fail-closed** (`redirect: "manual"`) so bearer tokens never forward across origins.
+- **No silent mutation retries** on ambiguous network failures; UUID `Idempotency-Key` auto-generated per call unless overridden or disabled.
+- **Sanitized errors** (`FusedRuntimeError` / `fused.RuntimeError`) carrying bounded error codes, retryability, and `executionId`—never raw secrets, bearer tokens, or allowlists.
+
+## 1. Install the static Runtime SDK
+
+<Tabs>
+  <Tab title="TypeScript (@fused/runtime)">
+    Materialize the Engine-built `@fused/runtime` archive locally (works offline with zero login required) and install it:
+
+    ```bash
+    fused-cli app runtime-client --out ./vendor
+    npm install ./vendor/fused-runtime/fused-runtime-0.1.0.tgz
+    ```
+  </Tab>
+  <Tab title="Python (fused-runtime)">
+    Install the zero-dependency `fused-runtime` wheel or package from your distribution source:
+
+    ```bash
+    pip install fused-runtime
+    ```
+  </Tab>
+  <Tab title="Go (fused-go)">
+    Add the zero-dependency Go module:
+
+    ```bash
+    go get github.com/Usefused/fused-go
+    ```
+  </Tab>
+</Tabs>
+
+## 2. Sync local static catalog types (`fused-cli sync`)
+
+Every SDK works immediately in dynamic mode (`fused.call("acme-billing:getInvoice", { invoiceId: "inv_123" })`). To get full IDE autocomplete and compile-time input/output checking for the exact flat-catalog operations and events authorized by an Execution Grant, run `fused-cli sync`:
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```bash
+    # Zero-secret sync via your fused-cli login (calls GET /v1/grants/{grant}/catalog)
+    fused-cli sync --grant billing-workload --language typescript
+    ```
+    Default output: `fused/generated/index.d.ts`, augmenting `@fused/runtime` via `declare module "@fused/runtime"`.
+  </Tab>
+  <Tab title="Python">
+    ```bash
+    fused-cli sync --grant billing-workload --language python
+    ```
+    Default output: `fused/generated/fused_catalog.pyi` with typed `@overload` signatures for sync and async `call` / `execute_raw`.
+  </Tab>
+  <Tab title="Go">
+    ```bash
+    fused-cli sync --grant billing-workload --language go --go-package fusedcatalog
+    ```
+    Default output: `fused/generated/fused_catalog_gen.go` with typed request/response structs and helper callers (works cleanly with `go generate`).
+  </Tab>
+</Tabs>
+
+### `fused-cli sync` flags
+
+<ExpandableTable preview={3}>
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--grant` | — | Execution Grant name or UUID to sync via control-plane login (`GET /v1/grants/{grant}/catalog`, zero static secrets). Mutually exclusive with `--token-env` and `--token-stdin`. |
+| `--token-env` | `FUSED_EXECUTION_TOKEN` | Environment variable holding an Execution Token (`GET /v1/catalog`) when syncing without `--grant`. |
+| `--token-stdin` | `false` | Read an Execution Token from stdin instead of an environment variable. |
+| `--language` | `typescript` | Target generator: `typescript`, `python`, or `go`. |
+| `--types-out` | Per-language default | Custom output path (`fused/generated/index.d.ts`, `fused/generated/fused_catalog.pyi`, or `fused/generated/fused_catalog_gen.go`). |
+| `--go-package` | `fusedcatalog` | Go package name (valid only with `--language go`). |
+| `--check` | `false` | Read-only CI drift gate: exits non-zero if local declarations differ from the live catalog without touching disk. |
+| `--json` | `false` | Emit structured JSON receipt (`language`, `types_out`, `operation_count`, `event_count`, `in_sync`, `changed`). |
+
+</ExpandableTable>
+
+### Verify type freshness in CI (`--check`)
+
+Add a single CI check to catch upstream contract or Grant changes before deployment:
+
+```bash
+fused-cli sync --grant billing-workload --language typescript --types-out ./src/fused.generated.d.ts --check
+```
+
+<CardGroup cols={2}>
+  <Card title="Initialize the client" icon="plug" href="/app/use-in-your-app">
+    Configure `auth: oidc({ grant })`, `cliDevAuth`, `fused.auth.mint(...)`, and `fused.tokens.createSubstitute(...)`.
+  </Card>
+  <Card title="Run operations & handle errors" icon="code" href="/app/run-an-operation">
+    Call native services and Fused Apps with `fused.call(...)`, `executeRaw`, and `executions.get/rerun`.
+  </Card>
+</CardGroup>

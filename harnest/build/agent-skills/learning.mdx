@@ -1,145 +1,525 @@
 ---
-title: "Create skills from successful runs"
-sidebarTitle: "Dynamic skill creation"
+title: "Learn skills from successful runs"
+sidebarTitle: "Learn from runs (Beta)"
 tag: "Beta"
-description: "Turn repeated tool workflows into private drafts, test them on historical scenarios and publish approved versions."
-icon: "graduation-cap"
+description: "Let Harnest notice what works, write it down as a skill, and ask you before the agent uses it."
 ---
 
-**Beta** · Skill learning turns repeated tool calls into instructions that your managed root Agent can discover and load. Harnest creates a private draft after five successful runs of the same sequence. By default, you evaluate the draft against held-out scenarios and approve a specific version before the agent can use it.
+Skill learning observes completed runs in the background and drafts an [Agent Skill](/harnest/build/agent-skills) whenever the same workflow succeeds repeatedly. Drafts are saved to `spec.storage.skills` with a withheld flag so no agent uses them until you approve them (unless your `onProposal` step releases them automatically).
 
-## Enable learning
+---
 
-Add `learning` under `spec` in the agent’s `config.yaml`. With a `durable.Agent` entrypoint, Harnest reuses your durability store.
+## Turn it on
 
-```yaml config.yaml
-spec:
-  learning:
-    skills: true
-```
+Skill learning uses three pieces: persistent storage in `config.yaml`, background models in `lifecycle/models.*`, and the workflow pipeline in `lifecycle/skills_improvement.*`. `harnest init` scaffolds both lifecycle files automatically; you can also add them with `harnest add lifecycle models` and `harnest add lifecycle skills_improvement`.
 
-Learning is off by default. To share a policy across agents, set `learning.skills` in [`pack.yaml`](/harnest/build/project-packs/manifest#skill-learning-learning) or pass `learning={"skills": True}` to [`ProjectPack` in `pack.py`](/harnest/build/project-packs/hooks#set-skill-learning-defaults).
-
-<Note>
-  Choose a [persistent durability store](/harnest/runtime/task-storage#choose-a-provider) to keep evidence, drafts and published versions across restarts or review them from a separate process. The default memory store lasts for one process.
-</Note>
-
-## How a draft is created
-
-For example, suppose a support agent calls `lookup_order`, `check_eligibility` and `issue_refund` in that order on five successful runs. Harnest drafts a procedure using those tool names, with checks for authorization and each result. The draft contains no order IDs, customer messages or tool values.
-
-Harnest observes actual root tool calls during direct and served runs. It groups ordered sequences of up to 16 registered tools. An interrupted stream, a failed tool or overlapping tool calls cannot establish a successful sequence. You can also [import historical captures](#import-historical-captures).
-
-## Choose what counts as success
-
-A returned answer and completed tools establish technical success. For a business outcome such as a settled refund, require confirmation from trusted code.
+First, configure a database for learned skills and name your background model variables in `config.yaml`:
 
 ```yaml config.yaml
 spec:
-  learning:
+  storage:
     skills:
-      enabled: true
-      minSuccessfulRuns: 5
-      requireOutcome: true
-      scope: team
-      approval: required
-      evaluation: required
+      kind: sqlite
+  environment:
+    SMALL_MODEL: "gpt-4o-mini"
+    SMALL_MODEL_BASE_URL: "https://api.openai.com/v1"
+    DECISION_MODEL: "gpt-4o-mini"
+    DECISION_MODEL_BASE_URL: "https://api.openai.com/v1"
 ```
 
-Inside a managed tool, check the result from your system of record. A negative outcome excludes the whole run. You can optionally nominate a workflow name, even without requiring an explicit outcome.
+Set `SMALL_MODEL_API_KEY` and `DECISION_MODEL_API_KEY` in your shell or secret manager—never commit API keys in `config.yaml`. For production deployments, point `spec.storage.skills` at PostgreSQL (`kind: postgres`, `urlEnv: DATABASE_URL`) or Redis (`kind: redis`, `urlEnv: REDIS_URL`). If you omit `spec.storage.skills`, Harnest stores learned skills in `spec.storage.sessions`.
 
-```python
-from harnest import context
+<Warning>
+  Without a persistent database in `spec.storage.skills` (or `spec.storage.sessions`), drafts stay in memory and are lost when the server stops.
+</Warning>
 
-context.skills.record_outcome(successful=receipt.settled)
-if receipt.settled:
-    await context.skills.propose(
-        name="process-customer-refund",
-        reason="The payment provider confirmed settlement",
+Next, connect the small and decision models in `lifecycle/models.*`:
+
+<CodeGroup dropdown>
+
+```go lifecycle/models.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init connects the background small and decision models used by lifecycle features.
+func init() {
+	// Writes skill drafts, summaries, and memory extracts.
+	harnest.Lifecycle.SmallModel(harnest.NewModel(harnest.ModelConfig{
+		ID:         "small",
+		Provider:   "openai_compatible",
+		ModelEnv:   "SMALL_MODEL",
+		BaseURLEnv: "SMALL_MODEL_BASE_URL",
+		APIKeyEnv:  "SMALL_MODEL_API_KEY",
+		APIStyle:   harnest.APIStyleChatCompletions,
+	}))
+
+	// Groups similar workflows and answers yes/no and choice questions.
+	harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{
+		ID:         "decision",
+		Provider:   "openai_compatible",
+		ModelEnv:   "DECISION_MODEL",
+		BaseURLEnv: "DECISION_MODEL_BASE_URL",
+		APIKeyEnv:  "DECISION_MODEL_API_KEY",
+		APIStyle:   harnest.APIStyleChatCompletions,
+	}))
+}
+```
+
+```python lifecycle/models.py icon="python"
+from harnest.sdk import Model, lifecycle
+
+# Writes skill drafts, summaries, and memory extracts.
+lifecycle.small_model(
+    Model(
+        "small",
+        provider="openai_compatible",
+        model_env="SMALL_MODEL",
+        base_url_env="SMALL_MODEL_BASE_URL",
+        api_key_env="SMALL_MODEL_API_KEY",
+        api_style="chat_completions",
     )
-```
-
-Use a stable lowercase name with hyphens and no customer data. A nomination labels the workflow and cannot bypass any gate. Harnest generates instructions from registered tool names. The learning record keeps the label, tool order, trace IDs or invocation hashes, verification status and review results. It omits free-form reasons, prompts, arguments, results and credentials. Other features such as tracing and durability have their own retention policies.
-
-| Setting | Behavior |
-| --- | --- |
-| `minSuccessfulRuns` | 2–100 distinct successes. Defaults to 5. |
-| `requireOutcome` | Defaults to `false`. When enabled, only confirmed outcomes count. |
-| `scope` | Defaults to `agent`. Use `user`, `team` or `organization` for separate catalogs. |
-| `approval` | Defaults to `required`. With `automatic`, a passing evaluation publishes the draft. |
-| `evaluation` | Defaults to `required`. With `optional`, an operator can approve an unevaluated draft. A failed evaluation still blocks publication. |
-
-Automatic approval always requires a passing evaluation. You supply the offline test runner.
-
-For scoped learning, configure [authentication](/harnest/runtime/authentication-and-credentials). Harnest uses the authenticated user ID or the verified `team_id` or `organization_id` claim. Missing identity disables observation and access for that request. Use globally unique subject IDs within each agent.
-
-## Review and publish
-
-Use [the learning API](/harnest/reference/api/learning) from a trusted operator process with the same storage and agent configuration. Keep these operations out of model tools. In an async function with a started application, inspect the drafts and select the exact version to evaluate. This example uses the default agent scope.
-
-```python
-review = application.skill_learning.review()
-drafts = [item for item in await review.list() if item.status == "draft"]
-for item in drafts:
-    print(item.version, item.name, item.tools, item.evidence, item.verified)
-    print(item.instructions)
-```
-
-For scoped review, supply the trusted subject ID, for example `review(subject="support")` for the team with that ID. Authorize the operator before granting access.
-
-### Import historical captures
-
-For an agent-scoped catalog, pass an existing [production capture](/harnest/build/evaluations/production-capture) to `observe` after checking the outcome against your own records. For example, verify that the payment provider settled the refund.
-
-```python
-await review.observe(record, successful=receipt.settled)
-```
-
-Use a `CaptureRecord` from the same agent. Harnest checks the invocation identity, completion status, tool errors and registered tool names. It skips unverified outcomes. Captures omit principal identity, so Harnest rejects imports for user, team and organization scopes.
-
-### Compare on held-out cases
-
-Supply an async runner that returns a boolean for each scenario. Harnest calls it twice per case, first with `None`, then with the candidate document. Use an isolated fixture for each run and replace external operations with fakes. Your runner owns isolation. Harnest does not execute captured tools or replay their arguments.
-
-```python
-async def run(case_id, document):
-    fixture = load_offline_fixture(case_id)
-    guidance = document.instructions if document else ""
-    return await fixture.check(instructions=guidance)
-
-score = await review.evaluate(
-    selected_version,
-    cases=["settled-refund", "already-refunded", "missing-approval"],
-    run=run,
 )
-print(score.baseline, score.assisted, score.regressions, score.passed)
-```
 
-Set `selected_version` to the draft’s version string and implement `load_offline_fixture` with your test harness. Include cases that must refuse an action or ask for clarification. A passing comparison improves at least one case and loses none. Harnest stores aggregate counts.
-
-### Manage versions
-
-| Operator decision | Call |
-| --- | --- |
-| Publish the reviewed draft | `await review.approve(selected_version)` |
-| Reject a draft | `await review.reject(selected_version)` |
-| Restore a superseded version | `await review.rollback(previous_version)` |
-| Withdraw the active workflow and its published history | `await review.retire(active_version)` |
-
-With automatic approval, a passing comparison activates the draft immediately. A new approved sequence with the same nominated name supersedes its predecessor.
-
-### Verify access
-
-In a new invocation, list the published skills and load the version you selected. The catalog checks the current scope and tool permissions on every read. Publishing a skill grants no additional permissions.
-
-```python
-from harnest import context
-
-page = await context.skills.list(source="learned", query="refund")
-for entry in page.items:
-    skill = await context.skills.load(
-        entry.descriptor.id, source="learned", version=entry.descriptor.version
+# Groups similar workflows and answers yes/no and choice questions.
+lifecycle.decision_model(
+    Model(
+        "decision",
+        provider="openai_compatible",
+        model_env="DECISION_MODEL",
+        base_url_env="DECISION_MODEL_BASE_URL",
+        api_key_env="DECISION_MODEL_API_KEY",
+        api_style="chat_completions",
     )
+)
 ```
 
-Each catalog tracks up to 64 incomplete patterns, the latest 512 invocation hashes for deduplication and 256 versions including rejected and retired versions. Harnest preserves review history at the limit and stops creating new versions.
+```ts lifecycle/models.ts icon="js"
+import { lifecycle, model } from "@harnest/sdk";
+
+// Writes skill drafts, summaries, and memory extracts.
+lifecycle.smallModel(
+  model({
+    name: "small",
+    provider: "openai_compatible",
+    modelEnv: "SMALL_MODEL",
+    baseUrlEnv: "SMALL_MODEL_BASE_URL",
+    apiKeyEnv: "SMALL_MODEL_API_KEY",
+    apiStyle: "chat_completions",
+  }),
+);
+
+// Groups similar workflows and answers yes/no and choice questions.
+lifecycle.decisionModel(
+  model({
+    name: "decision",
+    provider: "openai_compatible",
+    modelEnv: "DECISION_MODEL",
+    baseUrlEnv: "DECISION_MODEL_BASE_URL",
+    apiKeyEnv: "DECISION_MODEL_API_KEY",
+    apiStyle: "chat_completions",
+  }),
+);
+```
+
+</CodeGroup>
+
+Each background model stays idle until both its model name and base URL are set.
+
+Then register the skill-learning pipeline in `lifecycle/skills_improvement.*`:
+
+<CodeGroup dropdown>
+
+```go lifecycle/skills_improvement.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init configures background skill learning from repeated workflows.
+func init() {
+	harnest.Lifecycle.SkillsImprovement(harnest.SkillsImprovementConfig{
+		// Share approved skills with everyone using the agent; use ScopeUser for per-user isolation.
+		Scope: harnest.ScopeAgent,
+		// Keep completed runs that used at least two successful tools.
+		Capture: harnest.CaptureWorkflow,
+		// Ask the decision model to group similar workflows and draft after 5 runs.
+		Decide: harnest.DecideSkill(5),
+		// Ask the small model to draft the skill without personal user data.
+		Draft: harnest.DraftSkill,
+		// Store each draft withheld until a reviewer approves it.
+		OnProposal: harnest.SaveProposal,
+	})
+}
+```
+
+```python lifecycle/skills_improvement.py icon="python"
+from harnest.sdk import (
+    capture_workflow,
+    decide_skill,
+    draft_skill,
+    lifecycle,
+    save_proposal,
+)
+
+lifecycle.skills_improvement(
+    # Share approved skills with everyone using the agent; use "user" for per-user isolation.
+    scope="agent",
+    # Keep completed runs that used at least two successful tools.
+    capture=capture_workflow,
+    # Ask the decision model to group similar workflows and draft after 5 runs.
+    decide=decide_skill(5),
+    # Ask the small model to draft the skill without personal user data.
+    draft=draft_skill,
+    # Store each draft withheld until a reviewer approves it.
+    on_proposal=save_proposal,
+)
+```
+
+```ts lifecycle/skills_improvement.ts icon="js"
+import {
+  captureWorkflow,
+  decideSkill,
+  draftSkill,
+  lifecycle,
+  saveProposal,
+} from "@harnest/sdk";
+
+lifecycle.skillsImprovement({
+  // Share approved skills with everyone using the agent; use "user" for per-user isolation.
+  scope: "agent",
+  // Keep completed runs that used at least two successful tools.
+  capture: captureWorkflow,
+  // Ask the decision model to group similar workflows and draft after 5 runs.
+  decide: decideSkill(5),
+  // Ask the small model to draft the skill without personal user data.
+  draft: draftSkill,
+  // Store each draft withheld until a reviewer approves it.
+  onProposal: saveProposal,
+});
+```
+
+</CodeGroup>
+
+Delete `lifecycle/skills_improvement.*` to turn skill learning off, including any skills it already learned.
+
+---
+
+## Built-in steps
+
+Every step in `SkillsImprovement` has a built-in implementation. Leave a step out to use the default, swap it for another built-in, or wrap it in your own function.
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// Pass any combination of built-in steps (or your own wrappers) to SkillsImprovementConfig:
+harnest.Lifecycle.SkillsImprovement(harnest.SkillsImprovementConfig{
+	// capture — keeps completed runs that called at least two tools, all of which succeeded (default)
+	Capture: harnest.CaptureWorkflow,
+
+	// decide — uses the decision model to group similar workflows and draft after n runs (default: 5)
+	Decide: harnest.DecideSkill(5),
+	// decide (no model) — groups runs that invoked the exact same tools in the same order; needs no decision model
+	// Decide: harnest.SameToolSequence(5),
+
+	// draft — uses the small model to write skill name, description, and instructions without personal details (default)
+	Draft: harnest.DraftSkill,
+
+	// on_proposal — saves the draft to your database withheld until human approval (default)
+	OnProposal: harnest.SaveProposal,
+	// on_proposal (auto) — publishes immediately so the agent sees it next turn, superseding active same-name skills
+	// OnProposal: harnest.ReleaseSkill,
+})
+```
+
+```python Python icon="python" expandable
+from harnest.sdk import (
+    capture_workflow,
+    decide_skill,
+    draft_skill,
+    lifecycle,
+    release_skill,
+    same_tool_sequence,
+    save_proposal,
+)
+
+# Pass any combination of built-in steps (or your own wrappers) to lifecycle.skills_improvement:
+lifecycle.skills_improvement(
+    # capture — keeps completed runs that called at least two tools, all of which succeeded (default)
+    capture=capture_workflow,
+
+    # decide — uses the decision model to group similar workflows and draft after n runs (default: 5)
+    decide=decide_skill(5),
+    # decide (no model) — groups runs that invoked the exact same tools in the same order; needs no decision model
+    # decide=same_tool_sequence(5),
+
+    # draft — uses the small model to write skill name, description, and instructions without personal details (default)
+    draft=draft_skill,
+
+    # on_proposal — saves the draft to your database withheld until human approval (default)
+    on_proposal=save_proposal,
+    # on_proposal (auto) — publishes immediately so the agent sees it next turn, superseding active same-name skills
+    # on_proposal=release_skill,
+)
+```
+
+```ts TypeScript icon="js" expandable
+import {
+  captureWorkflow,
+  decideSkill,
+  draftSkill,
+  lifecycle,
+  releaseSkill,
+  sameToolSequence,
+  saveProposal,
+} from "@harnest/sdk";
+
+// Pass any combination of built-in steps (or your own wrappers) to lifecycle.skillsImprovement:
+lifecycle.skillsImprovement({
+  // capture — keeps completed runs that called at least two tools, all of which succeeded (default)
+  capture: captureWorkflow,
+
+  // decide — uses the decision model to group similar workflows and draft after n runs (default: 5)
+  decide: decideSkill(5),
+  // decide (no model) — groups runs that invoked the exact same tools in the same order; needs no decision model
+  // decide: sameToolSequence(5),
+
+  // draft — uses the small model to write skill name, description, and instructions without personal details (default)
+  draft: draftSkill,
+
+  // onProposal — saves the draft to your database withheld until human approval (default)
+  onProposal: saveProposal,
+  // onProposal (auto) — publishes immediately so the agent sees it next turn, superseding active same-name skills
+  // onProposal: releaseSkill,
+});
+```
+
+</CodeGroup>
+
+To automatically publish only low-risk drafts and hold everything else for review, write your own `onProposal` step that calls `ReleaseSkill` or `SaveProposal` (or their Python/TypeScript equivalents) based on your rule.
+
+---
+
+## Review and publish from the CLI
+
+Reviewing drafts is an operator task, never a model tool. Inspect and manage candidates with `harnest skills learning`:
+
+```bash
+# List drafts, active skills, and retired versions in the project's database
+harnest skills learning list
+
+# Release a draft to the agent
+harnest skills learning approve <version>
+
+# Reject a draft without disturbing any active version
+harnest skills learning reject <version>
+
+# Restore a superseded version
+harnest skills learning rollback <version>
+
+# Withdraw an active skill (and superseded versions with the same name)
+harnest skills learning retire <version>
+```
+
+| Flag | Purpose |
+| --- | --- |
+| `--project <dir>` | Agent project whose `config.yaml` names the learned-skills database (default `.`). |
+| `--agent <name>` | Agent whose learned skills to review; required only when the database holds multiple agents. |
+| `--user <id>` | Filter to one user's skills (repeatable); pass `--user ""` for shared agent-wide skills. |
+| `--url <base-url>` | Query or update a running Harnest server instead of opening the database directly. |
+
+Each candidate has one of five statuses: `draft`, `active`, `superseded`, `rejected`, or `retired`. Drafts are stored in your SQL database (`harnest_learned_skills`) with `withheld = true`. Clearing `withheld` (via `harnest skills learning approve` or your own database workflow) activates the skill on the next turn.
+
+An approved skill grants the agent no new permissions. If a candidate references a tool the agent no longer has, approval fails.
+
+---
+
+## Confirm business outcomes and nominate skills
+
+By default, `CaptureWorkflow` counts any finished run where at least two tools ran without errors. When only a verified business outcome should count—such as a settled payment—call `RecordOutcome` from your tool, and optionally call `Propose` to nominate the workflow with a clear name:
+
+<CodeGroup dropdown>
+
+```go tools/issue_refund.go icon="golang"
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+type IssueRefundInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier to refund."`
+}
+
+// Refund an order and report whether the settlement succeeded for skill learning.
+var IssueRefund = harnest.NewTool(func(ctx *harnest.Ctx, in IssueRefundInput) (any, error) {
+	receipt, err := settleRefund(ctx, in.OrderID)
+	// Return upstream payment errors before recording an outcome.
+	if err != nil {
+		return nil, err
+	}
+	// Report the verified settlement outcome so capture can filter out declined refunds.
+	if err := ctx.Skills().RecordOutcome(receipt.Settled); err != nil {
+		return nil, err
+	}
+	// Nominate the workflow when settlement succeeds; approval rules still apply.
+	if receipt.Settled {
+		_, _ = ctx.Skills().Propose("process-customer-refund", "The refund was settled.")
+		return "Refunded", nil
+	}
+	return "The bank refused the refund.", nil
+})
+```
+
+```python tools/issue_refund.py icon="python"
+from harnest.sdk import tool
+
+
+@tool
+async def issue_refund(ctx, order_id: str) -> str:
+    """Refund an order and report whether the settlement succeeded for skill learning."""
+    receipt = await settle_refund(order_id)
+    # Report the verified settlement outcome so capture can filter out declined refunds.
+    await ctx.skills.record_outcome(receipt.settled)
+    # Nominate the workflow when settlement succeeds; approval rules still apply.
+    if receipt.settled:
+        await ctx.skills.propose("process-customer-refund", "The refund was settled.")
+        return "Refunded"
+    return "The bank refused the refund."
+```
+
+```ts tools/issue_refund.ts icon="js"
+import { s, tool } from "@harnest/sdk";
+
+export default tool({
+  description: "Refund an order and report whether the settlement succeeded for skill learning.",
+  input: { order_id: s.string("Order identifier to refund.") },
+  /** Issue the refund and report its settled outcome for skill learning. */
+  async run(ctx, input) {
+    const receipt = await settleRefund(input.order_id);
+    // Report the verified settlement outcome so capture can filter out declined refunds.
+    await ctx.skills.recordOutcome(receipt.settled);
+    // Nominate the workflow when settlement succeeds; approval rules still apply.
+    if (receipt.settled) {
+      await ctx.skills.propose("process-customer-refund", "The refund was settled.");
+      return "Refunded";
+    }
+    return "The bank refused the refund.";
+  },
+});
+```
+
+</CodeGroup>
+
+To count only runs whose tools recorded a successful outcome, wrap `CaptureWorkflow` in `lifecycle/skills_improvement.*`:
+
+<CodeGroup dropdown>
+
+```go lifecycle/skills_improvement.go icon="golang"
+package lifecycle
+
+import (
+	"context"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers skill learning that only captures runs with an explicit succeeded outcome.
+func init() {
+	harnest.Lifecycle.SkillsImprovement(harnest.SkillsImprovementConfig{
+		Scope: harnest.ScopeAgent,
+		Capture: func(ctx context.Context, run harnest.WorkflowRun) (*harnest.Workflow, error) {
+			// Skip runs unless a tool explicitly confirmed a successful business outcome.
+			if run.Outcome != "succeeded" {
+				return nil, nil
+			}
+			return harnest.CaptureWorkflow(ctx, run)
+		},
+		Decide:     harnest.SameToolSequence(5),
+		Draft:      harnest.DraftSkill,
+		OnProposal: harnest.SaveProposal,
+	})
+}
+```
+
+```python lifecycle/skills_improvement.py icon="python"
+from harnest.sdk import (
+    capture_workflow,
+    draft_skill,
+    lifecycle,
+    same_tool_sequence,
+    save_proposal,
+)
+
+
+async def capture_verified(ctx, run):
+    """Capture only runs where a tool recorded a succeeded outcome."""
+    # Skip runs unless a tool explicitly confirmed a successful business outcome.
+    if run.get("outcome") != "succeeded":
+        return None
+    return await capture_workflow(ctx, run)
+
+
+lifecycle.skills_improvement(
+    scope="agent",
+    capture=capture_verified,
+    decide=same_tool_sequence(5),
+    draft=draft_skill,
+    on_proposal=save_proposal,
+)
+```
+
+```ts lifecycle/skills_improvement.ts icon="js"
+import {
+  captureWorkflow,
+  draftSkill,
+  lifecycle,
+  sameToolSequence,
+  saveProposal,
+} from "@harnest/sdk";
+
+lifecycle.skillsImprovement({
+  scope: "agent",
+  /** Capture only runs where a tool recorded a succeeded outcome. */
+  capture: (ctx, run) => {
+    // Skip runs unless a tool explicitly confirmed a successful business outcome.
+    if (run.outcome !== "succeeded") {
+      return null;
+    }
+    return captureWorkflow(ctx, run);
+  },
+  decide: sameToolSequence(5),
+  draft: draftSkill,
+  onProposal: saveProposal,
+});
+```
+
+</CodeGroup>
+
+Recording `false` marks the run as `"failed"` so it is excluded. `Propose` gives the candidate a suggested name and reason, and still goes through your `onProposal` review step.
+
+---
+
+## Separate skills per user
+
+Skill learning supports two scopes:
+
+| Scope | Go constant | Python / TS value | Who sees learned skills |
+| --- | --- | --- | --- |
+| Agent-wide (default) | `harnest.ScopeAgent` | `"agent"` | Everyone who uses the agent shares one catalog. |
+| Per-user | `harnest.ScopeUser` | `"user"` | Each signed-in user gets an isolated catalog learned only from their own runs. |
+
+When `scope` is `"user"`, configure [authentication](/harnest/runtime/authentication-and-credentials) so each caller has a verified user ID; anonymous requests do not learn user-scoped skills. At runtime, a signed-in user's agent reads their own approved skills first and falls back to any shared agent-wide skills.
+
+To review one user's candidates from the CLI, pass `--user`:
+
+```bash
+harnest skills learning list --user alice
+harnest skills learning approve <version> --user alice
+```
+
+---
+
+## Good to know
+
+- Your `capture` step can attach arbitrary `facts` (up to 2,000 bytes of JSON) to a workflow so `decide` can inspect them across the latest 20 runs of every group. Leave personal data out of `facts` because they remain in the skills database even if a conversation is deleted.
+- Each catalog holds up to 64 open workflow groups and up to 256 skill versions in total (including rejected and retired versions).
+- Approved skills appear automatically in the agent's skill catalog (tagged with `source=learned`) and are returned by `ctx.Skills().List()` (Go) and `await ctx.skills.list()` (Python and TypeScript).
+- For a shared learning policy across multiple agents, configure `lifecycle/skills_improvement.*` in the base agent before you [distribute a Pack](/harnest/build/project-packs/cli).

@@ -1,173 +1,190 @@
 ---
-icon: "user-shield"
-title: "Agent Runtime Principals"
-sidebarTitle: "Runtime principals"
-description: "Limit the Harnest capabilities available to one agent invocation."
+title: "Limit what the agent may do for a user"
+sidebarTitle: "Limit permissions"
+description: "Give each request only the tools that this user is allowed to use."
 ---
 
-An [`AgentRuntimePrincipal`](/harnest/reference/api/agent#agentruntimeprincipal) limits an invocation to explicitly permissioned capabilities. Create it in trusted code after authenticating the caller or selecting a job’s service identity.
+Authentication identifies *who* is calling, while an `AgentRuntimePrincipal` restricts *which tools* the agent may see and run for that caller. Because prompt text cannot enforce access control, attach a permission string to each tool and grant exact permissions per request in code.
 
-```python
-from harnest.agent import AgentRuntimePrincipal
+---
 
-agent_principal = AgentRuntimePrincipal.create(
-    permissions={"tickets.read", "tickets.comment"},
-)
+## Example
+
+First, declare the permission each tool requires (such as `refunds.write` on `refund_order` and `orders.read` on `find_order`):
+
+<CodeGroup dropdown>
+
+```go tools/refund_order.go icon="golang"
+// Package tools declares the permission-gated refund_order tool.
+package tools
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// RefundOrderInput identifies the order to refund.
+type RefundOrderInput struct {
+	OrderID string `json:"order_id" desc:"Order identifier to refund."`
+}
+
+// RefundOrder runs only when the caller holds the refunds.write permission.
+var RefundOrder = harnest.NewTool(func(_ *harnest.Ctx, in RefundOrderInput) (any, error) {
+	return "Refunded " + in.OrderID, nil
+}).
+	WithDescription("Refund an order.").
+	Permission("refunds.write")
 ```
 
-The generated `id` is an opaque runtime identity. Your application remains the source of user, tenant, role, and policy decisions.
+```python tools/refund_order.py icon="python"
+from harnest.sdk import UnitContext, tool
 
-| Concern | Owner |
-|---|---|
-| Agent capability definition | Your Harnest project |
-| Permission grants for this execution | Your application |
-| Capability projection and execution checks | Harnest-owned runtime boundaries |
-| Final authorization of an external action | Your gateway or downstream service |
 
-<Warning>
-  Do not derive permissions from model output or an untrusted request field. Authenticate at your application or gateway boundary, then construct the principal in trusted code.
-</Warning>
-
-## Mark permissioned capabilities
-
-Every capability that should remain available under a principal must declare a permission. Server and client-hosted tools accept one permission identifier:
-
-<CodeGroup>
-
-```python tools/read_ticket.py
-from harnest.agent import tool
-
-@tool(permission="tickets.read")
-async def read_ticket(ticket_id: str) -> dict:
-    """Read one support ticket."""
-
-    return await tickets.get(ticket_id)
+@tool(description="Refund an order.", permission="refunds.write")
+async def refund_order(ctx: UnitContext, order_id: str) -> str:
+    """Refund the specified order when the caller holds refunds.write."""
+    return f"Refunded {order_id}"
 ```
 
-```python tools/open_admin_console.py
-from harnest.agent import client_tool
+```ts tools/refund_order.ts icon="js"
+import { s, tool } from "@harnest/sdk";
 
-@client_tool(permission="tickets.admin")
-def open_admin_console(ticket_id: str) -> dict:
-    """Open one ticket in the local administration UI."""
-
-    ...
+export default tool({
+  description: "Refund an order.",
+  permission: "refunds.write",
+  input: {
+    order_id: s.string().describe("Order identifier to refund."),
+  },
+  /** Refund the specified order when the caller holds refunds.write. */
+  async run(_ctx, { order_id }) {
+    return `Refunded ${order_id}`;
+  },
+});
 ```
 
 </CodeGroup>
 
-An MCP client can require a permission for every remote tool and add requirements to individual tools:
+Next, return an `AgentRuntimePrincipal` from the `http_agent_principal` lifecycle phase based on verified caller claims:
 
-```python mcp/catalog.py
-import os
+<CodeGroup dropdown>
 
-from harnest.mcp import MCPClient
+```go lifecycle/permissions.go icon="golang"
+// Package lifecycle derives per-request AgentRuntimePrincipal permissions from verified claims.
+package lifecycle
 
-def client():
-    return MCPClient.streamable_http(
-        os.environ["CATALOG_MCP_URL"],
-        permission="catalog.connect",
-        tool_permissions={
-            "search_products": "catalog.search",
-            "update_product": "catalog.write",
-        },
-    )
-```
+import (
+	"context"
 
-`permission=` applies to every tool from that client. A matching `tool_permissions` entry is an additional requirement. Permission identifiers start with a letter and can contain letters, numbers, `.`, `_`, `:`, or `-`.
-
-When you omit the client-wide permission, only operations named in `tool_permissions` can be available under a principal. Untagged MCP operations remain unavailable.
-
-For servers with many or changing tools, pass a synchronous classifier function to `tool_permissions=` instead of a static mapping. Harnest calls it with an [`MCPToolInfo`](/harnest/reference/api/mcp#mcptoolinfo) descriptor (unprefixed remote `name`, `description`, and `annotations`) for each discovered tool:
-
-```python mcp/catalog.py
-import os
-
-from harnest.mcp import MCPClient, MCPToolInfo
-
-def classify_catalog_tool(tool: MCPToolInfo) -> str | None:
-    if tool.annotations.read_only is True or tool.name.startswith(("get_", "list_")):
-        return "catalog.read"
-    if tool.name.startswith(("create_", "update_", "delete_")):
-        return "catalog.write"
-    return None
-
-def client():
-    return MCPClient.streamable_http(
-        os.environ["CATALOG_MCP_URL"],
-        tool_permissions=classify_catalog_tool,
-    )
-```
-
-A classifier can return one permission string, a collection of permission strings (all required), or `None` to leave the tool untagged and denied under an active principal. `tool.annotations.read_only` reflects the MCP server's `readOnlyHint` metadata, which is server-asserted rather than verified by Harnest—combine it with name checks or an explicit client-wide `permission=` when connecting to untrusted servers.
-
-## Grant permissions on built-in routes
-
-Define one grant hook in the root agent’s `lifecycle/` directory. Harnest passes it the connection and the identity established by authentication. Use verified claims or look up permissions in your application.
-
-```python lifecycle/grants.py
-from harnest import lifecycle
-from harnest.agent import AgentRuntimePrincipal
-from harnest.auth import AuthPrincipal, ConnectionContext
-
-@lifecycle.http.agent_principal
-def grant(connection: ConnectionContext, principal: AuthPrincipal) -> AgentRuntimePrincipal:
-    permissions = {"refunds.write"} if principal.claims.get("can_refund") is True else set()
-    return AgentRuntimePrincipal.create(permissions=permissions)
-```
-
-This example lets any caller start a turn, but only callers with the verified refund claim can use tools tagged `refunds.write`. Return `None` to deny the invocation entirely. The hook may also be async.
-
-The hook covers `/responses` (including streaming), AG-UI, live WebSocket connections, and A2A. Live resolves the grant at the handshake; resumed runs keep their original grants. Without a hook, these routes expose their configured tools unless [`server.agentPrincipal: required`](/harnest/reference/server-configuration) is set. With that setting, these Harnest routes refuse new invocations without a principal.
-
-In advanced ADK mode, native `/run`, `/run_sse`, and `/run_live` invocations bypass this hook, including when grants are required. Apply separate authorization if you expose those endpoints.
-
-## Invoke with a principal
-
-Pass the principal through a trusted [custom HTTP endpoint](/harnest/runtime/custom-http-endpoints):
-
-```python
-from harnest.agent import AgentRuntimePrincipal
-
-permissions = application_permissions_for(authenticated_user)
-response = await agent.invoke(
-    connection=request,
-    input=payload["message"],
-    agent_principal=AgentRuntimePrincipal.create(permissions=permissions),
+	"github.com/usefused/harnest/sdk/go/harnest"
 )
+
+// init registers the HTTP Agent Runtime Principal resolver on the default registry.
+func init() {
+	harnest.Lifecycle.HTTPAgentRuntimePrincipal(func(_ context.Context, hc *harnest.HTTPHookContext) (*harnest.AgentRuntimePrincipal, error) {
+		perms := []string{"orders.read"}
+		// Grant refund permission only when verified identity claims confirm manager role.
+		if hc.Principal.Claims["role"] == "manager" {
+			perms = append(perms, "refunds.write")
+		}
+		return &harnest.AgentRuntimePrincipal{
+			Subject:     hc.Principal.UserID,
+			Permissions: perms,
+		}, nil
+	})
+}
 ```
 
-You can also pass `agent_principal=` to an in-process [`AgentSession.invoke(...)`](/harnest/reference/api/context#agentsession-invoke) or [`AgentSession.stream(...)`](/harnest/reference/api/context#agentsession-stream) call.
+```python lifecycle/permissions.py icon="python"
+from harnest.sdk import UnitContext, lifecycle
 
-Harnest removes untagged and unmatched capabilities from Harnest-owned model tool surfaces and checks the permission again at execution. Treat the execution check as defense in depth. The downstream service must still authorize the actual operation.
 
-## Understand omission and propagation
+@lifecycle.http_agent_principal
+async def grant_permissions(_ctx: UnitContext, request: dict) -> dict:
+    """Map verified caller claims to the exact permissions allowed for this request."""
+    principal = request.get("principal") or {}
+    claims = principal.get("claims") or {}
+    perms = ["orders.read"]
+    # Grant refund permission only when verified identity claims confirm manager role.
+    if claims.get("role") == "manager":
+        perms.append("refunds.write")
+    return {
+        "agent_principal": {
+            "subject": principal.get("user_id", ""),
+            "permissions": perms,
+        }
+    }
+```
 
-| Situation | Behavior |
+```ts lifecycle/permissions.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.httpAgentPrincipal({
+  description: "Map verified caller claims to request permissions.",
+  /** Grant exact tool permissions derived from verified caller claims. */
+  async run(_ctx, request) {
+    const principal = (request.principal ?? {}) as {
+      user_id?: string;
+      claims?: Record<string, unknown>;
+    };
+    const perms = ["orders.read"];
+    // Grant refund permission only when verified identity claims confirm manager role.
+    if (principal.claims?.role === "manager") {
+      perms.push("refunds.write");
+    }
+    return {
+      agent_principal: {
+        subject: principal.user_id ?? "",
+        permissions: perms,
+      },
+    };
+  },
+});
+```
+
+</CodeGroup>
+
+Require an explicit permission grant on every incoming HTTP request in `config.yaml`:
+
+```yaml config.yaml
+server:
+  agentPrincipal: required
+```
+
+Harnest runs the `http_agent_principal` hook (`harnest.Lifecycle.HTTPAgentRuntimePrincipal` in Go, `@lifecycle.http_agent_principal` in Python, or `lifecycle.httpAgentPrincipal` in TypeScript) after [authentication](/harnest/runtime/authentication-and-credentials). Returning no principal (`nil` in Go or `{}` without `agent_principal` in Python and TypeScript) refuses the request. Setting `server.agentPrincipal: required` in `config.yaml` (or `harnest.Lifecycle.ServerConfig(harnest.ServerConfig{AgentPrincipal: "required"})` in Go) ensures requests without an explicit permission grant are rejected instead of receiving every tool.
+
+<Warning>
+  Derive permissions strictly from verified identity claims or your own database. Never trust a `role` field sent in the user message or request body.
+</Warning>
+
+---
+
+## Every tool needs a permission
+
+Once a request carries an `AgentRuntimePrincipal`, tools *without* a matching permission are hidden from the model and blocked at execution time. `AgentRuntimePrincipal.HasPermission(perm)` requires an exact trimmed string match so accidental wildcards cannot grant extra access.
+
+Permission names start with a letter and can contain letters, numbers, and `.`, `_`, `:`, or `-`.
+
+---
+
+## Which requests are covered
+
+The `http_agent_principal` phase runs automatically for built-in HTTP routes including the [neutral API](/harnest/runtime/serving/neutral-api), [AG-UI](/harnest/runtime/ag-ui), live connections, and [A2A](/harnest/runtime/a2a).
+
+<Accordion title="Permission enforcement by surface (5 request types)">
+
+| Surface | Behavior |
 |---|---|
-| Root invocation omits `agent_principal` | Compatibility mode; the existing capability surface remains available unless the server requires grants for that HTTP invocation |
-| Root invocation receives an empty principal | Every Harnest-governed capability is unavailable |
-| Active principal encounters an untagged capability | Capability is unavailable |
-| Nested agent call omits it | Inherits the active principal |
-| Nested agent call supplies a subset | Uses the narrower principal |
-| Nested agent call attempts to add permissions | Fails before execution |
-| A restricted invocation defers a Task | Persists permission names and reconstructs a fresh principal in the worker |
-| A restricted invocation suspends on external work | Persists a private versioned permission-name snapshot and reconstructs a fresh principal on the resuming replica |
-| A scheduled Task invokes an agent without one | Uses an empty principal and fails closed for permissioned capabilities |
+| Built-in HTTP API, AG-UI, Live, A2A | Calls `http_agent_principal` after `authenticate`. |
+| [SubAgents](/harnest/build/subagents) | Inherit the caller's permissions and can narrow them, never expand them. |
+| [Background tasks](/harnest/build/queued-tasks) | Run as separate jobs. Authorize the action before enqueueing and enforce access in the task handler for any resource it uses. |
+| Runs waiting for an [approval](/harnest/build/human-in-the-loop) | Resume with the permissions granted when the run started. |
+| [Custom HTTP routes](/harnest/runtime/custom-http-endpoints) | Enforce permissions explicitly in your handler when invoking the agent. |
 
-Queued Task and external-continuation states contain only permission identifiers. They do not serialize the principal ID, authentication claims, or credentials. A scheduled Task can construct and pass an explicit service principal in trusted task code when it needs declared capabilities.
+</Accordion>
 
-## Managed and advanced modes
+---
 
-| Mode | Guarantee |
-|---|---|
-| Managed | Harnest requires complete capability projection and fails before execution when the managed topology cannot provide it |
-| Advanced | Best-effort enforcement at boundaries Harnest owns |
+## Limits
 
-In advanced mode, Harnest enforces the principal for Harnest-decorated server tools, client-hosted tools, configured MCP clients, local agent invocation, and queued Task propagation when those operations cross Harnest runtime boundaries.
+- Agent Runtime Principals control which tools the *agent* can invoke. Your downstream APIs must still validate authorization for each user action.
+- For external ADK or LangGraph apps governed via `harnest.adk.govern` or `harnest.langgraph.govern`, see [ADK and LangGraph](/harnest/runtime/adk-and-langgraph) for how tool policies are applied.
+- Tools cannot inspect the caller's full permission list; they only declare the single permission they require.
 
-Native tools and graph paths you wire directly can bypass Harnest checks. Enforce equivalent policy there or at a downstream gateway.
-
-<Note>
-  The principal is private runtime state rather than a property on [`harnest.context`](/harnest/reference/api/context). Tools and extensions declare required permissions; they do not read or make policy decisions from the active principal.
-</Note>
+To ask a human before running a sensitive tool instead, see [approvals](/harnest/build/human-in-the-loop). For complete hook signatures, see the [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node SDK reference](/harnest/reference/api/node-sdk).

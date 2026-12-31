@@ -1,128 +1,122 @@
 ---
-title: "Share access with teams"
-description: "Give a team exactly the services, buckets, and apps it needs — and nothing else."
+title: "Teams, per-operation grants & approvals"
+sidebarTitle: "Teams, RBAC & approvals"
+description: "Grant teams workspace roles, resource levels, narrow per-operation access, and ownerTeam approval gates over Execution Grants."
 ---
 
-Access in Fused is granted per resource, not per person's good intentions. A team can be allowed to *use* a bucket-backed app without being allowed to read what is in the bucket. This page covers granting that access and checking it before you need it.
+Access in Fused is enforced at two distinct layers:
 
-## Roles and grants
+1. **Control-plane authoring & governance (teams, roles, per-operation grants, and `ownerTeam` approval gates)** — checked when teams enable services, plan/apply Fused Apps, or create/widen Execution Grants. Zero team-RBAC lookups occur on the runtime hot path.
+2. **Runtime authorization (Execution Grants & minted Ed25519 JWTs)** — checked on every `POST /v1/execute`, `POST /mcp`, and `GET /v1/events/stream` request.
 
-A workspace role sets the baseline. Grants narrow or extend it per resource. To authorize an App or another agent as a caller, [manage access on the target agent](/agents/call-another-agent).
+## Manage teams and members
 
-Every one of these commands takes the same three things in the same order: **the team, the resource, then the level.** The command words are fixed; everything in `<angle brackets>` is yours to fill in.
+```bash
+fused-cli workspace team create "Billing" --slug team-billing --description "Owns billing APIs"
+fused-cli workspace team list
+fused-cli workspace team show team-billing
 
-| Command | Team | Resource | Level |
-|---|---|---|---|
-| `workspace team access workspace set` | `<team-slug-or-id>` | — | `owner` · `admin` · `builder` · `viewer` |
-| `workspace team access service grant` | `<team-slug-or-id>` | `<service-slug-or-id>` | `use` · `manage` |
-| `workspace team access bucket grant` | `<team-slug-or-id>` | `<bucket-name-or-id>` | `use` · `manage` |
-| `workspace team access app grant` | `<team-slug-or-id>` | `<app-id>` | `read` · `use` · `manage` |
+fused-cli workspace team member add team-billing ada@example.com --role manager
+fused-cli workspace team member list team-billing
+fused-cli workspace team member remove team-billing ada@example.com
+```
 
-Swap `grant` for `revoke` to take access away, with the same three arguments. The workspace role is `clear` rather than `revoke`, and it takes no level: `workspace team access workspace clear <team-slug-or-id>`.
+## Workspace roles & resource-level grants
 
-So for a team whose slug is `payments`:
+Every team access command takes **team, resource, level** in the same order:
+
+| Command | Arguments | Allowed levels |
+|---|---|---|
+| `workspace team access workspace set` | `<team> <role>` | `owner`, `admin`, `builder`, `viewer` (clear with `workspace clear <team>`) |
+| `workspace team access service grant` | `<team> <service> <level>` | `use` (`service.read`, `service.consume`) · `manage` (+ `service.manage`) |
+| `workspace team access bucket grant` | `<team> <bucket> <level>` | `use` (`bucket.read`, `bucket.use`) · `manage` (+ `bucket.values.read`, `credentials.*`, `connection.*`, bucket webhooks) |
+| `workspace team access app grant` | `<team> <app-id> <level>` | `read` (`app.read`) · `use` (+ `app.use`) · `manage` (+ `app.manage`) |
+
+Swap `grant` for `revoke` with the exact same arguments to withdraw access:
 
 ```bash
 fused-cli workspace team access workspace set platform admin
 fused-cli workspace team access service grant payments stripe use
-fused-cli workspace team access bucket grant payments prod-credentials use
-fused-cli workspace team access app grant payments app_7f31… read
+fused-cli workspace team access bucket grant payments billing-prod use
+fused-cli workspace team access app grant payments <app-id> use
 ```
 
-Activation permissions come with Admin and Owner; Builder and Viewer do not carry them.
-
-What each level actually buys:
-
-| Resource | Level | Permissions it carries |
-|---|---|---|
-| Service | `use` | `service.read`, `service.consume` |
-| Service | `manage` | The above plus `service.manage` |
-| Bucket | `use` | `bucket.read`, `bucket.use` — select the bucket for an app, without seeing what is in it |
-| Bucket | `manage` | The above plus `bucket.values.read`, `bucket.manage`, `credentials.*`, `connection.*` |
-| App | `read` | `app.read` — it shows up in listings, nothing more |
-| App | `use` | The above plus `app.use` — actually call it |
-| App | `manage` | The above plus `app.manage` and `app.tokens.manage` |
-
-App levels apply to every version of that app.
-
 <Warning>
-  Bucket `manage` includes `bucket.values.read`. That is the line this whole page exists to draw — `use` lets a team build on a credential they can never read, and `manage` hands them the credential. Grant `use` unless someone genuinely needs to administer the secrets.
+  Bucket `manage` grants `bucket.values.read` and `credentials.manage`. Grant `use` whenever a team only needs to bind Execution Grants to a bucket without inspecting or editing its secrets.
 </Warning>
 
-<Note>
-  App grants use the stable `APP_ID` from `fused-cli app list`. This identifies the app across all its versions and distinguishes apps that share a name across types.
-</Note>
+## Per-operation team grants (Stage 1)
 
-## Check before you plan
+When a team should only be allowed to author Fused Apps or Execution Grants against **specific operations** of a service—instead of receiving blanket `service.consume` across the entire API—grant narrow per-operation access (`fused_operation_grants`):
 
-Preflight the owning team against every dependency, so a plan does not fail halfway through on a missing grant.
+```bash
+# Grant one exact operation key on acme-billing to team-support (optionally pinned to a version UUID)
+fused-cli workspace team access operation grant team-support acme-billing getInvoice
+fused-cli workspace team access operation grant team-support acme-billing listInvoices \
+  --service-version-id <version-uuid>
+
+# List active (or --include-revoked) operation grants with optional filters
+fused-cli workspace team access operation list --team team-support --service acme-billing --json
+
+# Preview every Execution Grant and deployed App version relying on a grant before revoking
+fused-cli workspace team access operation impact <grant-id> --json
+
+# Revoke the operation grant (blocks future plan/apply runs immediately)
+fused-cli workspace team access operation revoke <grant-id>
+```
+
+| Subcommand | Flags / arguments | Purpose |
+|---|---|---|
+| `operation grant` | `<team> <service> <stable-operation-key> [--service-version-id]` | Authorizes one operation for Fused App `app plan`/`apply` and Execution Grant creation |
+| `operation list` | `[--team] [--subject] [--service] [--operation-key] [--include-revoked]` | Audits active and revoked per-operation grants |
+| `operation impact` | `<grant-id>` | Lists every Execution Grant and deployed App entry affected before you revoke |
+| `operation revoke` | `<grant-id>` | Blocks future plans/applies immediately; pair with `fused-cli grant revoke` or `app deactivate` for immediate live traffic cutoff |
+
+## Team-owned approval gates (`ownerTeam`)
+
+Any Service (`fused/services/*.ts` via `service init --owner-team` / `defineServiceSource(..., { ownerTeam })` / `service(..., { ownerTeam })`) or Fused App (`fused/apps/*.ts` via `app(..., { version, ownerTeam })`) can declare an owning workspace team.
+
+Whenever someone creates or widens an [Execution Grant](/app/issue-tokens) touching that team-owned Service or App:
+
+1. Engine locks minting (or stages the widening change request while preserving existing approved traffic) until a member of the owning team approves.
+2. Team reviewers inspect and act via the CLI or the Engine dashboard at **`/integrations/grants`**:
+
+```bash
+# Inspect pending approval gates and staged widening requests
+fused-cli grant approvals billing-workload
+
+# Approve or reject specific service or App gates
+fused-cli grant approve billing-workload --service acme-billing --reason "Scoped to read + refund"
+fused-cli grant approve billing-workload --app billing-ops --reason "Reviewed prod workload"
+fused-cli grant reject billing-workload --service acme-billing --change-request <id> --reason "Too broad"
+
+# Withdraw approval immediately (bumps grant_rev and kills all active minted JWTs and /mcp sessions)
+fused-cli grant revoke-approval billing-workload --service acme-billing --reason "Emergency cutoff"
+```
+
+## Workspace-wide sharing & preflight checks
+
+For buckets or Fused Apps intended for every authenticated member in the workspace:
+
+```bash
+fused-cli workspace access bucket grant shared-credentials
+fused-cli workspace access app grant <app-id>
+fused-cli workspace access list --resource bucket
+```
+
+Check which teams you can declare as `ownerTeam` and verify shared service/bucket visibility before planning:
 
 ```bash
 fused-cli workspace team eligible-owners
 fused-cli workspace team build-access payments --resource service
 fused-cli workspace team build-access payments --resource bucket
-fused-cli app plan -f .fused/sdks/payments.yaml --owner-team payments
 ```
 
-Replace the file path with the app config whose owning team you are checking.
-
-`build-access` lists what is available to *both* you and the team — which is the set that will actually work.
-
-## Share with the whole workspace
-
-When the audience really is everyone, a workspace-wide grant beats maintaining a grant per team.
-
-```bash
-fused-cli workspace access bucket grant shared-credentials
-fused-cli workspace access app grant app_7f31…
-fused-cli workspace access list --resource bucket
-```
-
-This gives every authenticated member and eligible owning team bounded *use*. Ownership does not move, secrets stay unreadable, and lifecycle and token management stay where they were. Revoke removes only that global binding — owner and explicit team bindings survive.
-
-<Note>
-  A workspace-wide app grant does not replace the runtime token. Callers still need a valid execution token.
-</Note>
-
-## Flags
-
-### `workspace access list`
-
-| Flag | What it does | Example |
-|---|---|---|
-| `--resource` | Filters to `bucket` or `app` | `fused-cli workspace access list --resource app` |
-| `--limit` | Rows to return | `fused-cli workspace access list --limit 50` |
-| `--offset` | Rows to skip | `fused-cli workspace access list --offset 50` |
-
-### `team build-access`
-
-| Flag | What it does | Example |
-|---|---|---|
-| `--resource` | `service` or `bucket` | `fused-cli workspace team build-access payments --resource bucket` |
-| `--search` | Narrows by name | `fused-cli workspace team build-access payments --resource service --search stripe` |
-| `--limit` | Rows to return | `fused-cli workspace team build-access payments --resource service --limit 50` |
-
-### `workspace team member add`
-
-```text
-fused-cli workspace team member add <team-slug-or-id> <email>
-```
-
-| Flag | What it does | Example |
-|---|---|---|
-| `--role` | `member` (default) or `manager` | `fused-cli workspace team member add payments ada@example.com --role manager` |
-
-### `workspace team create`
-
-| Flag | What it does | Example |
-|---|---|---|
-| `--slug` | Sets the slug explicitly | `fused-cli workspace team create "Payments" --slug payments` |
-| `--description` | Describes the team | `fused-cli workspace team create "Payments" --description "Billing and invoicing"` |
-
-## When you are denied
-
-Stop. Keep the config and plan you had prepared, and report the exact missing permission and resource. Do not self-grant, switch credentials, or retry with broader authority — a scoped `service.manage` grant does not include the workspace-level `workspace.update` that applying activation needs, so guessing tends to produce a second confusing failure rather than a fix.
-
-<Card title="Store credentials in a bucket" icon="key" href="/bucket/store-credentials">
-  Access decides who may select a bucket. The bucket decides what credentials they get to use without seeing.
-</Card>
+<CardGroup cols={2}>
+  <Card title="Execution Grants & OIDC" icon="shield-halved" href="/app/issue-tokens">
+    Combine team approvals with zero-secret OIDC token minting and depth-1 substitute tokens.
+  </Card>
+  <Card title="Share a bucket" icon="key" href="/bucket/share-a-bucket">
+    Separate outbound credential buckets from org-level webhook buckets.
+  </Card>
+</CardGroup>

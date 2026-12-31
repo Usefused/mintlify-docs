@@ -1,147 +1,251 @@
 ---
-title: "Configure judges, runners and exporters"
-sidebarTitle: "Packages and exporters"
-description: "Combine company evaluators, choose components with a pack and deliver scores to approved destinations."
-icon: "sliders"
+title: "Combine judges, tools, and destinations"
+sidebarTitle: "Combine and export"
+description: "Set up your evaluation in config.yaml, send the scores to your own system, and switch parts for one run."
 ---
 
-Choose each component independently. An installed Python package can provide one or more of these entrypoints. You can also put them in your agent's `lib/` directory and import them as `harnest.lib.*`.
+Harnest separates scoring (`Judge`), suite execution (the built-in `harnest` runner or embedded `Runtime`), and result delivery (exporters) into independent pieces so you can change one without rewriting the others. Configure offline exporters and rubric judge models in `config.yaml`, export live production scores from `lifecycle/`, and override any component for a single CLI run.
 
-| Component | Entrypoint | What it owns |
-| --- | --- | --- |
-| [Judge](/harnest/build/models-and-libraries/typed-decisions/judges) | `factory(options)` returns a named judge | One check for routing, live answers or offline examples |
-| [Runner](/harnest/build/evaluations/runner-packages) | `run(context)` returns `EvalRunnerResult` | An offline suite, its verdict and private reports |
-| [Exporter](#deliver-results) | `factory(options)` returns an `EvaluationExporter` | Delivery of completed results to one destination |
+---
 
-## Set project defaults
+## Export offline test results (`config.yaml`)
 
-Omit `runners` to use the built-in suite and `exporters` to keep results local. Select a registered judge in your graph, [`@evals.online` function](/harnest/build/evaluations/online-evaluation#use-a-model-judge) or [offline metric](/harnest/build/evaluations/custom-metrics).
+During `harnest test . --evals`, Harnest delivers the `EvalRunResult` and `EvalRunnerSummary` envelope to every configured `offline` exporter. In `config.yaml`, offline exporters deliver natively via **HTTP POST** (`options.url` or `options.endpoint`) or **JSONL file append** (`options.path` or `options.output`):
+
+```yaml config.yaml
+spec:
+  evaluation:
+    exporters:
+      - name: local-jsonl
+        entrypoint: builtin:jsonl
+        sources: [offline]
+        options:
+          path: .harnest/eval-exports/scores.jsonl
+      - name: ci-webhook
+        entrypoint: builtin:webhook
+        sources: [offline]
+        options:
+          url: https://metrics.example.com/harnest-evals
+```
+
+Each offline export delivers an `ExportEvent` JSON envelope:
+
+```json title="Offline ExportEvent JSON envelope" expandable
+{
+  "event_id": "eval_orders_1797537183441000000",
+  "kind": "EvalRunResult",
+  "payload": {
+    "result": {
+      "apiVersion": "harnest.dev/v1alpha1",
+      "kind": "EvalRunResult",
+      "createdAt": "2026-12-28T15:04:05Z",
+      "framework": "harnest",
+      "trajectory": "business",
+      "status": "passed",
+      "summary": {
+        "suiteCount": 1,
+        "caseCount": 1,
+        "passedCases": 1,
+        "failedCases": 0,
+        "notEvaluatedCases": 0
+      },
+      "evalSetResults": []
+    },
+    "runnerSummary": {
+      "apiVersion": "harnest.dev/v1alpha1",
+      "kind": "EvalRunnerSummary",
+      "status": "passed",
+      "runners": [{"name": "harnest", "status": "passed", "artifacts": []}]
+    }
+  },
+  "occurred_at": "2026-12-28T15:04:05Z"
+}
+```
+
+How offline exporter delivery behaves:
+
+- If `options.url` or `options.endpoint` is set, Harnest POSTs the JSON event with `Content-Type: application/json` and retries transient network, `429`, and `5xx` errors (up to 2 retries).
+- Otherwise, Harnest appends one JSON line to `options.path` / `options.output` (defaulting to `.harnest/eval-exports/<name>.jsonl` with a warning if neither URL nor path is set).
+- `config.yaml` cannot load external code exporter packages. Declaring `sources: [online]` in `config.yaml` does not deliver live run scores (Harnest prints a warning at compile time)—use `EvalExporter` or `OnResult` in `lifecycle/` for live traffic instead.
+
+---
+
+## Export live scores
+
+For live production traffic, register `EvalExporter` (`Lifecycle.EvalExporter` / `@lifecycle.eval_exporter` / `lifecycle.evalExporter`) or wrap `RecordScores` in `OnResult` inside `lifecycle/evals_improvement`. Harnest redacts `event.payload` before calling your exporter and delivers with bounded retries.
+
+<CodeGroup dropdown>
+
+```go lifecycle/eval_exporter.go icon="golang"
+package lifecycle
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init registers a live EvalExporter that posts redacted score events to a metrics endpoint.
+func init() {
+	harnest.Lifecycle.EvalExporter(func(ctx *harnest.Ctx, event map[string]any) error {
+		raw, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, os.Getenv("SCORES_WEBHOOK_URL"), bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+os.Getenv("SCORES_WEBHOOK_TOKEN"))
+
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		// Surface non-2xx responses as export errors.
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("scores webhook returned HTTP %d", resp.StatusCode)
+		}
+		return nil
+	})
+}
+```
+
+```python lifecycle/eval_exporter.py icon="python"
+import json
+import os
+from urllib.request import Request, urlopen
+
+from harnest.sdk import lifecycle
+
+
+@lifecycle.eval_exporter
+def send_live_scores(ctx, event: dict) -> None:
+    """Deliver each redacted live evaluation event to your metrics endpoint."""
+    req = Request(
+        os.environ["SCORES_WEBHOOK_URL"],
+        data=json.dumps(event).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {os.environ['SCORES_WEBHOOK_TOKEN']}",
+        },
+        method="POST",
+    )
+    with urlopen(req, timeout=10):
+        pass
+```
+
+```ts lifecycle/eval_exporter.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.evalExporter(async (ctx, event) => {
+  const resp = await fetch(process.env.SCORES_WEBHOOK_URL ?? "", {
+    method: "POST",
+    signal: ctx.signal,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.SCORES_WEBHOOK_TOKEN ?? ""}`,
+    },
+    body: JSON.stringify(event),
+  });
+  // Fail explicitly on non-2xx status codes.
+  if (!resp.ok) {
+    throw new Error(`scores webhook returned HTTP ${resp.status}`);
+  }
+});
+```
+
+</CodeGroup>
+
+An exported live `evals_improvement` event contains only numeric scores, versions, and references—never conversation text:
+
+```json title="Live evals_improvement event payload" expandable
+{
+  "event_id": "eval_resp_8a91bc",
+  "kind": "evals_improvement",
+  "payload": {
+    "response_id": "resp_8a91bc",
+    "session_id": "sess_412",
+    "user_id": "user_7",
+    "scores": {"resolved": 1, "grounded": 1},
+    "versions": {"resolved": "a1b2c3d4", "grounded": "e5f60718"},
+    "pass_score": 0.5,
+    "scheduled": false
+  },
+  "occurred_at": "2026-12-28T15:04:05Z"
+}
+```
+
+Deduplicate downstream writes using `event_id`, because retry attempts can deliver the same event more than once.
+
+---
+
+## Switch rubric judge models
+
+For offline rubric grading (`response_rubric_score` or custom rubric metrics in `tests/evals/`), you can declare named model-backed judge implementations under `spec.evaluation.judges` in `config.yaml` and pick between them at test time:
 
 ```yaml config.yaml
 spec:
   evaluation:
     judges:
-      invoice_steps:
-        default: rules
+      response_rubric_score:
+        default: fast
         implementations:
-          rules:
-            entrypoint: company_checks.invoices:build
+          fast:
+            entrypoint: builtin:rubric
+            options:
+              model: default
           strict:
-            entrypoint: company_checks.invoices:build
-            options: {strict: true}
-    runners:
-      - name: regression
-        entrypoint: company_suites.support:run
-      - name: adk
-    exporters:
-      - name: quality
-        entrypoint: company_delivery.quality:Log
-        sources: [online, offline]
-      - name: archive
-        entrypoint: company_delivery.archive:build
-        sources: [offline]
+            entrypoint: builtin:rubric
+            options:
+              model: decision
 ```
 
-Keep dependencies for routing, online judges and live destinations in the serving environment. Put runner-only and offline-only dependencies in the `eval` dependency group. Install trusted packages and review the relevant locks. Read credentials from the execution environment inside the integration. Keep `options` free of secrets.
+Each implementation must specify `options.model` (or `judge_model` / `judgeModel`), referencing either a model ID declared in your agent (such as `default` or `decision` from `lifecycle/models`) or a `provider:model` string (such as `openai:gpt-4.1`). Harnest activates each judge's `default` implementation automatically when its model credentials are present, and you can override it per run with `--eval-judge response_rubric_score=strict`. Read API keys from environment variables—never store secrets inside `options`.
 
-## Adapt an existing evaluator
+<Note>
+  `spec.evaluation.judges` only binds Harnest's built-in LLM rubric judge to a model. Entries without a model option are refused by `harnest test . --evals`. To run custom judge code or a company package, call it from `Judge` in [`lifecycle/evals_improvement`](/harnest/build/evaluations/custom-metrics).
+</Note>
 
-Use a synchronous factory to build the declaration. The check can be synchronous or asynchronous. Convert the package's output to a boolean, a score from 0 to 1, `None` for an abstention or a `Judgment`. A check that needs a verified reference can abstain when it is missing.
+---
 
-```python company_checks/invoices.py
-from harnest.judges import Judge
+## Override settings for one CLI run
 
-def build(options):
-    strict = options.get("strict", False)
-    terms = ("billing", "invoices", "download pdf") if strict else ("billing", "invoices")
-
-    @Judge.function("invoice_steps", version="2" if strict else "1", metered=False)
-    def check(state):
-        answer = state["answer"].casefold()
-        return all(term in answer for term in terms)
-
-    return check
-```
-
-Load the selected implementation in a module of your choice. This example keeps invoice checks alongside billing logic. Harnest checks the returned name and reuses the instance within the application or suite.
-
-```python lib/billing.py
-from harnest.judges import Judge
-
-invoice_steps = Judge.configured("invoice_steps")
-```
-
-## Deliver results
-
-Choose `online` to receive newly committed metric scores and `offline` for CLI runner summaries and structured metric outcomes. Each destination requires an explicit `sources` list. This example appends the public event to a local file.
-
-```python company_delivery/quality.py
-from pathlib import Path
-from harnest.evals import ExportEvent
-
-class Log:
-    def __init__(self, options):
-        self.path = Path(".harnest/quality.jsonl")
-
-    async def start(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-
-    async def export(self, event: ExportEvent):
-        with self.path.open("a", encoding="utf-8") as stream:
-            print(event.model_dump_json(exclude_none=True), file=stream)
-
-    async def close(self):
-        pass
-```
-
-A frozen [`ExportEvent`](/harnest/reference/api/evals#exportevent) carries identifiers, completion time and status. Metric events can include a version, score and threshold. Offline scores keep the native scale. Prompts, replies, reasoning, exception text and native reports stay out of events. Use opaque case and metric identifiers. Direct calls and `evaluate_capture` do not publish.
-
-Each destination has a bounded queue and its own client. Delivery is best effort. Raise `TransientExportError` to request a retry. Timeouts can also trigger retries. Deduplicate on `event_id`. Queue saturation, process loss or the end of the shutdown grace period can drop events. Delivery failures leave scoring and runner verdicts unchanged.
-
-## Select for one invocation
+Use evaluation flags on `harnest test . --evals` to select specific configured parts without editing `config.yaml`:
 
 ```bash
-harnest serve support --eval-judge invoice_steps=strict --eval-exporter quality
-harnest test support --evals --eval-runner regression --eval-exporter archive
-harnest test support --evals --no-eval-export
+# Use the strict rubric judge model and export only to local-jsonl
+harnest test . --evals --eval-judge response_rubric_score=strict --eval-exporter local-jsonl
+
+# Run the built-in runner explicitly and emit results.json + results.json.runners.json
+harnest test . --evals --eval-runner harnest --eval-output results.json
+
+# Skip all configured offline exporters for this run
+harnest test . --evals --no-eval-export
 ```
 
-The standard and branded commands accept the same flags. Select declared names only. Repeat the flags for distinct judges, runners or exporters. Harnest retains declaration order. Judge overrides also apply to routing. Use `--eval-runner` only with `test --evals`. Select destinations that allow the command's source. Use `--no-eval-export` alone to disable all delivery. These choices leave project files and locks unchanged.
+Repeat `--eval-judge` or `--eval-exporter` to select multiple configured entries. `--no-eval-export` cannot be combined with `--eval-exporter`.
 
-## Supply defaults in a pack
+---
 
-Define typed options in `pack.py` and let the initializer return a `ChangePlan`. A pack can add only the settings it owns. For example, a pack with a protected `company-checks` dependency can seed a single judge. A direct pack can also copy a local implementation with `context.files.from_template`.
+## Share evaluation settings across agents
 
-```python pack.py
-from typing import Literal
-from pydantic import BaseModel
-from harnest.authoring import ChangePlan, ProjectPack
+Configure `lifecycle/evals_improvement`, `lifecycle/models`, `spec.storage.evals`, `spec.evaluation`, and shared eval sets in your original Pack agent. Projects initialized from that company CLI inherit the shared evaluation setup automatically. See [create a Pack](/harnest/build/project-packs/create).
 
-class Options(BaseModel):
-    judge: Literal["rules", "strict"] = "rules"
+<Accordion title="Summary: where each evaluation component is configured">
 
-pack = ProjectPack(1, options=Options)
+| Part | Where you configure it | What it does |
+|---|---|---|
+| **Evaluator (`Judge`)** | `lifecycle/evals_improvement.{go,py,ts}` (live + offline) or `spec.evaluation.judges` (model-backed rubric judge overrides for `--evals`) | Scores answers and tool behavior on a `0`–`1` scale. |
+| **Runner** | Built-in `harnest` runner (or programmatic embedded `Runtime` harness) | Executes offline eval sets before a release. |
+| **Exporter** | `spec.evaluation.exporters` (`sources: [offline]`) for `harnest test --evals`; `EvalExporter` / `OnResult` in `lifecycle/` for live runs | Sends results to an HTTP endpoint, JSONL file, or monitoring pipeline. |
 
-@pack.initialize
-def initialize(context):
-    factory = "company_checks.invoices:build"
-    return ChangePlan(context.yaml.set(
-        "config.yaml", key=("spec", "evaluation", "judges", "invoice_steps"),
-        value={
-            "default": context.options.judge,
-            "implementations": {
-                "rules": {"entrypoint": factory},
-                "strict": {"entrypoint": factory, "options": {"strict": True}},
-            },
-        },
-    ))
-```
-
-To supply runners or exporters, add separate typed lists and map approved names to their own `spec.evaluation` keys. Leave delivery off by default. Use pack migrations for subsequent changes. The `quality-kit` example in the Harnest checkout includes local implementations of all three components.
-
-```bash
-harnest init support --pack ./examples/packs/quality-kit --dry-run \
-  --option judge=rules --option 'runners=["regression"]' --option 'exporters=["quality"]'
-```
-
-Review the plan and omit `--dry-run` to apply it. With the branded command installed, use `quality-kit init support` with the same options.
+</Accordion>

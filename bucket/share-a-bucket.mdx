@@ -1,39 +1,38 @@
 ---
 title: "Share a bucket"
-description: "Let another team build on your credentials without being able to read them."
+sidebarTitle: "Share a bucket"
+description: "Let teams bind Execution Grants to a credential or webhook bucket without reading or mutating its secrets."
 ---
 
-Access and secrecy are separate decisions in Fused. A team can select a bucket for its SDK or MCP server, ship a product on it, and never be able to read a single secret inside it.
+import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-That separation is what lets one platform team own credentials for the whole company without becoming a ticket queue.
+Access and secrecy are separate boundaries in Fused. A platform team can own production provider credentials and org-level webhooks inside a Bucket while product teams bind their [Execution Grants](/app/issue-tokens) to that Bucket without ever seeing a secret.
 
-## Grant one team
-
-```text
-fused-cli workspace team access bucket <grant|revoke> <team-slug-or-id> <bucket-name-or-id> <use|manage>
-```
-
-The team and the bucket are yours; `grant`/`revoke` and the level come from fixed sets.
+## Grant bucket access to a team
 
 ```bash
-fused-cli workspace team access bucket grant payments prod-credentials use
-fused-cli workspace team access bucket grant payments prod-credentials manage
+# Grant bounded use (bind Execution Grants without seeing secrets)
+fused-cli workspace team access bucket grant payments billing-prod use
+
+# Grant full management (secrets, values, OAuth connections, bucket webhooks)
+fused-cli workspace team access bucket grant platform billing-prod manage
+
+# Revoke access
+fused-cli workspace team access bucket revoke payments billing-prod use
 ```
 
-| Level | What it permits |
+| Level | Permissions included |
 |---|---|
-| `use` | Select the bucket for an app. No secret administration. |
-| `manage` | Value, credential, and connection management. |
+| `use` | `bucket.read`, `bucket.use` — bind the bucket on Execution Grants and start user connect flows; no secret or value visibility |
+| `manage` | `bucket.read`, `bucket.use`, `bucket.values.read`, `bucket.manage`, `credentials.*`, `connection.*` — administer credentials, values, OAuth connections, and bucket webhooks |
 
-Revoke with the same shape:
+<Warning>
+  `manage` includes `bucket.values.read` and `credentials.manage`. Grant `use` unless a team explicitly owns credential rotation and bucket webhook administration.
+</Warning>
 
-```bash
-fused-cli workspace team access bucket revoke payments prod-credentials use
-```
+## Share a bucket workspace-wide
 
-## Grant the whole workspace
-
-When the audience really is everyone, one workspace-wide grant beats a grant per team.
+When every authenticated team should be able to bind Execution Grants to a shared credential bucket:
 
 ```bash
 fused-cli workspace access bucket grant shared-credentials
@@ -41,46 +40,40 @@ fused-cli workspace access list --resource bucket
 fused-cli workspace access bucket revoke shared-credentials
 ```
 
-This gives every authenticated member and eligible owning team bounded *use*. It does not let them read values, change secrets, or manage connections. Ownership does not move.
+Workspace-wide access grants bounded `use` only. Secrets remain hidden, ownership does not move, and revoking the workspace-wide binding preserves any explicit team bindings.
 
-Revoking removes only that global binding — owner and explicit team bindings survive it.
+## Org-level webhook buckets vs. project outbound buckets
 
-## Check before you promise
+Large organizations often register a single provider webhook (for example, one GitHub Organization webhook) in a central bucket (`org-github`) while keeping outbound API tokens isolated in per-project buckets (`project-a`, `project-b`).
 
-Before telling a team their SDK will build, confirm the bucket is genuinely available to both of you:
+- Bind `bucket: "project-a"` for outbound calls on the Grant.
+- Map `webhookBuckets: { github: "org-github" }` on the Grant and subscribe to `events: ["github:push"]`.
+- Teams with `bucket.webhooks.subscribe` on `org-github` receive verified inbound deliveries over `GET /v1/events/stream` or Webhook Triggers without ever receiving outbound `github:*` credentials or secret visibility.
+
+## Check team build access before planning
+
+Confirm a bucket is accessible to both you and the target team before declaring `ownerTeam` on an Execution Grant:
 
 ```bash
 fused-cli workspace team build-access payments --resource bucket
-fused-cli app plan --owner-team payments
 ```
 
-`build-access` lists what is available to the caller *and* the team, which is the set that will actually work at plan time.
+## Permissions reference
 
-## When to create a second bucket
+<ExpandableTable preview={3}>
 
-Reach for a new bucket when there is a real boundary — a separate environment, a tenant that must not share credentials, an enterprise isolation requirement. Not because an example named one.
-
-```bash
-fused-cli bucket create staging-credentials
-```
-
-Creating a bucket needs workspace `bucket.manage`, and creation does not grant `bucket.use`. Run the action you intended afterwards and stop if it is denied.
-
-## Permissions
-
-| Action | Needs |
+| Action | Required permission |
 |---|---|
 | List or show a bucket | `bucket.read` |
-| Create a bucket | `bucket.manage` |
-| Change secrets | `credentials.manage` |
-| Store OAuth/OIDC app credentials | `credentials.manage` and `service.consume` |
-| Start a user connect session | `connection.manage`, `bucket.use`, `service.consume` |
-| List connections | `connection.read` |
+| Create or administer a bucket and its named webhooks | `bucket.manage` |
+| Store or delete provider secrets | `credentials.manage` |
+| Store OAuth/OIDC client pairs | `credentials.manage` + `service.consume` |
+| Start a user OAuth connect session | `connection.manage` + `bucket.use` + `service.consume` |
+| List user connections | `connection.read` |
+| Subscribe a Grant to another bucket's webhooks | `bucket.webhooks.subscribe` |
 
-## If you are denied
+</ExpandableTable>
 
-Stop the blocked action and keep whatever config or connection details you had prepared. Report the exact bucket and the missing permission. Do not self-grant, switch credentials, or retry with broader authority — and do not run an access-changing command on someone's behalf unless they asked and you are authorised.
-
-<Card title="Build an SDK on it" icon="cube" href="/app/build-an-sdk">
-  A shared bucket is most useful the moment another team points an SDK at it.
+<Card title="Create an Execution Grant" icon="shield-halved" href="/app/issue-tokens">
+  Bind your bucket, flat-catalog allowlist, and OIDC trust rules in an Execution Grant.
 </Card>

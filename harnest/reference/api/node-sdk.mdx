@@ -1,0 +1,554 @@
+---
+title: "Node and TypeScript SDK reference"
+sidebarTitle: "Node / TS SDK"
+description: "API reference for @harnest/sdk: s.* schema builders, tool/task/cron/hook, agent/graph/model, lifecycle, decide, Ctx, and Runtime."
+---
+
+The zero-dependency Node/TypeScript SDK (`@harnest/sdk`) installs offline with `harnest sdk install node`. Import everything from `@harnest/sdk` for folder units (`tools/`, `tasks/`, `cron/`, `lifecycle/`), code-first apps (`agent.ts`), and embedded `Runtime` usage.
+
+```ts title="Imports"
+import {
+  agent, graph, model, START, END, configureApp, // App authoring
+  s, tool, task, cron, hook,                     // Schemas & units
+  lifecycle, decide, predicate, choice, score,   // Lifecycle & decisions
+  Runtime,                                       // Embedded runtime
+  type Ctx, type EmbeddedRunResult,              // Execution types
+} from "@harnest/sdk";
+```
+
+---
+
+## App authoring
+
+Define models, single agents, multi-step workflow graphs, and top-level app configuration in TypeScript or JavaScript.
+
+Constants and worker helper: `START = "START"`, `END = "END"`, `LIFECYCLE_PHASES`, `buildNodeAppWorker(folderUnits?, explicitRoot?)`.
+
+### model(options?)
+
+Configure a built-in provider (OpenAI, OpenAI-compatible gateways, Ollama, Anthropic, Gemini), private TLS certificates, or a custom `lifecycle.modelProvider`. Stores environment-variable names only (never raw secrets).
+
+```ts title="model() & PortableModelOptions — all options" expandable
+const defaultModel = model({
+  name: "default",                       // optional — logical model ID (default: "default")
+  provider: "openai_compatible",         // optional — "openai", "openai_compatible", "anthropic", "gemini", "ollama", or a lifecycle.modelProvider name
+  model: "gpt-4o",                       // optional — literal model slug
+  apiStyle: "chat_completions",          // optional — "chat_completions", "responses", "anthropic_messages", or "gemini"
+  baseUrlEnv: "OPENAI_BASE_URL",         // optional — env var for endpoint URL
+  apiKeyEnv: "OPENAI_API_KEY",           // optional — env var for API key
+  modelEnv: "OPENAI_MODEL",              // optional — env var overriding model slug
+  temperature: 0.2,                      // optional — sampling temperature
+  maxOutputTokens: 1024,                 // optional — max completion tokens
+  baseUrl: undefined,                    // optional — literal endpoint URL
+  headersEnv: { "X-Org": "${ORG_ID}" },  // optional — env-expanded static HTTP headers
+  caFile: undefined,                     // optional — custom CA bundle path for private endpoints
+  certFile: undefined,                   // optional — client TLS certificate path
+  keyFile: undefined,                    // optional — client TLS private key path
+  // PortableModelOptions:
+  topP: 0.9,                             // optional — nucleus sampling
+  thinking: false,                       // optional — enable provider thinking/reasoning
+  thinkingEnabled: false,                // optional — tri-state thinking toggle (overrides thinking)
+  thinkingBudget: 1024,                  // optional — reasoning token budget
+  reasoningEffort: "medium",             // optional — reasoning effort level
+  promptCache: true,                     // optional — opt-in prompt caching
+  retry: { maxAttempts: 3, initialBackoffMs: 250 }, // optional — Retry policy
+});
+```
+
+### agent(options)
+
+Define a root agent or delegated subagent. `tools` accepts either an array or a `{ name: unit }` map.
+
+```ts title="agent() & PortableAgentOptions — all options" expandable
+const support = agent({
+  name: "support",                                // required — agent identifier
+  description: "Answers order questions.",        // optional — shown in A2A cards & subagent routing
+  instructions: "Answer order questions.",        // optional — inline system instructions
+  instructionFile: undefined,                     // optional — Markdown instruction file path
+  model: defaultModel,                            // optional — ModelDefinition or model ID string
+  tools: { lookup_order: lookupOrder },           // optional — InlineToolRef[] or { name: InlineToolRef } map
+  subagents: [],                                  // optional — child AgentDefinition instances or names
+  mcpServers: [],                                 // optional — attached MCP server names
+  skills: [],                                     // optional — allowed progressive-disclosure skill IDs
+  sandboxes: [],                                  // optional — named sandbox profiles
+  permissions: [],                                // optional — required Agent Runtime Principal permissions
+  hooks: {},                                      // optional — phase -> InlineToolRef | InlineToolRef[]
+  outputSchema: undefined,                        // optional — JSON Schema enforcing structured output
+  // PortableAgentOptions:
+  history: "session",                             // optional — "session" (default), "turn", or "none"
+  inputSchema: undefined,                         // optional — JSON Schema validating input
+  outputKey: undefined,                           // optional — session state key receiving output
+  skillSelection: { mode: "decision", maxSkills: 3 }, // optional — SkillSelection config
+  tokenPolicy: { maxTotalTokens: 32000, onExceed: "compact" }, // optional — TokenPolicy config
+  outputPolicy: { toolActivity: true, thinking: false },       // optional — OutputPolicy config
+  maxSteps: 10,                                   // optional — max model/tool loop iterations
+  maxTokens: undefined,                           // optional — turn token cap
+  maxToolConcurrency: 4,                          // optional — max parallel tool calls per step
+  doomLoopThreshold: 3,                           // optional — repeated identical tool-call cutoff
+  compaction: { enabled: true, triggerRatio: 0.8 }, // optional — Compaction config
+});
+```
+
+### graph(options)
+
+Create a `GraphDefinition` connecting agents, units, and fan-in join barriers with chainable builder methods.
+
+```ts title="graph() — options and chainable builder methods" expandable
+const workflow = graph({
+  name: "triage_flow",        // required — graph identifier
+  description: "Triage flow", // optional — workflow summary
+  maxConcurrency: 4,          // optional — max parallel fan-out branches
+  outputSchema: undefined,    // optional — JSON Schema for final graph output
+})
+  .addAgent("triage", triageAgent)          // inline AgentDefinition node
+  .addAgent("billing", "billing")           // string references subagents/billing/ by folder name
+  .addUnit("enrich", enrichOrder)           // (nodeId: string, target: InlineToolRef)
+  .addJoin("merge")                         // (nodeId: string) — fan-in join barrier
+  .addEdge(START, "triage")                 // (source: string, target: string, route?: unknown)
+  .addEdge("triage", "enrich", "invoice")   // optional typed route guard
+  .addEdge("enrich", "merge")
+  .addEdge("merge", END);
+```
+
+### App configuration
+
+Use `configureApp(options)` to configure top-level `runtime` options, `mcpServers`, `remoteAgents`, `extensions`, `sandboxes`, `skills`, `dataModels`, and `crons`.
+
+```ts title="configureApp() — top-level runtime and capability options" expandable
+configureApp({
+  runtime: {
+    server: {},             // optional — ServerRuntimeSpec overrides (feedback, onlineEval, protectedStatePrefixes, cors, etc.)
+    storage: {},            // optional — storage backends
+    telemetry: {},          // optional — tracing configuration
+    permissions: {},        // optional — permission policies
+    secrets: [],            // optional — secret declarations
+    auth: {},               // optional — authentication settings
+    agentCard: {},          // optional — A2A Agent Card metadata
+    outputPolicy: {},       // optional — OutputPolicy
+    protectedStateKeys: [], // optional — exact session state keys clients cannot overwrite (use runtime.server.protectedStatePrefixes for key prefixes)
+    feedbackConfig: {},     // optional — FeedbackConfig
+    decisions: {},          // optional — named DecisionTemplate definitions
+  },
+  mcpServers: {             // optional — named MCP server definitions (supports oauth: MCPOAuth)
+    catalog: { transport: "streamable_http", url: "https://mcp.example.com/mcp", oauth: { enabled: true, scopes: ["read"] } },
+  },
+  remoteAgents: {},         // optional — named remote A2A agents
+  extensions: {},           // optional — named extension registrations
+  sandboxes: {},            // optional — named sandbox profiles
+  skills: {},               // optional — named skill sources
+  dataModels: {},           // optional — named JSON Schema data models
+  crons: {},                // optional — named fixed or dynamic ScheduledTarget definitions
+});
+```
+
+---
+
+## Schema builders (s.*)
+
+Every builder returns a `Field<T, Optional>` backed by JSON Schema with full TypeScript inference. Fields are required unless you call `.optional()`.
+
+```ts title="s.* schema builders & type helpers" expandable
+import { s, isField, type Infer } from "@harnest/sdk";
+
+// Primitives & modifiers (chain .optional(), .describe(text), .min(n), .max(n)):
+const orderId = s.string("Order identifier").min(3).max(64);        // Field<string>
+const amount  = s.number("Refund amount").min(0);                   // Field<number>
+const retries = s.integer("Retry count").min(0).max(5).optional();  // Field<number, true>
+const dryRun  = s.boolean("Preview without writing").optional();    // Field<boolean, true>
+
+// Enums, arrays, nested objects & raw JSON Schema escape hatch:
+const tier    = s.enum(["standard", "vip"] as const, "Plan tier");  // Field<"standard" | "vip">
+const tags    = s.array(s.string(), "Order tags");                  // Field<string[]>
+const payload = s.object({ orderId, amount, tier, dryRun });        // ObjectField<S> preserving inference
+const raw     = s.schema<Record<string, unknown>>({ type: "object" }); // Field<T> from raw JSON Schema
+
+// Type utilities:
+type PayloadInput = Infer<typeof payload>; // { orderId: string; amount: number; tier: "standard" | "vip"; dryRun?: boolean }
+isField(orderId);                          // type guard: value is Field<unknown, boolean>
+```
+
+---
+
+## Unit builders (tool, task, cron, hook)
+
+Define model-callable tools, queued background tasks, fixed or dynamic UTC crons, and private host-invoked hooks.
+
+```ts title="tool, task, cron, hook — all options" expandable
+// Model-callable tool (tools/*.ts or inline in agent.ts):
+export const refundOrder = tool({
+  name: "refund_order",             // optional — defaults to file name in tools/
+  description: "Refund an order.",  // required — read by models
+  input: { order_id: s.string() },  // s.* shape, ObjectField, or raw JSONSchema
+  approval: "Refund {order_id}?",   // optional — pre-call human confirmation ({field} placeholders)
+  onDeny: "tell_model",             // optional — "tell_model" (default) or "end_run"
+  approvalTimeoutSeconds: 600,      // optional — approval wait TTL in seconds
+  clientTool: false,                // optional — true for client/browser-executed tool
+  clientToolTimeoutSeconds: 120,    // optional — client-tool wait TTL in seconds
+  permission: "orders.refund",      // optional — required Agent Runtime Principal permission
+  privateInput: false,              // optional — true implies clientTool: true; one-shot client input excluded from history
+  privateInputResponse: undefined,  // optional — confirmation text returned to the model after private input
+  outputSchema: undefined,          // optional — JSON Schema for tool output
+  durable: false,                   // optional — journal result for crash replay
+  timeoutSeconds: 30,               // optional — per-call execution deadline
+  async run(ctx, input) {           // required for server tools; optional when clientTool or privateInput is true
+    return { status: "refunded", order_id: input.order_id };
+  },
+  async onResume(ctx, decision) {   // optional — handles Resumption<State> after ctx.requestApproval(...)
+    return { approved: decision.approved, reason: decision.reason };
+  },
+});
+
+// Queued background task (tasks/*.ts):
+export const sendReceipt = task({
+  name: "send_receipt",             // optional
+  description: "Send a receipt.",   // required
+  input: { order_id: s.string() },  // s.* shape, ObjectField, or raw JSONSchema
+  queue: "default",                 // optional — default: "default"
+  maxRetries: 3,                    // optional — 0..100, default: 3
+  durable: false,                   // optional
+  timeoutSeconds: 60,               // optional
+  async run(ctx, input) { return { sent: input.order_id }; },
+});
+
+// Scheduled UTC cron or dynamic schedule target (cron/*.ts):
+export const dailyReport = cron({
+  description: "Daily report.",     // required
+  schedule: "0 9 * * 1-5",          // five-field UTC schedule (or omit and set dynamic: true, agentManaged?: boolean)
+  queue: "default",                 // optional
+  maxRetries: 3,                    // optional
+  durable: false,                   // optional
+  timeoutSeconds: 60,               // optional
+  async run(ctx) { return { ok: true }; },
+});
+
+// Private host-invoked hook (never exposed to models):
+export const auditHook = hook({
+  name: "audit_hook",               // optional
+  description: "Private hook.",     // required
+  input: { event: s.string() },     // optional — s.* shape, ObjectField, or raw JSONSchema
+  durable: false,                   // optional
+  timeoutSeconds: 30,               // optional
+  async run(ctx, input) { return input; },
+});
+```
+
+<Note>
+  Declare a client-hosted tool by setting `clientTool: true` on `tool({ ... })`, or invoke one dynamically from inside another unit with `ctx.clientTool(name, input)`.
+</Note>
+
+### Errors, suspension, and credentials
+
+Pause mid-call for human approval, redact resolved secrets automatically, classify transient errors, and guard unit definitions.
+
+```ts title="Suspension, Resumption, Credential, RetryableError, HostError & isUnit" expandable
+import {
+  Suspension, Credential, REDACTED_CREDENTIAL_VALUE,
+  RetryableError, retryable, HostError, isUnit,
+  type Resumption,
+} from "@harnest/sdk";
+
+// Mid-call human approval pause (returned by ctx.requestApproval(message, state?)):
+// Suspension: { readonly message: string; readonly state: unknown }
+// Resumption<State>: delivered to onResume(ctx, decision) with { approved, reason, state }
+
+// Redacted secret wrapper (REDACTED_CREDENTIAL_VALUE === "[REDACTED]"):
+const cred = new Credential(rawSecret); // toString() and toJSON() always emit "[REDACTED]"
+const raw  = cred.reveal();             // returns the raw secret string
+
+// Retry classification, host errors & unit type guard:
+throw new RetryableError("upstream 429"); // marks error transient (retryable: true)
+throw retryable(err);                     // wraps an unknown error as RetryableError
+// HostError: thrown when a reverse host callback fails ({ kind, op })
+isUnit(refundOrder);                      // true for values returned by tool(), task(), cron(), or hook()
+```
+
+---
+
+## Execution context (Ctx)
+
+Every `run` and `onResume` handler receives `ctx: Ctx`.
+
+```ts title="Ctx — all properties and methods" expandable
+// Identity, metadata, abort signal, logging & custom model streaming:
+ctx.invocationId    // shared ID across one agent run
+ctx.callId          // unique ID for this tool/task call
+ctx.sessionId       // owning conversation session ID
+ctx.idempotencyKey  // replay-stable key for external writes
+ctx.framework       // executing runtime name
+ctx.agentName       // active agent name
+ctx.parentAgentName // delegating parent agent name (empty for root)
+ctx.depth           // subagent nesting depth (0 for root)
+ctx.isRoot          // true when running in the root agent
+ctx.principal       // authenticated caller ID (string | null)
+ctx.metadata        // shallow copy of invocation metadata
+ctx.signal          // AbortSignal aborted on call deadline — pass to fetch()
+ctx.log("info", "msg")                              // "debug" | "info" | "warning" | "error"
+await ctx.modelDelta("chunk", "text.delta")         // stream "text.delta" or "reasoning.delta" from lifecycle.modelProvider
+
+// Tools, approvals, client tools, tasks, crons & UI:
+await ctx.tools.call<Result>("lookup_order", { id: "A-1" })                // call any Go/Python/JS tool (approvals apply)
+ctx.requestApproval("Approve refund?", { id: "A-1" })                      // returns Suspension for durable human approval
+await ctx.requestApprovalLive("Approve?", { input: {}, state: {} })        // inline approval decision -> { approved, reason? }
+await ctx.clientTool<Result>("browser_open", { url: "https://example.com" }) // invoke a client-hosted tool
+ctx.deferTask("send_receipt", { id: "A-1" })                               // enqueue task after this call succeeds
+await ctx.tasks.defer("send_receipt", { id: "A-1" }, { queue: "default" }) // enqueue immediately -> { task_id }
+const handle = await ctx.tasks.create({ name: "...", target: sendReceipt, arguments: {} }); // reusable TaskHandle
+const out    = await handle.run();
+await ctx.cron.create({ name: "...", target: handle, schedule: "0 9 * * *" }); // create conversation schedule (/harnest/build/dynamic-schedules)
+await ctx.ui.emit({ type: "progress", pct: 50 });                          // bounded custom UI event (<= 64 KiB)
+
+// State, lease, subagents, journal, credentials, assets, memory, skills & host services:
+ctx.state       // namespace, get, set, update, delete, serverGet, serverSet, serverDelete, serverSnapshot
+ctx.lease       // SessionLease: snapshot, patchState, replaceState, replaceApplicationData, patchServerState, replaceServerState
+const child = await ctx.startSubagent("billing", 60); // turn-local ChildAgent (run, resume, close)
+ctx.journal     // durable key-value get(key) and put(key, value)
+ctx.credentials // get(name, { scopes? }) and resolve(name, { scopes? }) -> Promise<Credential>
+ctx.assets      // put(filename, mimeType, data), get(assetId), stat(assetId), delete(assetId), url(assetId, ttlSeconds?)
+ctx.memory      // search(scope, prefix?, limit?) and store(scope, key, value)
+ctx.skills      // list, load, loadResource, recordOutcome, propose
+await ctx.sandboxes["py"].run("print(1 + 1)", { files: [] }) // run code inside a named sandbox -> SandboxResult
+ctx.storage("orders")              // dynamic proxy for a named custom store
+ctx.mcp("catalog")                 // dynamic proxy for an MCP server (call, readResource, getPrompt)
+await ctx.resource<Result>("db")   // fetch a named invocation resource projection
+```
+
+---
+
+## Unified lifecycle
+
+`lifecycle` is the single entry point for phase hooks, background features, and runtime providers inside `lifecycle/*.ts` or embedded apps. See the [Lifecycle reference](/harnest/reference/lifecycle) for phase signatures side by side.
+
+### Phase hooks
+
+Register deterministic hooks across all 27 canonical phases using `lifecycle.on(phase, configOrFn)` or camelCase helpers. Each accepts `(ctx, request) => result` or `{ name?, description?, order?, timeoutSeconds?, run }`.
+
+```ts title="27 phase hooks on lifecycle" expandable
+// Dynamic registration: lifecycle.on("before_model", { order: -10, run: (ctx, req) => req });
+
+// Auth & HTTP:
+lifecycle.authenticate(fn);        // resolve caller identity (AuthPrincipal)
+lifecycle.httpScope(fn);           // resolve request-level scope metadata
+lifecycle.beforeHttp(fn);          // inspect/rewrite method, path, headers, or finish early
+lifecycle.afterHttp(fn);           // attach response headers or observe status codes
+lifecycle.onHttpError(fn);         // observe HTTP handler errors
+lifecycle.httpAgentPrincipal(fn);  // grant Agent Runtime Principal permissions
+
+// Agent:
+lifecycle.beforeInvoke(fn);        // inspect, rewrite input, or short-circuit an agent turn
+lifecycle.afterInvoke(fn);         // inspect or rewrite final turn output and state deltas
+lifecycle.onEvent(fn);             // observe or drop streaming events
+lifecycle.onError(fn);             // observe or handle agent execution failures
+
+// Model:
+lifecycle.beforeModel(fn);         // override model, filter tools, edit messages, append directives, or short-circuit
+lifecycle.afterModel(fn);          // inspect usage, rewrite output, or finish early
+lifecycle.onModelError(fn);        // observe upstream model failures
+
+// Tool & MCP:
+lifecycle.beforeTool(fn);          // validate, rewrite tool inputs, or short-circuit tool calls
+lifecycle.afterTool(fn);           // audit, redact, or rewrite tool outputs
+lifecycle.onToolError(fn);         // observe tool execution errors
+lifecycle.beforeMcp(fn);           // govern outbound remote MCP tool calls and headers
+lifecycle.afterMcp(fn);            // audit or rewrite MCP responses
+lifecycle.onMcpError(fn);          // observe remote MCP failures
+
+// Sessions, Feedback & Online Eval:
+lifecycle.beforeCreateSession(fn); // set session TTL, hidden visibility, or server-private state
+lifecycle.beforeListSessions(fn);  // filter session listings or opt in to hidden sessions
+lifecycle.sessionCreated(fn);      // react after a new session is persisted
+lifecycle.feedbackConfigure(fn);   // supply feedback form schema, eligibility, and TTL
+lifecycle.feedbackBefore(fn);      // validate or enrich incoming user feedback
+lifecycle.feedbackAfter(fn);       // react after feedback is saved
+lifecycle.feedbackOnError(fn);     // observe feedback submission errors
+lifecycle.onlineEval(fn);          // score or capture completed responses asynchronously
+```
+
+### Background features and output policy
+
+Configure background models, long-term memory, compaction, online evaluation, skill learning, and output visibility.
+
+```ts title="6 lifecycle features & outputPolicy — all options" expandable
+// Background models (small for memory/compaction/drafts; decision for evals/decisions):
+lifecycle.smallModel(model({ name: "small", modelEnv: "SMALL_MODEL", baseUrlEnv: "SMALL_MODEL_BASE_URL" }));
+lifecycle.decisionModel(model({ name: "decision", modelEnv: "DECISION_MODEL", baseUrlEnv: "DECISION_MODEL_BASE_URL" }));
+
+// Long-term memory (omit save to leave extraction off):
+lifecycle.memory({
+  capture: { preferences: "Lasting user preferences" }, // required with save unless custom extract
+  idleMinutes: 30,               // optional — idle window before reading remaining turns (default: 30)
+  maxBytes: 4000,                // optional — max bytes injected by load (default: 4000)
+  when: everyTurns(10),          // optional — default: everyTurns(10)
+  extract: extractMemory,        // optional — default: extractMemory (small model)
+  save: mySaveFn,                // optional — persist snapshot to your store (write idempotently by id)
+  load: myLoadFn,                // optional — load user facts before answering
+});
+
+// History compaction (full conversation stays stored):
+lifecycle.compaction({
+  keepMessages: 4,               // optional — recent messages kept verbatim (default: 4)
+  when: nearContextLimit(0.8),   // optional — default: nearContextLimit(0.8)
+  summarize: summarizeHistory,   // optional — default: summarizeHistory (small model)
+});
+
+// Online evaluation & improvement:
+lifecycle.evalsImprovement({
+  checks: { helpful: "Did the agent answer clearly?" }, // yes/no questions scored per run
+  passScore: 0.5,                // optional — pass threshold for `harnest test --evals` (default: 0.5)
+  dailyLimit: 0,                 // optional — max live evaluator calls/day UTC (0 = unlimited)
+  version: "",                   // optional — bump when custom evaluator logic changes
+  select: sampleRuns(0.1),       // optional — default: sampleRuns(0.1)
+  judge: judgeRun,               // optional — default: judgeRun (decision model)
+  onResult: recordScores,        // optional — default: recordScores
+});
+
+// Learned skills from repeated workflows:
+lifecycle.skillsImprovement({
+  scope: "agent",                // optional — "agent" (shared, default) or "user" (per-user)
+  capture: captureWorkflow,      // optional — default: captureWorkflow
+  decide: decideSkill(5),        // optional — default: decideSkill(5) or sameToolSequence(5)
+  draft: draftSkill,             // optional — default: draftSkill (small model)
+  onProposal: saveProposal,      // optional — saveProposal (human review) or releaseSkill (auto-publish)
+});
+
+// Output visibility policy:
+lifecycle.outputPolicy({ toolActivity: true, thinking: false, subagentMessages: false, decisionResults: false, agentMetadata: false });
+```
+
+### Portable runtime providers
+
+Plug in custom models, stores, token policies, credentials, routes, sandboxes, telemetry, and evaluators through typed `lifecycle` registrations.
+
+```ts title="22 typed portable providers on lifecycle" expandable
+// Models (2):
+lifecycle.modelProvider("company", async (ctx, req) => ({ text: "..." }));                // custom streaming LLM provider
+lifecycle.modelLifecycle("default", { before, after, onError, close });                   // or omit modelId for "default"
+
+// Storage & durability (6):
+lifecycle.sessionStore({ get, put, list, delete: del, getJournal, putJournal });
+lifecycle.assetStore({ get, put, delete: del });
+lifecycle.memoryStore({ get, put, search, delete: del });
+lifecycle.durabilityStore({ saveRunStatus, getRunStatus, listRunStatuses, saveWait, getWait, listWaits, deleteWait, acquireLease, releaseLease, saveA2ATask, getA2ATask, listA2ATasks });
+lifecycle.durabilityCodec({ encode, decode });                                            // both encode and decode required
+lifecycle.customStore("orders", async (ctx, req) => ({ ... }));                           // dynamic function or method map
+
+// Token & request policy (5):
+lifecycle.tokenCounter("default", async (ctx, { messages, tools }) => ({ tokens: 0 }));
+lifecycle.tokenObserver("default", async (ctx, report) => {});                            // content-free TokenReport
+lifecycle.toolSelector("default", async (ctx, { messages, tools }) => tools);
+lifecycle.requestTransform("default", async (ctx, { messages, tools }) => ({ messages, tools }));
+lifecycle.tokenScope("default", async (ctx, req) => ({ max_total_tokens: 32000 }));       // per-run TokenScopePatch
+
+// Capabilities & runtime infra (5):
+lifecycle.credentials(async (ctx, req) => new Credential(secret));                        // returns string | Credential
+lifecycle.skillSource("internal", { list, load, resource });                              // progressive-disclosure skill source
+lifecycle.sandboxProvider("docker", async (ctx, req) => ({ status: "succeeded", exit_code: 0, stdout: "", stderr: "", files: [] }));
+lifecycle.httpRoute("/custom/health", async (ctx, req) => ({ status: 200, body: "ok" }));
+lifecycle.resource("db", { start, close, get });                                          // managed startup/projection/shutdown resource
+
+// Telemetry, interaction & evals (4):
+lifecycle.telemetry({ export: exportSpans, shutdown });                                   // or pass export function directly
+lifecycle.interaction({ approve, clientTool });                                           // inline live approval & client-tool handlers
+lifecycle.onlineEvaluator(async (ctx, lease) => ({ ... }));
+lifecycle.evalExporter(async (ctx, event) => {});
+```
+
+### Built-in feature steps
+
+Use built-in step helpers directly in `lifecycle.memory`, `lifecycle.compaction`, `lifecycle.evalsImprovement`, and `lifecycle.skillsImprovement`, or `await` them inside custom wrapper functions.
+
+```ts title="Built-in feature step helpers" expandable
+// Memory:
+everyTurns(n)        // trigger extraction every n user turns and on idle
+extractMemory        // default small-model memory extraction step
+
+// Compaction:
+nearContextLimit(r)  // trigger compaction when context fills ratio r (e.g. 0.8)
+summarizeHistory     // default small-model history summarization step
+
+// Evals improvement:
+sampleRuns(rate)     // sample a fraction of finished runs (e.g. 0.1)
+judgeRun             // default decision-model check evaluator
+recordScores         // default score persistence & eval exporter delivery
+
+// Skills improvement:
+captureWorkflow      // keep completed multi-tool runs as workflow records
+decideSkill(n)       // ask decision model to group runs and propose a skill after n runs
+sameToolSequence(n)  // group runs by identical tool sequence (no decision model needed)
+draftSkill           // default small-model skill markdown drafter
+saveProposal         // store draft for human review before release (default)
+releaseSkill         // publish draft immediately to the agent on the next turn
+```
+
+---
+
+## Typed decisions (decide)
+
+Ask the connected decision model structured questions in one call from any tool or lifecycle hook.
+
+```ts title="decide, predicate, choice, score, BoundJudge & policies" expandable
+import { decide, predicate, choice, score, BoundJudge, ThresholdPolicy, ChoicePolicy, DailyBudget } from "@harnest/sdk";
+
+// Ask multiple questions about input in one decision-model call (returns Record<string, DecisionAnswer>):
+const answers = await decide(
+  ctx,
+  payload,
+  predicate("safe", "Is this action read-only?"),                         // yes/no -> answers.safe.predicate
+  choice("route", "Which team should handle this?", "billing", "support"),// variadic choices -> answers.route.choice
+  score("quality", "Rate helpfulness from 0 to 1", 0, 1),                 // numeric rubric -> answers.quality.score
+);
+
+// Reusable judges, verdict policies & daily call budgets:
+const threshold = new ThresholdPolicy(0.7, true);                  // allows(score) -> boolean
+const policy    = new ChoicePolicy(["billing", "support"], "support"); // resolve(choice) -> string
+const budget    = new DailyBudget(500);                            // allow() -> boolean, remaining() -> number
+const judge     = new BoundJudge(provider, template, budget);      // decide(request) / evaluate(input)
+```
+
+---
+
+## Embedded Runtime
+
+### Runtime
+
+Runs an `agent()` or `graph()` inside your Node/TypeScript app while keeping closures live in memory, or opens a compiled bundle directory.
+
+```ts title="Runtime — start, fromBundle & all methods" expandable
+// Start from an agent()/graph() or open a compiled bundle directory:
+const rt = await Runtime.start(support, {
+  binary: undefined,  // optional — explicit harnest binary path (defaults to stamped sidecar)
+  cwd: undefined,     // optional — working directory for sidecar process
+  env: undefined,     // optional — extra environment variables
+  workspace: undefined, // optional — workspace path enabling Playground / authoring endpoints
+  editable: false,    // optional — enable editable workspace mode
+  units: undefined,   // optional — extra Record<string, UnitDefinition>
+});
+const bundleRt = Runtime.fromBundle("./dist/support-agent", { binary: undefined });
+
+// Execution, streaming, serving, evaluation & cleanup (supports `await using`):
+const url = await rt.serve({ host: "127.0.0.1", port: 0, allowRemote: false });        // HTTP listener base URL until close()
+const ev  = await rt.evaluate(evalSet, { userId: "u1", config: { trajectory: "business" } }); // -> EvaluationResult
+await rt.runTo("Hi", (line) => console.log(line), { format: "ndjson", sessionId: "s1" });     // "text" | "json" | "ndjson"
+const res = await rt.run("Where is order A-101?", { sessionId: "s1", userId: "u1", claims: {}, state: {}, metadata: {}, onEvent }); // -> EmbeddedRunResult
+for await (const frame of rt.stream("Where is order A-101?", { sessionId: "s1" })) {}          // yields StreamEventFrame ending with turn.done
+const resumed = await rt.resume(continuationId, { sessionId: "s1", reason: "approval", approved: true, state: {}, payload: {}, onEvent }); // -> EmbeddedRunResult
+await rt.close();                                                                      // or automatic via [Symbol.asyncDispose]()
+```
+
+### EmbeddedRunResult
+
+Returned by `rt.run(...)` and `rt.resume(...)`.
+
+```ts title="EmbeddedRunResult — all fields" expandable
+interface EmbeddedRunResult {
+  status: "done" | "suspend" | "failed"; // terminal or suspended turn status
+  text?: string;                         // final assistant reply text
+  output?: unknown;                      // structured output when outputSchema is set
+  state_delta?: Record<string, unknown>; // public session state mutations produced by the turn
+  suspend?: Record<string, unknown>;     // suspension metadata (continuation_id, message, etc.) when status === "suspend"
+  error_code?: string;                   // machine-readable code when status === "failed"
+  error_message?: string;                // human-readable detail when status === "failed"
+  metadata?: Record<string, unknown>;    // additional result metadata
+}
+```
+
+For low-level sidecar RPC access (`SidecarClient`, `SidecarError`, `resolveSidecarBinary`), see [Pack governance reference](/harnest/reference/api/governance#sidecarprotocol-v1).

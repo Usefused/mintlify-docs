@@ -1,134 +1,81 @@
 ---
-title: "Framework plugins"
-icon: "puzzle-piece"
-description: "Run an agent with a third-party framework or package your own framework adapter for Harnest."
+title: "Govern a custom Python app"
+sidebarTitle: "Custom Python apps"
+description: "Use GovernanceCore to apply a company Pack at the execution points of an existing Python agent loop."
 ---
 
-A framework plugin connects Harnest to another agent SDK. The plugin author supplies a Python package and a framework name. For the built-in [ADK and LangGraph adapters](/harnest/runtime/adk-and-langgraph), use the framework name alone.
+Use `GovernanceCore` to apply a company Pack's instructions, tool schemas, and policy checks at every step of a custom Python agent loop. For Google ADK or LangGraph, use the [built-in adapters](/harnest/runtime/adk-and-langgraph) instead.
 
-## Use a plugin
+Install the [Python SDK](/harnest/runtime/adk-and-langgraph#install-the-sdk-and-company-cli) in your app environment and make the company CLI available on `PATH`.
 
-The examples use a fictional `echo` framework. Replace `echo` and `harnest-echo>=0.1,<1` with the name and package requirement from your plugin author. Choose a package you trust because Harnest installs and imports its Python code.
+---
 
-<Tabs>
-  <Tab title="New project">
-    Run this in the parent of a new or empty directory.
+## Put policy checks around tool execution
 
-    ```bash
-    harnest init support-agent --framework echo --framework-package "harnest-echo>=0.1,<1"
-    cd support-agent
-    ```
+Create one `GovernanceCore` for the app and one `Turn` for each run. Use the same `Turn` for all model and tool steps in that run so the Pack sees one token budget and one session identity.
 
-    Harnest installs the package, records the selection in `config.yaml`, and adds the plugin's starter files. The package and its dependencies must be available during initialization. If installation or rendering fails, Harnest rolls back the scaffold.
+This example checks the app's `lookup_shipping` tool and applies any argument changes and result rewrites. Replace the example tool body with your own implementation.
 
-    Managed mode is the default. Add `--mode advanced` only if the plugin supplies an advanced `agent.py`. You cannot combine `--framework-package` with `--pack` or `--template`.
-  </Tab>
-  <Tab title="Existing project">
-    In your project directory, update the `framework` section under `spec`. Keep the rest of your [project configuration](/harnest/build/project-configuration).
+```python app.py
+import asyncio
 
-    ```yaml config.yaml
-    spec:
-      framework:
-        name: echo
-        package: "harnest-echo>=0.1,<1"
-        mode: managed
-    ```
+from harnest.governance import Turn
+from harnest.sdk import GovernanceCore
 
-    ```bash
-    harnest env sync .
-    ```
 
-    Sync installs the adapter without copying starter files over your code. Review any native targets, checkpoints, and framework extensions before switching. To switch back to a built-in framework, remove `package`, change `name`, and sync again.
-  </Tab>
-</Tabs>
+async def lookup_shipping(order_id):
+    """Return an example shipping result."""
+    return {"order_id": order_id, "status": "shipped"}
 
-Keep the adapter requirement in `spec.framework.package`. Harnest manages it alongside its own dependencies, so a second declaration in your agent's `pyproject.toml` causes a dependency conflict.
 
-## Verify the installation
+async def run_lookup(core, turn, order_id):
+    """Check the app tool and return the result the model should receive."""
+    args = {"order_id": order_id}
+    replacement = await core.before_tool("lookup_shipping", args, turn)
 
-Run `harnest doctor .` in the project directory to check the modules the plugin declares. The explicit `doctor --framework` flag accepts only built-in frameworks. If the CLI reports missing plugin metadata, run `harnest env sync .` first.
+    # A refusal or hook-supplied result replaces the tool call.
+    if replacement is not None:
+        return replacement
 
-Review and commit both lock files.
+    try:
+        result = await lookup_shipping(**args)
+    except Exception as error:
+        # Record tool failures without changing the app's error handling.
+        await core.tool_failed("lookup_shipping", error, turn)
+        raise
 
-| File | What to check |
-|---|---|
-| `harnest-runtime.lock` | The resolved plugin package and its dependencies |
-| `harnest.lock` | The SDK distribution and exact version, plus the plugin's display name, capabilities, and doctor modules under `framework.plugin` |
+    _, checked = await core.after_tool("lookup_shipping", args, result, turn)
+    return checked
 
-The SDK and adapter can have different versions. For example, version `0.1.0` of the adapter might install version `2.3.0` of its SDK. The CLI uses the recorded capabilities to decide which commands apply. If the plugin declares `root-agent-subagents`, you can run `harnest add subagent helper --project .`.
 
-<Accordion title="Publish your own framework adapter">
+async def main():
+    """Run the example and release the company CLI connection."""
+    core = GovernanceCore("acme", agent_name="sales")
+    turn = Turn(session_id="orders", user_id="ada")
+    try:
+        print(await run_lookup(core, turn, "42"))
+    finally:
+        # Release per-run token tracking before closing the app connection.
+        try:
+            await core.end_run(turn)
+        finally:
+            await core.close()
 
-<Steps>
-  <Step title="Implement the framework hooks">
-    Create a subclass of `FrameworkAdapter` from `harnest.frameworks` in `harnest_echo/adapter.py`. Implement all abstract methods and the hooks for each capability you declare. Keep `__init__.py` light and import the SDK inside hook bodies so discovery works without loading the SDK.
-  </Step>
-  <Step title="Register the package">
-    Declare the SDK as a dependency of the adapter package and register the class in the `harnest.frameworks` entry-point group.
 
-    ```toml pyproject.toml
-    [project]
-    name = "harnest-echo"
-    version = "0.1.0"
-    dependencies = ["echo-sdk>=2,<3"]
+asyncio.run(main())
+```
 
-    [project.entry-points."harnest.frameworks"]
-    echo = "harnest_echo.adapter:EchoFramework"
-    ```
-  </Step>
-  <Step title="Describe the SDK and supported features">
-    Ship `framework.json` beside `adapter.py`. Match `name` to the entry-point name. Start with a lowercase letter and use up to 63 lowercase letters, digits, underscores, or hyphens.
+For a Pack tool, use `core.call_pack_tool()` in place of the local function. Keep the same before-tool and after-tool checks. Use `core.tools` to offer the Pack's tool schemas and `core.check_names()` to check for collisions with your app's tools.
 
-    ```json harnest_echo/framework.json
-    {
-      "name": "echo",
-      "display_name": "Echo",
-      "distribution": "echo-sdk",
-      "versions": ">=2,<3",
-      "requirements": ["echo-sdk>=2,<3"],
-      "doctor_modules": [{"module": "echo_sdk", "distribution": "echo-sdk"}],
-      "capabilities": ["root-agent-subagents"]
-    }
-    ```
+---
 
-    Use the installed SDK distribution for `distribution` and the Python import path for each doctor module. Start with an empty `capabilities` list if your adapter requires no optional features.
-  </Step>
-  <Step title="Test the installed wheel">
-    Install your wheel in a clean environment with `harnest[test]` so `harnest.testing` can import pytest. In a Harnest project, run `harnest env sync . --profile development` to prepare that environment. Use the registered name to check that discovery finds your entry point and packaged metadata.
+## Connect the rest of the turn
 
-    ```python test_adapter.py
-    from harnest.testing import assert_framework_adapter
+1. **`before_invoke()`** — Check the user message and use any replacement input or finished answer supplied by the Pack.
+2. **`before_model()`** — Run on every model step to apply tool filtering, model overrides, instructions, or a policy replacement answer.
+3. **`after_model()`** — Report provider usage and text, applying any replacement text; when `core.holds_answers` is true, buffer streamed text until the Pack checks finish.
+4. **`after_invoke()` and `end_run()`** — Filter the final answer before publishing, call `end_run()` (passing any error on failure), and close `core` when the app shuts down.
 
-    def test_echo_adapter():
-        assert_framework_adapter("echo")
-    ```
+Pass an `approval_handler` when the app can request a decision from a person. A call that needs approval raises `ApprovalRequiredError` when the app supplies no handler. Handle that request before any execution of the tool.
 
-    [`assert_framework_adapter`](/harnest/reference/api/testing#assert_framework_adapter) checks the adapter class, required hooks, and declared capabilities. It also imports the module in a fresh interpreter to detect eager imports of the SDK modules listed in `doctor_modules`. Test a real invocation separately to verify hook behavior.
-  </Step>
-</Steps>
-
-### Choose capabilities
-
-Harnest rejects unknown capabilities during registration. When loading an adapter, it reports any missing abstract methods or required overrides.
-
-| Capability | What your adapter must support |
-|---|---|
-| `graphs` | Implement `lower_graph` to build native graphs. |
-| `framework-api-server` | Implement `exposes_framework_server` and `build_framework_server`. |
-| `framework-session-service` | Implement `host_sessions` and `accepts_framework_session_store`. |
-| `evals` | Implement `evaluator`, `run_builtin_evals`, and `playground_eval_agent_module`. |
-| `root-agent-subagents` | Build a managed root agent with discovered SubAgents. |
-| `generate-content-config` | Apply the agent's `generate_content_config`. Without this capability, Harnest warns and builds without the setting. |
-
-### Include starter files
-
-Package an optional `scaffold/` folder beside `framework.json`. Include the files in the wheel and check the result with `harnest init`.
-
-| Path | Purpose |
-|---|---|
-| `scaffold/starter/` | Add files to the shared scaffold before Harnest applies the mode and profile. |
-| `scaffold/advanced/agent.py` or `agent.py.tmpl` | Provide the native entrypoint required by `--mode advanced`. |
-
-Harnest renders files ending in `.tmpl` as Go templates and removes the suffix. Use `{{.Name}}` for the Python identifier, such as `support_agent` for `support-agent`. Keep `config.yaml`, `pyproject.toml`, `harnest.lock`, and `.harnest/` out of the scaffold. Use at most 200 UTF-8 files of up to 256 KiB each.
-
-</Accordion>
+The [governance reference](/harnest/reference/api/governance#python-sdk) lists the method signatures, return values, and errors.

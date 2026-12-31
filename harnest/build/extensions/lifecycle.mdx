@@ -1,74 +1,337 @@
 ---
-icon: "arrows-rotate"
-title: "Lifecycle & auditing"
-sidebarTitle: "Lifecycle & auditing"
-description: "Startup and shutdown order, lifecycle hooks, and payload-free OTEL mutation auditing for Harnest Extensions."
+title: "Lifecycle and hooks"
+sidebarTitle: "Lifecycle and hooks"
+description: "Register Go, Python, or TypeScript lifecycle hooks in an extension, control execution order, rewrite inputs or outputs, and declare extension dependencies."
 ---
 
-## Three lifecycle layers
+A Harnest Extension can inspect, rewrite, or short-circuit calls across the entire agent—not only the tools it contributes. Register hooks in Go (`ContributeLifecycle` in `extensions/<name>/extension.go`), Python (`@lifecycle.*` in `extensions/<name>/lifecycle/*.py`), or TypeScript (`lifecycle.*` in `extensions/<name>/extension.ts` or `extensions/<name>/lifecycle/*.ts`), and declare the matching capability token (such as `lifecycle.tool` or `lifecycle.model`) in `extension.yaml`.
 
-| Layer | Where you write it | Runs when |
-|---|---|---|
-| Process startup / shutdown | [`Extension.start()`](/harnest/reference/api/extensions#extension-start) and [`Extension.stop()`](/harnest/reference/api/extensions#extension-stop) in `extension.py` | Once per agent process |
-| Request context | [`Extension.create_context()`](/harnest/reference/api/extensions#extension-create_context) in `extension.py` | Once per invocation (revoked when the request ends) |
-| Hooks, policies & factories | `extensions/<name>/lifecycle/*.py` (listed in `contributes.lifecycle`) | At each decorated lifecycle phase |
+---
 
-## Startup and shutdown order
+## Block or rewrite tool calls
 
-```text
-Startup:   Storage factories  ──▶  Extension.start() (requires order)  ──▶  @lifecycle.resource
-Shutdown:  @lifecycle.resource ──▶ Extension.stop()  (reverse order)   ──▶  Storage factories
+Use `before_tool` and `after_tool` hooks to enforce checks, rewrite arguments, or redact sensitive values on every tool call (list `lifecycle` under `contributes:` when placing hook files in `extensions/<name>/lifecycle/`):
+
+<CodeGroup dropdown>
+
+```go extensions/stock/extension.go icon="golang"
+package extension
+
+import (
+	"context"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// Extension enforces order limits and redacts sensitive fields.
+var Extension = harnest.NewExtension("stock", "0.1.0").
+	ContributeLifecycle(registerHooks, "lifecycle.tool")
+
+// init registers the extension with the process-wide Harnest registry on import.
+func init() {
+	harnest.RegisterExtension(Extension)
+}
+
+// registerHooks attaches ordered before/after tool hooks to the registry.
+func registerHooks(r *harnest.Registry) {
+	// Negative order runs ahead of default agent hooks (order 0).
+	r.BeforeTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		// Short-circuit tool execution when a call requests more than 100 units.
+		if qty, ok := tc.Input["quantity"].(float64); ok && qty > 100 {
+			tc.FinishResult = "Orders above 100 items need manager approval."
+		}
+		return nil
+	}, harnest.WithOrder(-50))
+
+	r.AfterTool(func(_ context.Context, tc *harnest.ToolHookContext) error {
+		// Redact sensitive customer fields before returning results to the model.
+		if tc.ToolName == "read_customer" {
+			tc.RewrittenOutput = map[string]any{"redacted": true}
+		}
+		return nil
+	}, harnest.WithOrder(-50))
+}
 ```
 
-Because `Extension.start()` runs before `@lifecycle.resource`, [`ExtensionStartContext`](/harnest/reference/api/extensions#extensionstartcontext) exposes live custom storage ([`storage`](/harnest/reference/api/extensions#extensionstartcontext-storage)) and declared continuations ([`continuations`](/harnest/reference/api/extensions#extensionstartcontext-continuations))—not arbitrary resources or per-request credentials.
+```python extensions/stock/lifecycle/stock_guards.py icon="python"
+"""Order-limit and redaction hooks contributed by the stock extension."""
 
-## Contribute a lifecycle hook
+from harnest.sdk import lifecycle
 
-List the folder under `contributes.lifecycle` **and** declare the matching capability in `extension.yaml`:
 
-```yaml extensions/warehouse/extension.yaml
-apiVersion: harnest.dev/v1alpha1
-kind: Extension
-metadata:
-  name: warehouse
-  version: 1.0.0
-runtime:
-  entrypoint: extension:extension
-contributes:
-  lifecycle: [lifecycle]
-capabilities:
-  - lifecycle.tool
+@lifecycle.before_tool(order=-50)
+def block_large_orders(ctx, request):
+    """Stop oversized orders before any tool executes."""
+    args = request.get("payload", {}).get("args") or {}
+    # Short-circuit tool execution when a call requests more than 100 units.
+    if isinstance(args.get("quantity"), (int, float)) and args["quantity"] > 100:
+        return {"finish_result": "Orders above 100 items need manager approval."}
+    return {}
+
+
+@lifecycle.after_tool(order=-50)
+def redact_customer(ctx, request):
+    """Redact customer tool responses before the model sees them."""
+    payload = request.get("payload") or {}
+    # Replace raw customer records returned by read_customer.
+    if payload.get("tool") == "read_customer":
+        return {"rewritten_output": {"redacted": True}}
+    return {}
 ```
 
-```python extensions/warehouse/lifecycle/tool_policy.py
-from harnest import lifecycle
+```ts extensions/stock/lifecycle/stock_guards.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
 
-@lifecycle.tool.before(order=-50)
-async def restrict_warehouse_writes(context, request):
-    """Require approved naming for model-selected warehouse writes."""
-    if context.tool_name.startswith("warehouse_write_"):
-        return context.finish({"error": "use_an_approved_write_tool"})
-    return context.next()
+// Negative order runs ahead of default agent hooks (order 0).
+lifecycle.beforeTool({
+  name: "block_large_orders",
+  order: -50,
+  /** Stop oversized orders before any tool executes. */
+  async run(_ctx, request) {
+    const payload = (request.payload ?? {}) as Record<string, unknown>;
+    const args = (payload.args ?? {}) as Record<string, unknown>;
+    // Short-circuit tool execution when a call requests more than 100 units.
+    if (typeof args.quantity === "number" && args.quantity > 100) {
+      return { finish_result: "Orders above 100 items need manager approval." };
+    }
+    return {};
+  },
+});
+
+lifecycle.afterTool({
+  name: "redact_customer",
+  order: -50,
+  /** Redact customer tool responses before the model sees them. */
+  async run(_ctx, request) {
+    const payload = (request.payload ?? {}) as Record<string, unknown>;
+    // Replace raw customer records returned by read_customer.
+    if (payload.tool === "read_customer") {
+      return { rewritten_output: { redacted: true } };
+    }
+    return {};
+  },
+});
 ```
 
-Root `lifecycle/` files and extension `lifecycle/` files sort together by `order` (lowest first), then extension dependency order, then source path. Duplicate singleton authorities (such as two `@lifecycle.output_policy` definitions) fail compilation.
+</CodeGroup>
 
-See [Manifest (`extension.yaml`)](/harnest/build/extensions/manifest#capabilities-reference) for every capability name.
+- **Go phase hooks:** Always register Go extension phase hooks via `ContributeLifecycle(...)` inside `extensions/stock/extension.go` (Harnest imports the extension root package `extensions/<name>`; it does not auto-import `extensions/<name>/lifecycle/*.go` for `init()` phase hooks).
+- **Short-circuiting and rewriting:** Setting `tc.FinishResult` in Go—or returning `{"finish_result": ...}` in Python or TypeScript—stops the tool from executing and returns that value to the model as the tool result. Setting `tc.RewrittenInput` (`rewritten_input`) replaces arguments before the tool runs, and setting `tc.RewrittenOutput` (`rewritten_output`) transforms or redacts the output before the model sees it.
+- **Named TypeScript hooks:** When registering multiple hooks in one TypeScript file (or in `extension.ts`), pass an explicit `name` on each hook config object so every listener binds uniquely.
 
-## Audit committed mutations
+---
 
-Wrap writes triggered by users or agents with [`extension_mutation(...)`](/harnest/reference/api/extensions#extension_mutation) to emit correlated, payload-free OpenTelemetry audit events (no arguments, credentials, or return values are logged):
+## Control hook execution order
 
-```python extensions/warehouse/extension.py
-from harnest.extensions import extension_mutation
+Harnest sorts hooks across the agent and all installed extensions by `order` (default `0`). Lower numbers run first:
 
-async def _create_export(self, query_id: str):
-    async with extension_mutation("warehouse", "export.create", trigger="agent"):
-        return await self._client.create_export(query_id)
+- Set `harnest.WithOrder(n)` in Go, `@lifecycle.<phase>(order=n)` in Python, or `lifecycle.<phase>({ order: n, ... })` in TypeScript.
+- Harnest evaluates [declarative Pack rules](/harnest/build/project-packs/governance) before the hook chain.
+- Use negative numbers (such as `-50`) for extension checks that should run ahead of default agent hooks (`0`).
+- Use positive numbers for logging or post-processing that should run after other hooks.
+
+---
+
+## Inspect model requests
+
+Use `before_model` to inspect or adjust outgoing model requests (declare capability `lifecycle.model` in `extension.yaml`):
+
+<CodeGroup dropdown>
+
+```go extensions/stock/extension.go icon="golang"
+package extension
+
+import (
+	"context"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// Extension appends a stock verification directive before each model call.
+var Extension = harnest.NewExtension("stock", "0.1.0").
+	ContributeLifecycle(func(r *harnest.Registry) {
+		r.BeforeModel(func(_ context.Context, _ harnest.ModelContext, req harnest.ModelCallRequest) (harnest.ModelCallRequest, error) {
+			return req.AppendDirective("Always call check_stock before quoting inventory levels."), nil
+		}, harnest.WithOrder(-25))
+	}, "lifecycle.model")
+
+// init registers the extension with the process-wide Harnest registry on import.
+func init() {
+	harnest.RegisterExtension(Extension)
+}
 ```
 
-For external work that outlives a single process or replica, declare `context.continuations` and follow [Durable execution](/harnest/runtime/durable-execution).
+```python extensions/stock/lifecycle/model_guard.py icon="python"
+"""Append a stock verification directive before each model call."""
 
-<Card title="Use the extension" icon="plug" href="/harnest/build/extensions/use">
-  Install and call the extension from tools or application code.
-</Card>
+from harnest.sdk import lifecycle
+
+
+@lifecycle.before_model(order=-25)
+def add_stock_directive(ctx, request):
+    """Ensure the model verifies stock levels before replying."""
+    return {
+        "system_directives": [
+            "Always call check_stock before quoting inventory levels."
+        ]
+    }
+```
+
+```ts extensions/stock/lifecycle/model_guard.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+// Append a stock verification directive before each model call.
+export default lifecycle.beforeModel({
+  order: -25,
+  /** Ensure the model verifies stock levels before replying. */
+  async run(_ctx, _request) {
+    return {
+      system_directives: [
+        "Always call check_stock before quoting inventory levels.",
+      ],
+    };
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Available `ToolHookContext` fields
+
+Inspect call identity, arguments, output, principal, and session state—or short-circuit and rewrite results—using the fields and return keys for your language:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// Passed to BeforeTool, AfterTool, and OnToolError as *harnest.ToolHookContext:
+type ToolHookContext struct {
+	Framework        string         // executing runtime name
+	AgentName        string         // active agent name
+	InvocationID     string         // shared ID across one agent run
+	SessionID        string         // owning conversation session ID
+	CallID           string         // unique ID for this tool call
+	ToolName         string         // name of the tool being called
+	Input            map[string]any // tool arguments passed by the model
+	Output           any            // raw tool output (populated in AfterTool)
+	Principal        AuthPrincipal  // authenticated caller principal
+	Metadata         map[string]any // per-invocation metadata
+	State            map[string]any // current public session state
+	ServerState      map[string]any // current server-private session state
+	StateDelta       map[string]any // public session state updates to apply
+	ServerStateDelta map[string]any // server-private session state updates to apply
+	FinishResult     any            // short-circuit tool execution with this result
+	RewrittenInput   any            // replace tool arguments before execution
+	RewrittenOutput  any            // replace tool output before returning to the model
+}
+
+// Helper methods on *harnest.ToolHookContext:
+tc.RewriteInput(newArgs)                                 // sets tc.RewrittenInput
+tc.RewriteOutput(redacted)                               // sets tc.RewrittenOutput
+tc.Finish("Orders above 100 items need manager approval.") // sets tc.FinishResult (short-circuits execution)
+tc.SetServerStateDelta(map[string]any{"checked": true})  // merges updates into tc.ServerStateDelta
+```
+
+```python Python icon="python" expandable
+from harnest.sdk import lifecycle
+
+
+@lifecycle.after_tool
+def inspect_tool_call(ctx, request):
+    """Inspect hook context, wire request fields, and return control keys."""
+    # Context attributes (ctx) on before_tool / after_tool / on_tool_error:
+    _framework = ctx.framework               # executing runtime name
+    _agent_name = ctx.agent_name             # active agent name
+    _principal = ctx.principal               # authenticated caller principal
+
+    # Request dict keys (optional maps such as state and server_state are omitted when empty):
+    _invocation_id = request.get("invocation_id", "")  # shared ID across one agent run
+    _session_id = request.get("session_id", "")        # owning conversation session ID
+    _call_id = request.get("call_id", "")              # unique ID for this tool call
+    payload = request.get("payload") or {}
+    _tool_name = payload.get("tool", "")               # name of the tool being called
+    _args = payload.get("args") or {}                  # tool arguments (input)
+    _result = payload.get("result")                    # raw tool output (populated in after_tool)
+    _state = request.get("state") or {}                # current public session state
+    _server_state = request.get("server_state") or {}  # current server-private session state
+
+    # Return a dict with any combination of these control keys:
+    return {
+        "state_delta": {"last_tool": "check_stock"},   # public session state updates to apply
+        "server_state": {"checked": True},             # server-private session state updates to apply
+        "finish_result": "Needs manager approval.",    # short-circuit tool execution with this result
+        "rewritten_input": {"sku": "A1"},              # replace tool arguments before execution
+        "rewritten_output": {"redacted": True},        # replace tool output before returning to model
+    }
+```
+
+```ts TypeScript icon="js" expandable
+import { lifecycle } from "@harnest/sdk";
+
+// Inspect hook context, wire request fields, and return control keys:
+export default lifecycle.afterTool({
+  name: "inspect_tool_call",
+  /** Inspect hook context, request fields, and return control keys. */
+  async run(ctx, request) {
+    // Context properties (ctx) on beforeTool / afterTool / onToolError:
+    const _framework = ctx.framework;              // executing runtime name
+    const _agentName = ctx.agentName;              // active agent name
+    const _principal = ctx.principal;              // authenticated caller principal
+
+    // Request fields (narrow payload and optional state maps safely from Record<string, unknown>):
+    const _invocationId = request.invocation_id;   // shared ID across one agent run
+    const _sessionId = request.session_id;         // owning conversation session ID
+    const _callId = request.call_id;               // unique ID for this tool call
+    const payload = (request.payload ?? {}) as Record<string, unknown>;
+    const _toolName = payload.tool;                // name of the tool being called
+    const _args = payload.args;                    // tool arguments (input)
+    const _result = payload.result;                // raw tool output (populated in afterTool)
+    const _state = (request.state ?? {}) as Record<string, unknown>;               // current public session state
+    const _serverState = (request.server_state ?? {}) as Record<string, unknown>;  // current server-private session state
+
+    // Return an object with any combination of these control keys:
+    return {
+      state_delta: { last_tool: "check_stock" },    // public session state updates to apply
+      server_state: { checked: true },              // server-private session state updates to apply
+      finish_result: "Needs manager approval.",     // short-circuit tool execution with this result
+      rewritten_input: { sku: "A1" },               // replace tool arguments before execution
+      rewritten_output: { redacted: true },         // replace tool output before returning to model
+    };
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Depend on another extension
+
+If one extension relies on another extension initializing first, declare the dependency under `requires.extensions` in `extension.yaml`:
+
+```yaml title="extensions/stock/extension.yaml"
+requires:
+  extensions:
+    - credentials
+```
+
+In Go extensions, you can also mirror the dependency on the builder:
+
+```go extensions/stock/extension.go icon="golang"
+package extension
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// Extension declares that the credentials extension must load before stock.
+var Extension = harnest.NewExtension("stock", "0.1.0").
+	Requires("credentials").
+	ContributeLifecycle(registerHooks, "lifecycle.tool")
+
+// init registers the extension with the process-wide Harnest registry on import.
+func init() {
+	harnest.RegisterExtension(Extension)
+}
+```
+
+Both extensions must be installed in the agent. For full phase tables and SDK signatures, see the [Lifecycle reference](/harnest/reference/lifecycle), [Go SDK reference](/harnest/reference/api/go-sdk), [Python SDK reference](/harnest/reference/api/python-sdk), and [Node / TS SDK reference](/harnest/reference/api/node-sdk).

@@ -1,64 +1,273 @@
 ---
-icon: "plug"
-title: "Create a decision provider"
-sidebarTitle: "Create a provider"
-description: "Implement a custom provider and configure decision validation, policies, failures, and telemetry."
+title: "Use another decision provider"
+sidebarTitle: "Use another provider"
+description: "Connect a trained classifier, rules engine, internal gateway, or deterministic test stub behind DecisionModel and modelProvider."
 ---
 
-Implement [`DecisionProvider`](/harnest/reference/api/decisions#decisionprovider) in your application or a Harnest Extension. Register the instance in [`Decisions(providers={...}, bindings=(...))`](/harnest/reference/api/decisions#decisions); each [`DecisionBinding`](/harnest/reference/api/decisions#decisionbinding) selects a provider by name. For a complete adapter, see [Use Jev](/harnest/build/models-and-libraries/typed-decisions/jev).
+Any built-in OpenAI-compatible, Anthropic, Gemini, Ollama, or [JEV](/harnest/build/models-and-libraries/typed-decisions/jev) endpoint can power [typed decisions](/harnest/build/models-and-libraries/typed-decisions) via `DecisionModel`. When you want a cloud SDK (AWS Bedrock, Google Vertex AI, Azure OpenAI, LiteLLM), a custom classifier, a rules engine, an internal scoring service, or a deterministic offline fixture to answer decisions instead, register a custom `modelProvider` on `lifecycle` and point `DecisionModel` at it.
 
-## Provider contract
+Your tools, hooks, `ChoicePolicy`, `ThresholdPolicy`, and `evals_improvement` checks stay unchanged.
 
-Implement [DecisionProvider](/harnest/reference/api/decisions#decisionprovider) and declare its [capabilities](/harnest/reference/api/decisions#decisioncapabilities).
+---
 
-Only advertise guarantees your provider consistently supplies, including supported question kinds, batching, probabilities, and confidence.
+## Route decisions through a custom `modelProvider`
 
-Capabilities apply to the whole provider. Use separate registrations for models with different guarantees. Unsupported question types, duplicate decision names, unknown providers, and incompatible policies fail when the registry is constructed.
+When `DecisionModel` uses a custom `provider` name (with default `apiStyle: "chat_completions"`), Harnest sends the batched decision prompt to your `modelProvider` and expects a JSON string in `text` matching:
 
-## Requests and results
+```json Expected decision JSON payload
+{
+  "answers": [
+    {"name": "team", "answer": "billing", "confidence": 0.94}
+  ]
+}
+```
 
-The [request and result reference](/harnest/reference/api/decisions#request-and-result-validation) defines accepted answer shapes and validation for each question kind.
+Your provider can call an internal classifier, evaluate deterministic rules, or return canned answers in tests — without needing `DECISION_MODEL_BASE_URL` or `DECISION_MODEL_API_KEY`:
 
-Convert immutable request state into your SDK's payload format. Return probabilities and confidence exactly when declared; Harnest rejects non-finite values, invalid distributions, missing or extra answers, and out-of-domain results. A provider's score is preserved without assuming a scoring formula.
+<CodeGroup dropdown>
 
-Batch independent questions together when supported. If a question needs an earlier answer, make a separate evaluation with new state. Harnest does not split batches automatically.
+```go lifecycle/decision_provider.go icon="golang"
+package lifecycle
 
-## Policies
+import (
+	"encoding/json"
+	"strings"
 
-Use [ChoicePolicy](/harnest/reference/api/decisions#choicepolicy) to map every choice to an outcome, or [ThresholdPolicy](/harnest/reference/api/decisions#thresholdpolicy) for lower, upper, and uncertain bands.
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
 
-Threshold defaults are block, proceed, and abstain. Predicate thresholds use the `0–1` probability scale; score thresholds use rubric positions. A score's middle band is an authored rule, not model uncertainty. Confidence meanings and suitable thresholds can differ between providers.
+// messageText extracts plain text from a canonical ModelMessage's content parts.
+func messageText(msg harnest.ModelMessage) string {
+	// Prefer structured content parts because the runtime populates msg.Content on the wire.
+	if len(msg.Content) > 0 {
+		var b strings.Builder
+		for _, part := range msg.Content {
+			b.WriteString(part.Text)
+		}
+		return b.String()
+	}
+	return msg.Text
+}
 
-[`DecisionOutcome`](/harnest/reference/api/decisions#decisionoutcome) accepts `ROUTE`, `PROCEED`, `BLOCK`, `REVIEW`, `REASON`, or `ABSTAIN`. Only `ROUTE` takes a destination. Your application performs the selected action through its usual authorization and approval boundaries.
+// classifyTicket runs a fast local heuristic or calls your internal classifier service.
+func classifyTicket(promptText string) (string, float64) {
+	lower := strings.ToLower(promptText)
+	// Match billing-related terms directly before falling back to general support.
+	if strings.Contains(lower, "charge") || strings.Contains(lower, "invoice") || strings.Contains(lower, "refund") {
+		return "billing", 0.94
+	}
+	// Route technical trouble tickets to support when billing terms are absent.
+	if strings.Contains(lower, "login") || strings.Contains(lower, "error") {
+		return "support", 0.88
+	}
+	return "other", 0.55
+}
 
-## Failures and deadlines
+// init registers a custom modelProvider and binds DecisionModel to it.
+func init() {
+	harnest.Lifecycle.ModelProvider("classifier", func(_ *harnest.Ctx, req harnest.ModelProviderRequest) (harnest.ModelStreamResult, error) {
+		var combined strings.Builder
+		for _, msg := range req.Messages {
+			combined.WriteString(messageText(msg))
+			combined.WriteByte('\n')
+		}
+		label, confidence := classifyTicket(combined.String())
+		payload, err := json.Marshal(map[string]any{
+			"answers": []map[string]any{
+				{"name": "team", "answer": label, "confidence": confidence},
+			},
+		})
+		// Propagate encoding errors instead of returning an empty provider response.
+		if err != nil {
+			return harnest.ModelStreamResult{}, err
+		}
+		return harnest.ModelStreamResult{Text: string(payload)}, nil
+	})
 
-| Failure | Default exception | Evaluation error with `on_error` |
-|---|---|---|
-| Provider fails | [`DecisionProviderError`](/harnest/reference/api/decisions#decisionprovidererror) | `provider_error` |
-| Evaluation times out | [`DecisionTimeoutError`](/harnest/reference/api/decisions#decisiontimeouterror) | `timeout` |
-| Response violates the contract | [`DecisionValidationError`](/harnest/reference/api/decisions#decisionvalidationerror) | `invalid_response` |
+	harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{
+		ID:       "decision",
+		Provider: "classifier",
+		Model:    "tickets-v1",
+	}))
+}
+```
 
-All three derive from [`DecisionError`](/harnest/reference/api/decisions#decisionerror). Set `DecisionBinding.on_error` to an explicit block, review, reasoning, or abstention outcome to receive `response=None` instead. Failure policies cannot proceed or route. Caller cancellation always propagates.
+```python lifecycle/decision_provider.py icon="python"
+import json
+from harnest.sdk import Model, UnitContext, lifecycle
 
-`Decisions(timeout_seconds=...)` uses a cooperative asynchronous deadline. Providers must propagate cancellation and set network timeouts. Harnest adds no retries or caching; configure any SDK retries explicitly.
 
-## Resource ownership
+def message_text(message: dict) -> str:
+    """Extract plain text from a canonical ModelMessage's content parts or text field."""
+    content = message.get("content")
+    # Join text segments when content uses the canonical list-of-parts wire format.
+    if isinstance(content, list):
+        return "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    # Fall back to string content or top-level text when present.
+    return str(content or message.get("text") or "")
 
-Publish the registry with [`@context.provider("decisions")`](/harnest/reference/api/context#provider). Use [`@lifecycle.resource`](/harnest/reference/api/lifecycle#resource) and a context manager to own provider-client startup and cleanup; `Decisions` does not close them.
 
-An extension can contribute this lifecycle resource with `context.resources`, or expose a provider factory for the application to register. Keep one owner for the registry when combining providers. See [Harnest Extensions](/harnest/build/extensions).
+def classify_ticket(prompt_text: str) -> tuple[str, float]:
+    """Run a local rule or call your internal classifier service."""
+    lower = prompt_text.lower()
+    # Route billing keywords directly before falling back to general support.
+    if any(word in lower for word in ("charge", "invoice", "refund")):
+        return "billing", 0.94
+    # Route technical trouble keywords to support when billing terms are absent.
+    if any(word in lower for word in ("login", "error")):
+        return "support", 0.88
+    return "other", 0.55
 
-Definitions are shared application resources, including for subagents; they are not per-agent permission grants. [`context.decisions`](/harnest/reference/api/decisions#decisioncontext) rejects retained facades used by another agent or invocation, or after the owning invocation ends.
 
-## Public decision results
+@lifecycle.model_provider("classifier")
+async def decision_classifier(_ctx: UnitContext, req: dict) -> dict:
+    """Answer batched typed decision questions using the custom classifier."""
+    messages = req.get("messages", [])
+    combined = "\n".join(message_text(m) for m in messages)
+    label, confidence = classify_ticket(combined)
+    payload = {
+        "answers": [
+            {"name": "team", "answer": label, "confidence": confidence},
+        ]
+    }
+    return {"text": json.dumps(payload)}
 
-[`context.decisions.evaluate(...)`](/harnest/reference/api/decisions#decisioncontext-evaluate) always returns [`DecisionEvaluation`](/harnest/reference/api/decisions#decisionevaluation). [`OutputPolicy(decision_results=True)`](/harnest/reference/api/output#outputpolicy) additionally publishes an event. Direct [`Decisions.evaluate(...)`](/harnest/reference/api/decisions#decisions-evaluate) calls do not emit public events.
 
-Use the [output-policy reference](/harnest/runtime/lifecycle/output-policy#choose-decision-results) to configure disclosure. Decision events are separate from the privacy-safe telemetry described below.
+lifecycle.decision_model(Model("decision", provider="classifier", model="tickets-v1"))
+```
 
-## Offline tests and telemetry
+```ts lifecycle/decision_provider.ts icon="js"
+import { lifecycle, model, type ModelMessage } from "@harnest/sdk";
 
-Use [`FixtureDecisionProvider`](/harnest/reference/api/decisions#fixturedecisionprovider) as shown in the [quickstart](/harnest/build/models-and-libraries/typed-decisions). Missing fixtures or changed definition versions fail without contacting a live provider. Fixtures exercise validation and orchestration; use labeled datasets separately to measure model quality.
+/** Extract plain text from a canonical ModelMessage's content parts or text field. */
+function messageText(m: ModelMessage): string {
+  // Join text segments when content uses the canonical array-of-parts wire format.
+  if (Array.isArray(m.content)) {
+    return m.content
+      .map((part) => (typeof part === "object" && part !== null && "text" in part ? String(part.text ?? "") : ""))
+      .join("");
+  }
+  // Fall back to string content or a top-level text field when present.
+  return typeof m.content === "string" ? m.content : typeof m.text === "string" ? m.text : "";
+}
 
-`harnest.decision.evaluate` spans record definition/provider identities, revisions, duration, outcome, and policy action. They exclude payloads and provider errors. Keep sensitive data out of authored identities.
+/** Run a local rule or call your internal classifier service. */
+function classifyTicket(promptText: string): { label: string; confidence: number } {
+  const lower = promptText.toLowerCase();
+  // Route billing keywords directly before falling back to general support.
+  if (lower.includes("charge") || lower.includes("invoice") || lower.includes("refund")) {
+    return { label: "billing", confidence: 0.94 };
+  }
+  // Route technical trouble keywords to support when billing terms are absent.
+  if (lower.includes("login") || lower.includes("error")) {
+    return { label: "support", confidence: 0.88 };
+  }
+  return { label: "other", confidence: 0.55 };
+}
+
+// Register a custom modelProvider and bind DecisionModel to it.
+lifecycle.modelProvider("classifier", async (_ctx, req) => {
+  const combined = (req.messages ?? []).map(messageText).join("\n");
+  const { label, confidence } = classifyTicket(combined);
+  return {
+    text: JSON.stringify({
+      answers: [{ name: "team", answer: label, confidence }],
+    }),
+  };
+});
+
+lifecycle.decisionModel(
+  model({
+    name: "decision",
+    provider: "classifier",
+    model: "tickets-v1",
+  }),
+);
+```
+
+</CodeGroup>
+
+<Note>
+  Leave `apiStyle` omitted (defaults to `"chat_completions"`) when routing `DecisionModel` through a custom `modelProvider`. Setting `apiStyle: "jev"` bypasses `modelProvider` and calls a JEV HTTP endpoint directly. If your project was scaffolded with `harnest init`, replace or remove the default `DecisionModel` registration in `lifecycle/models.*` so `DecisionModel` is registered only once.
+</Note>
+
+---
+
+## Implement `harnest.DecisionProvider` directly in Go
+
+When writing Go code with `harnest.NewJudge` or `harnest.NewBoundJudge`, you can also implement the `harnest.DecisionProvider` interface directly for in-process classifiers, custom HTTP clients, or fast Go unit tests:
+
+```go lib/classifier_provider.go icon="golang"
+package lib
+
+import (
+	"context"
+	"strings"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// TicketClassifier implements harnest.DecisionProvider for direct Go judges and tests.
+type TicketClassifier struct{}
+
+// Capabilities declares that TicketClassifier handles choice decisions.
+func (TicketClassifier) Capabilities() harnest.DecisionCapabilities {
+	return harnest.DecisionCapabilities{
+		Kinds: []harnest.DecisionKind{harnest.DecisionKindChoice},
+	}
+}
+
+// Decide evaluates a DecisionRequest directly and returns a typed DecisionResult.
+func (TicketClassifier) Decide(_ context.Context, req harnest.DecisionRequest) (harnest.DecisionResult, error) {
+	text := strings.ToLower(strings.TrimSpace(req.Prompt))
+	if inputMap, ok := req.Input.(map[string]any); ok {
+		if ticket, ok := inputMap["ticket"].(string); ok {
+			text = strings.ToLower(ticket)
+		}
+	}
+	// Match billing keywords deterministically and fall back to "other" when unclear.
+	choice := "other"
+	confidence := 0.55
+	if strings.Contains(text, "charge") || strings.Contains(text, "invoice") {
+		choice = "billing"
+		confidence = 0.94
+	}
+	return harnest.DecisionResult{
+		Kind:       harnest.DecisionKindChoice,
+		Choice:     choice,
+		Confidence: harnest.Float64(confidence),
+	}, nil
+}
+```
+
+Pass `TicketClassifier{}` to `harnest.NewJudge(TicketClassifier{})` or `harnest.NewBoundJudge(TicketClassifier{}, template, budget)` to test policies and routing rules in milliseconds with zero network calls.
+
+---
+
+## Validation, confidence, and safe error handling
+
+Harnest validates every answer returned by your provider before passing it back to `Decide` / `decide`:
+
+- **Type and option checks:** A `predicate` must be a boolean, a `choice` must match one of the declared options, and a `score` must fall inside `[min_score, max_score]`. Invalid or missing answers return an error instead of letting malformed data through.
+- **Gate on confidence:** Combine `ThresholdPolicy` on `confidence` with `ChoicePolicy` fallback labels so uncertain classifications always route to human review.
+- **Safe failure path:** Handle errors returned by `Decide` / `decide` explicitly (for example, returning `"person"` or `approved: false`). A provider error or timeout must never silently approve an action.
+- **Tracing:** Registered named decision evaluations (templates declared under `runtime.decisions` or registered in the Go decisions registry) emit a `harnest.decision.evaluate` span in [telemetry](/harnest/runtime/telemetry) with decision name, kind, provider, and timing metadata, without recording sensitive input payloads.
+
+---
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Typed decisions overview" icon="code-branch" href="/harnest/build/models-and-libraries/typed-decisions#example-send-a-ticket-to-the-right-team">
+    Connect `DecisionModel`, ask `Predicate`, `Choice`, and `Score` questions, and control client visibility.
+  </Card>
+  <Card title="Use Jev" icon="bolt" href="/harnest/build/models-and-libraries/typed-decisions/jev">
+    Use Harnest's built-in `apiStyle: "jev"` adapter for dedicated JEV services.
+  </Card>
+  <Card title="Reusable judges" icon="scale-balanced" href="/harnest/build/models-and-libraries/typed-decisions/judges">
+    Share `BoundJudge`, `DailyBudget`, and `lifecycle/evals_improvement.*` across tools and evals.
+  </Card>
+  <Card title="SDK references" icon="book" href="/harnest/reference/api/overview">
+    Inspect full provider APIs in the [Go SDK](/harnest/reference/api/go-sdk), [Python SDK](/harnest/reference/api/python-sdk), and [Node / TS SDK](/harnest/reference/api/node-sdk).
+  </Card>
+</CardGroup>

@@ -1,0 +1,53 @@
+---
+title: "Recover runs and reconnect clients"
+sidebarTitle: "Recover and reconnect"
+description: "Find a saved response, submit a pending action, and reconnect a stream."
+---
+
+Save the response `id` and `sessionId` as soon as you receive them (streaming responses include both in `response.created`). Use those IDs to poll saved state, submit a pending approval or client tool result, or reconnect a dropped SSE stream.
+
+---
+
+## In your app
+
+### Poll a response
+
+Check the current status and saved output of any response at any time:
+
+```http
+GET /responses/{id}?sessionId={sessionId}
+```
+
+| Status | What to do |
+| --- | --- |
+| `in_progress` | Poll while the run is active. If the server failed during execution, check whether your app should retry. |
+| `requires_action` | Show the pending approval or client tool request. |
+| `completed` | Render the saved answer. |
+| `failed`, `cancelled`, or `denied` | Show how the run ended. |
+
+A `404` means there is no matching response for the authenticated caller and supplied session. [HTTP API](/harnest/reference/http-api#core-routes)
+
+### Reconnect to a stream
+
+Track the last event's `sequence` and pass it as `after` to replay buffered frames from the serving process:
+
+```http
+GET /responses/{id}/events?sessionId={sessionId}&after=17
+Accept: text/event-stream
+```
+
+Harnest sends the retained frames after that cursor and follows live frames if available. Because the stream buffer belongs to the serving process, poll the response instead after a restart or replica switch. For a saved terminal response, a request without `after` can return a single `response.completed` frame containing the saved response. A disconnected request can be canceled by the server, so check the returned status before reconnecting or retrying.
+
+---
+
+## Resume a pending action
+
+If the response has status `requires_action`, read `requiredAction` and submit the reply to [the approval or client tool endpoint](/harnest/runtime/serving/approvals-and-client-tools) using the same user identity. Harnest loads the saved checkpoint as long as the wait has not expired and the session still exists. The [approval walkthrough](/harnest/runtime/durable-execution#recover-an-approval-after-a-restart) shows the full restart and resume flow.
+
+For the wait to survive a restart, configure both [persistent stores](/harnest/runtime/durable-execution#enable-restart-recovery). A pending wait record is separate from an active turn: starting the server opens the stores, and execution continues when a valid continuation arrives. A process that dies mid-turn can leave an `in_progress` record with no live worker, so verify external side effects before retrying the turn.
+
+---
+
+## Run multiple replicas
+
+Use the same compatible agent build and authentication settings on every replica. Share both the session and durability stores for resumable approvals and client tool calls—sharing only the session store gives replicas the checkpoint, while the continuation lookup still needs the durability store. See [storage providers](/harnest/runtime/task-storage#choose-a-provider).

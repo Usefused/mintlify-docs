@@ -1,34 +1,212 @@
 ---
-icon: "clipboard-check"
 title: "Evaluations"
 sidebarTitle: "Overview"
-description: "Score production traffic, review saved turns or test a new build against an offline suite."
+description: "Find out whether your agent gives good answers, before and after you ship."
 ---
 
-## Choose an evaluation
+Ordinary tests check exact return values, whereas agent answers vary in phrasing and small prompt or model changes can quietly break tool usage. Harnest scores your agent's tool calls, answers, and grounding using the same pure-Go runtime and unified Go, Python, and TypeScript SDKs—offline before you release and online while real users talk to the agent.
 
-| Goal | Start with |
-| --- | --- |
-| Score responses and managed tool calls as they finish | [Online evaluation](/harnest/build/evaluations/online-evaluation) |
-| Send versioned checks to your evaluator | [Deferred assignments](/harnest/build/evaluations/online-evaluation#assign-metrics-for-your-own-evaluator) |
-| Retain selected evidence and MCP activity | [Production capture](/harnest/build/evaluations/production-capture) |
-| Try a new metric without repeating tool actions | [Score saved turns](/harnest/build/evaluations/online-evaluation#run-checks-on-a-saved-conversation) |
-| Test a new build in CI | [Author an eval set](/harnest/build/evaluations/eval-sets-and-configuration) and [run the suite](/harnest/build/evaluations/run-and-inspect-results) |
-| Generate follow-up turns | [Simulations](/harnest/build/evaluations/simulations-and-live-evaluation) |
+Start offline with five to ten realistic questions, add online scoring when you deploy, and [turn production failures into offline regression cases](/harnest/build/evaluations/online-evaluation/saved-conversations#build-a-regression-case) so issues cannot return unnoticed.
 
-For offline suites, [compare built-in metrics](/harnest/build/evaluations/metrics) or [write a custom scorer](/harnest/build/evaluations/create-custom-evals). To share checks across routing and evaluation, [define a judge](/harnest/build/models-and-libraries/typed-decisions/judges). [Evaluation packages](/harnest/build/evaluations/components) can supply judges, runners and exporters.
+---
 
-## Framework support
+## Test before you release
 
-ADK and LangGraph agents run in their own frameworks and share the ADK offline evaluation format.
+An eval set is a JSON file under `tests/evals/` listing user turns alongside the tool calls or final responses you expect. A `test_config.json` file sets the passing thresholds.
 
-| Capability | ADK | LangGraph |
-|---|---:|---:|
-| Static text conversations | Yes | Yes |
-| Text conversation scenarios | Yes | Yes |
-| Built-in and custom ADK metrics | Yes | Yes |
-| Multi-turn session continuity | Yes | Yes |
-| Multimodal eval input or audio simulation | Yes | No |
-| `liveModelConfig` bidirectional inference | Yes | No |
+<CodeGroup>
 
-Review tool trajectories after switching frameworks. Use [smoke tests](/harnest/build/testing-and-compilation#smoke-tests) for LangGraph media or bidirectional behavior.
+```json tests/evals/city-facts.evalset.json
+{
+  "eval_set_id": "city-facts",
+  "name": "City fact answers",
+  "description": "Checks a verified answer and a context-dependent follow-up.",
+  "eval_cases": [
+    {
+      "evalId": "verify_paris",
+      "conversation": [
+        {
+          "userContent": {
+            "role": "user",
+            "parts": [{"text": "Use get_city_fact to verify Paris's country and one landmark."}]
+          },
+          "finalResponse": {
+            "role": "model",
+            "parts": [{"text": "Paris is the capital of France, and its verified landmark is the Eiffel Tower."}]
+          },
+          "intermediateData": {
+            "toolUses": [
+              {"name": "get_city_fact", "args": {"city": "Paris"}}
+            ],
+            "toolResponses": []
+          }
+        },
+        {
+          "userContent": {
+            "role": "user",
+            "parts": [{"text": "Which country is it the capital of? Do not call the tool again."}]
+          },
+          "finalResponse": {
+            "role": "model",
+            "parts": [{"text": "It is the capital of France."}]
+          },
+          "intermediateData": {
+            "toolUses": [],
+            "toolResponses": []
+          }
+        }
+      ],
+      "sessionInput": {
+        "appName": "city_facts",
+        "userId": "eval-user",
+        "state": {}
+      }
+    }
+  ]
+}
+```
+
+```json tests/evals/test_config.json
+{
+  "criteria": {
+    "tool_trajectory_avg_score": 1.0,
+    "response_match_score": 0.6
+  }
+}
+```
+
+```bash Run it
+harnest test . --evals
+```
+
+</CodeGroup>
+
+`harnest test . --evals` runs your unit tests first, replays each eval case in an isolated session, scores every turn with the built-in `"harnest"` runner, and prints a concise summary to stdout. Pass `--eval-output results.json` when you want the full structured JSON report.
+
+- `tool_trajectory_avg_score` checks that the agent called the expected tools in order (`business` mode by default, or `strict` with `--eval-trajectory strict`).
+- `response_match_score` compares the wording against `finalResponse` using ROUGE-1 F1 token overlap.
+- `response_rubric_score` checks natural-language `rubrics` declared on a case or turn.
+- Your `Judge` in `lifecycle/evals_improvement` also runs on every test case when configured, so live scoring and offline tests share the same checks.
+
+See [Choose a score](/harnest/build/evaluations/metrics) for every built-in metric. You can also save a conversation directly from the local Playground using **Save as eval**.
+
+---
+
+## Score real replies
+
+Online evaluation runs in the background after the user receives a reply, so it adds no response latency. Configure `lifecycle/evals_improvement` in Go, Python, or TypeScript to select runs, score them, and persist results.
+
+<CodeGroup dropdown>
+
+```go lifecycle/evals_improvement.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init enables background evaluation scoring for finished runs and offline eval sets.
+func init() {
+	harnest.Lifecycle.EvalsImprovement(harnest.EvalsImprovementConfig{
+		Checks: map[string]string{
+			"resolved": "Did the agent solve what the user asked for?",
+			"grounded": "Is every claim in the answer backed by the conversation or a tool result?",
+		},
+		DailyLimit: 1000,
+		Select:     harnest.SampleRuns(0.1),
+		Judge:      harnest.JudgeRun,
+		OnResult:   harnest.RecordScores,
+	})
+}
+```
+
+```python lifecycle/evals_improvement.py icon="python"
+from harnest.sdk import judge_run, lifecycle, record_scores, sample_runs
+
+lifecycle.evals_improvement(
+    checks={
+        "resolved": "Did the agent solve what the user asked for?",
+        "grounded": "Is every claim in the answer backed by the conversation or a tool result?",
+    },
+    daily_limit=1000,
+    select=sample_runs(0.1),
+    judge=judge_run,
+    on_result=record_scores,
+)
+```
+
+```ts lifecycle/evals_improvement.ts icon="js"
+import { judgeRun, lifecycle, recordScores, sampleRuns } from "@harnest/sdk";
+
+lifecycle.evalsImprovement({
+  checks: {
+    resolved: "Did the agent solve what the user asked for?",
+    grounded: "Is every claim in the answer backed by the conversation or a tool result?",
+  },
+  dailyLimit: 1000,
+  select: sampleRuns(0.1),
+  judge: judgeRun,
+  onResult: recordScores,
+});
+```
+
+</CodeGroup>
+
+Persist scores across restarts by configuring `spec.storage.evals` in `config.yaml`:
+
+```yaml config.yaml
+spec:
+  storage:
+    evals:
+      kind: sqlite
+```
+
+What happens when this setup runs:
+
+- `SampleRuns(0.1)` selects roughly one in ten finished runs deterministically by run ID.
+- `JudgeRun` sends all declared `Checks` in a single call to your dedicated `DecisionModel` (configured in `lifecycle/models`, never falling back to the agent's `OPENAI_*` credentials).
+- `DailyLimit` caps live evaluator calls per agent per UTC day. Runs over the limit are recorded with status `budget` instead of silently disappearing.
+- `RecordScores` stores only numeric scores, evaluator versions, and run references—never conversation text or judge rationales.
+
+<Accordion title="Compare offline vs. online evaluation">
+
+| | Offline evaluation | Online evaluation |
+|---|---|---|
+| **When** | Before you release | While real users talk to the agent |
+| **Input** | Eval sets you write in `tests/evals/` | Live conversations after each turn |
+| **Answers** | "Did my change break anything?" | "How is the agent doing in production?" |
+| **Runs in** | Your laptop, CI, or embedded `Runtime` | The server background worker after the reply is sent |
+| **Start with** | [Write an eval set](/harnest/build/evaluations/eval-sets-and-configuration) | [Score real replies](/harnest/build/evaluations/online-evaluation) |
+
+</Accordion>
+
+---
+
+## Limits to keep in mind
+
+- **Scores must be in `[0, 1]`.** Custom `Judge` functions must return at least one numeric score between `0` and `1`. Normalize external scales (such as percentages) before returning.
+- **Background LLM judging stays idle without a `DecisionModel`.** Set `DECISION_MODEL`, `DECISION_MODEL_BASE_URL`, and `DECISION_MODEL_API_KEY` (or connect a custom `modelProvider`) in `lifecycle/models`. Harnest never reuses the agent's `OPENAI_*` model for background judging.
+- **External code packages are not loaded from `config.yaml`.** Call custom evaluation packages from `Judge` in `lifecycle/evals_improvement`, or drive your own harness programmatically via the embedded `Runtime`.
+
+---
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Write an eval set" icon="list-ol" href="/harnest/build/evaluations/eval-sets-and-configuration">
+    Create cases, seed session state, and set thresholds.
+  </Card>
+  <Card title="Run and compare" icon="play" href="/harnest/build/evaluations/run-and-inspect-results">
+    Run suites in the CLI, the Playground, CI, or embedded runtimes.
+  </Card>
+  <Card title="Score production replies" icon="wave-square" href="/harnest/build/evaluations/online-evaluation">
+    Select live turns, connect a decision model, and store scores.
+  </Card>
+  <Card title="Write a custom score" icon="ruler" href="/harnest/build/evaluations/custom-metrics">
+    Turn a business rule into a Go, Python, or TypeScript scorer.
+  </Card>
+  <Card title="Multi-turn and simulated evals" icon="masks-theater" href="/harnest/build/evaluations/simulations-and-live-evaluation">
+    Test multi-turn scripts or drive a simulated user loop with Runtime.
+  </Card>
+  <Card title="Capture conversations" icon="floppy-disk" href="/harnest/build/evaluations/production-capture">
+    Record redacted local captures or export events to your own store.
+  </Card>
+</CardGroup>

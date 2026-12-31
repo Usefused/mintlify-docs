@@ -1,104 +1,580 @@
 ---
-icon: "microchip"
 title: "Configure a model"
 sidebarTitle: "Configure a model"
-description: "Choose an OpenAI-compatible model and endpoint, then supply credentials for local development, CI, deployment, and evaluations."
+description: "Connect your agent to OpenAI, Anthropic, Gemini, Ollama, OpenAI-compatible gateways, or custom LLM SDKs."
 ---
 
-Generated agents, eval judges, and text simulators use an OpenAI-compatible API. Choose your own endpoint and model; all calls inherit the Harnest command’s environment.
+A Harnest agent reads its model configuration from `config.yaml` (via `spec.environment`), `lifecycle/models.*` (for background models), or your code-first agent entrypoint (`agent.go`, `agent.py`, or `agent.ts`). By default, Harnest speaks the OpenAI-compatible API format, which works with hosted providers, internal gateways, and local runners like Ollama.
 
-| Variable | Purpose | Default |
-|---|---|---|
-| `OPENAI_MODEL` | Model ID served by your endpoint, including any namespace | Required; no default |
-| `OPENAI_BASE_URL` | OpenAI-compatible API URL, including the API prefix (commonly `/v1`) | Required; no default |
-| `OPENAI_API_KEY` | Optional credential for a protected endpoint | None |
+---
 
-Use the shared helper in managed ADK or LangGraph agents:
+## Connect a model with environment variables
 
-```python agent.py
-from harnest.agent import Agent
-from harnest.model import LiteLLMModel
+Set your provider endpoint, model slug, and API key in the environment before starting the server:
 
+```bash
+export OPENAI_BASE_URL=https://api.openai.com/v1  # or your company gateway, or http://localhost:11434/v1 for Ollama
+export OPENAI_MODEL=gpt-5-mini                    # exact model slug (e.g. team/your-model or qwen3)
+export OPENAI_API_KEY=your-key                    # optional for unauthenticated local endpoints such as Ollama
+harnest serve .
+```
+
+In a code-first entrypoint, wire the root agent to those OpenAI-compatible environment variables directly:
+
+<CodeGroup dropdown>
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// RootAgent binds the agent to OPENAI_MODEL, OPENAI_BASE_URL, and OPENAI_API_KEY.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:        "support",
+	Instruction: "Answer customer order questions clearly.",
+	Model:       harnest.FromOpenAIEnvironment(),
+})
+```
+
+```python agent.py icon="python"
+from harnest.sdk import Agent, Model
+
+# Model() defaults to OpenAI-compatible env vars (OPENAI_MODEL, OPENAI_BASE_URL, OPENAI_API_KEY).
 root_agent = Agent(
-    name="support",
-    model=LiteLLMModel.from_openai_environment(),
+    "support",
+    instructions="Answer customer order questions clearly.",
+    model=Model(),
 )
 ```
 
-Before calling the model, export `OPENAI_MODEL` and `OPENAI_BASE_URL` in the shell that runs Harnest, or replace the example values in `config.yaml`. For local commands, exported settings take precedence over the two generated example values. Explicit project values take precedence over shell settings. If a configured URL reports a connection error, check that the process running Harnest can reach the model server and that the URL includes its API base path. Select a tool-capable model for agents that use Agent Tools. Compilation and offline tests do not contact this endpoint.
+```ts agent.ts icon="js"
+import { agent, model } from "@harnest/sdk";
 
-For a local Ollama server, set `OPENAI_BASE_URL=http://localhost:11434/v1` and `OPENAI_MODEL` to the installed model ID.
-
-After configuring the model and endpoint, run from your agent folder:
-
-```bash Local agent and evals
-harnest test . --evals
+// model() defaults to OpenAI-compatible env vars (OPENAI_MODEL, OPENAI_BASE_URL, OPENAI_API_KEY).
+export default agent({
+  name: "support",
+  instructions: "Answer customer order questions clearly.",
+  model: model(),
+});
 ```
 
-Set non-secret model configuration in `spec.environment` or the process environment. `spec.environment` takes precedence. Harnest neither loads nor packages `.env` files; use your CI secret store for credentials.
+</CodeGroup>
 
-For a protected endpoint, export `OPENAI_API_KEY` before the command or inject it through the deployment engine. If omitted, Harnest sends the non-secret `not-required` SDK placeholder; this does not grant access to a protected server.
+Compiling and running unit tests do not call the model, so both work before you set an API key.
 
-<Warning>
-  Never put a credential value in `spec.environment`, agent source, or `tests/evals/test_config.json`. Those files are authored configuration and can be copied into artifacts or source control.
-</Warning>
+---
 
-For a protected deployment endpoint, map the optional credential variable to an opaque secret reference:
+## Configure in `config.yaml`
+
+Non-secret defaults belong under `spec.environment` in `config.yaml` so everyone on your team shares the same setup. Real environment variables in your shell or deployment environment always override values in `config.yaml`:
 
 ```yaml config.yaml
 spec:
   environment:
-    OPENAI_MODEL: your-model
-    OPENAI_BASE_URL: https://models.example.invalid/v1
-  secrets:
-    - environmentVariable: OPENAI_API_KEY
-      secretRef: projects/example/secrets/model-api-key/latest
+    OPENAI_BASE_URL: https://models.example.com/v1
+    OPENAI_MODEL: gpt-5-mini
 ```
 
-The deployment engine injects `secretRef` as `OPENAI_API_KEY`. Local commands require the variable in their process environment. Use an endpoint reachable from the deployed agent.
+<Warning>
+  Never put API keys in `config.yaml` or source code. Pass secrets as environment variables or via a credential provider at runtime. Harnest does not read `.env` files automatically.
+</Warning>
 
-## Use explicit model configuration
+---
 
-You can also configure the compatible protocol directly:
+## Reuse one AI gateway URL for all models
 
-```python
-import os
-from harnest.model import LiteLLMModel
+Background models (`smallModel` for memory, compaction, and skill drafts, and `decisionModel` for evaluations and typed decisions) never inherit `OPENAI_*` automatically so background traffic stays isolated from your main agent. When every model lives behind the same AI gateway, you have two ways to avoid repeating the gateway URL:
 
-model = LiteLLMModel(
-    "openai/team/your-model",
-    api_base="https://models.example.invalid/v1",
-    api_key=os.getenv("OPENAI_API_KEY") or "not-required",
+<Tabs>
+  <Tab title="YAML anchor in config.yaml">
+    Define a standard YAML anchor (`&gateway`) on your gateway URL and reuse it with `*gateway`:
+
+    ```yaml config.yaml
+    spec:
+      environment:
+        OPENAI_BASE_URL: &gateway https://gateway.example.com/v1
+        OPENAI_MODEL: gpt-5
+        SMALL_MODEL: gpt-5-mini
+        SMALL_MODEL_BASE_URL: *gateway
+        DECISION_MODEL: gpt-5-nano
+        DECISION_MODEL_BASE_URL: *gateway
+    ```
+
+    <Note>
+      Shell-style `${OPENAI_BASE_URL}` interpolation is not expanded inside `spec.environment` — values are passed literally. Use a YAML anchor (`&gateway` / `*gateway`) to avoid duplicating URLs in `config.yaml`.
+    </Note>
+  </Tab>
+  <Tab title="Shared env var in lifecycle/models.*">
+    Point `smallModel` and `decisionModel` at the same `baseUrlEnv` and `apiKeyEnv` (such as `OPENAI_BASE_URL` and `OPENAI_API_KEY`, or `AI_GATEWAY_URL` and `AI_GATEWAY_API_KEY`):
+
+    <CodeGroup dropdown>
+
+    ```go lifecycle/models.go icon="golang"
+    package lifecycle
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // init points both background models at the shared gateway environment variables.
+    func init() {
+    	harnest.Lifecycle.SmallModel(harnest.NewModel(harnest.ModelConfig{
+    		ID:         "small",
+    		Provider:   "openai_compatible",
+    		ModelEnv:   "SMALL_MODEL",
+    		BaseURLEnv: "OPENAI_BASE_URL",
+    		APIKeyEnv:  "OPENAI_API_KEY",
+    	}))
+
+    	harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{
+    		ID:         "decision",
+    		Provider:   "openai_compatible",
+    		ModelEnv:   "DECISION_MODEL",
+    		BaseURLEnv: "OPENAI_BASE_URL",
+    		APIKeyEnv:  "OPENAI_API_KEY",
+    	}))
+    }
+    ```
+
+    ```python lifecycle/models.py icon="python"
+    from harnest.sdk import Model, lifecycle
+
+    # Point both background models at the shared gateway URL and API key variables.
+    lifecycle.small_model(
+        Model(
+            "small",
+            provider="openai_compatible",
+            model_env="SMALL_MODEL",
+            base_url_env="OPENAI_BASE_URL",
+            api_key_env="OPENAI_API_KEY",
+        )
+    )
+
+    lifecycle.decision_model(
+        Model(
+            "decision",
+            provider="openai_compatible",
+            model_env="DECISION_MODEL",
+            base_url_env="OPENAI_BASE_URL",
+            api_key_env="OPENAI_API_KEY",
+        )
+    )
+    ```
+
+    ```ts lifecycle/models.ts icon="js"
+    import { lifecycle, model } from "@harnest/sdk";
+
+    // Point both background models at the shared gateway URL and API key variables.
+    lifecycle.smallModel(
+      model({
+        name: "small",
+        provider: "openai_compatible",
+        modelEnv: "SMALL_MODEL",
+        baseUrlEnv: "OPENAI_BASE_URL",
+        apiKeyEnv: "OPENAI_API_KEY",
+      }),
+    );
+
+    lifecycle.decisionModel(
+      model({
+        name: "decision",
+        provider: "openai_compatible",
+        modelEnv: "DECISION_MODEL",
+        baseUrlEnv: "OPENAI_BASE_URL",
+        apiKeyEnv: "OPENAI_API_KEY",
+      }),
+    );
+    ```
+
+    </CodeGroup>
+
+    Then declare the gateway URL once in `config.yaml`:
+
+    ```yaml config.yaml
+    spec:
+      environment:
+        OPENAI_BASE_URL: https://gateway.example.com/v1
+        OPENAI_MODEL: gpt-5
+        SMALL_MODEL: gpt-5-mini
+        DECISION_MODEL: gpt-5-nano
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## Configure custom endpoints, private TLS, and model lifecycle
+
+Configure dedicated OpenAI-compatible gateways, private CA/mTLS certificates, or per-model lifecycle hooks in Go, Python, or TypeScript. Store only environment variable names for secrets and custom headers. For cloud SDKs such as AWS Bedrock, Google Vertex AI, Azure OpenAI, or LiteLLM, see [Use a custom LLM package](#use-a-custom-llm-package-bedrock-vertex-ai-azure-litellm-or-internal-sdk) below.
+
+<Tabs>
+  <Tab title="Custom endpoint">
+    <CodeGroup dropdown>
+
+    ```go agent.go icon="golang"
+    package agent
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // supportModel connects a dedicated OpenAI-compatible gateway with explicit sampling and header env refs.
+    var supportModel = harnest.NewModel(harnest.ModelConfig{
+    	ID:              "support",
+    	Provider:        "openai_compatible",
+    	Model:           "team/support-v2",
+    	BaseURL:         "https://models.example.com/v1",
+    	APIKeyEnv:       "SUPPORT_MODEL_KEY",
+    	HeadersEnv:      map[string]string{"X-Tenant": "TENANT_ID"},
+    	MaxOutputTokens: harnest.Int(2048),
+    	Temperature:     harnest.Float64(0.2),
+    })
+
+    // RootAgent binds the support agent to the custom gateway model.
+    var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+    	Name:        "support",
+    	Instruction: "Answer customer order questions clearly.",
+    	Model:       supportModel,
+    })
+    ```
+
+    ```python agent.py icon="python"
+    from harnest.sdk import Agent, Model
+
+    # Clear model_env and base_url_env so default OPENAI_MODEL / OPENAI_BASE_URL env vars do not shadow this gateway.
+    support_model = Model(
+        "support",
+        provider="openai_compatible",
+        model="team/support-v2",
+        model_env="",
+        base_url="https://models.example.com/v1",
+        base_url_env="",
+        api_key_env="SUPPORT_MODEL_KEY",
+        headers_env={"X-Tenant": "TENANT_ID"},
+        max_output_tokens=2048,
+        temperature=0.2,
+    )
+
+    root_agent = Agent(
+        "support",
+        instructions="Answer customer order questions clearly.",
+        model=support_model,
+    )
+    ```
+
+    ```ts agent.ts icon="js"
+    import { agent, model } from "@harnest/sdk";
+
+    // Clear modelEnv and baseUrlEnv so default OPENAI_MODEL / OPENAI_BASE_URL env vars do not shadow this gateway.
+    const supportModel = model({
+      name: "support",
+      provider: "openai_compatible",
+      model: "team/support-v2",
+      modelEnv: "",
+      baseUrl: "https://models.example.com/v1",
+      baseUrlEnv: "",
+      apiKeyEnv: "SUPPORT_MODEL_KEY",
+      headersEnv: { "X-Tenant": "TENANT_ID" },
+      maxOutputTokens: 2048,
+      temperature: 0.2,
+    });
+
+    export default agent({
+      name: "support",
+      instructions: "Answer customer order questions clearly.",
+      model: supportModel,
+    });
+    ```
+
+    </CodeGroup>
+  </Tab>
+  <Tab title="Model lifecycle hooks">
+    Register portable `before`, `after`, `onError`, and `close` hooks around a model ID to adjust outgoing requests, post-process responses, or observe upstream errors:
+
+    <CodeGroup dropdown>
+
+    ```go lifecycle/model_hooks.go icon="golang"
+    package lifecycle
+
+    import "github.com/usefused/harnest/sdk/go/harnest"
+
+    // init registers portable request, response, error, and shutdown hooks for the default model.
+    func init() {
+    	harnest.Lifecycle.ModelLifecycle("default", harnest.ModelLifecycleHooks{
+    		// Stamp an internal routing marker onto outgoing requests before transport dispatch.
+    		Before: func(ctx *harnest.Ctx, body map[string]any) (map[string]any, error) {
+    			ctx.Log("info", "sending request to default model")
+    			body["user"] = ctx.SessionID()
+    			return body, nil
+    		},
+    		// Inspect completed responses without altering tool calls or usage.
+    		After: func(ctx *harnest.Ctx, res harnest.ModelStreamResult) (harnest.ModelStreamResult, error) {
+    			ctx.Log("info", "received response from default model")
+    			return res, nil
+    		},
+    		// Log upstream transport failures for operator diagnostics.
+    		OnError: func(ctx *harnest.Ctx) error {
+    			ctx.Log("error", "default model call failed")
+    			return nil
+    		},
+    		// Release any worker-local state when the runtime shuts down.
+    		Close: func(_ *harnest.Ctx) error {
+    			return nil
+    		},
+    	})
+    }
+    ```
+
+    ```python lifecycle/model_hooks.py icon="python"
+    from harnest.sdk import UnitContext, lifecycle
+
+
+    def before_default(ctx: UnitContext, body: dict) -> dict:
+        """Attach session attribution before dispatching the request."""
+        ctx.log("info", "sending request to default model")
+        body["user"] = ctx.session_id
+        return body
+
+
+    def after_default(ctx: UnitContext, res: dict) -> dict:
+        """Observe completed model responses while keeping the payload intact."""
+        ctx.log("info", "received response from default model")
+        return res
+
+
+    def on_default_error(ctx: UnitContext) -> None:
+        """Record upstream model failures for operator diagnostics."""
+        ctx.log("error", "default model call failed")
+
+
+    def close_default(_ctx: UnitContext) -> None:
+        """Release any worker-local state when the runtime shuts down."""
+        return None
+
+
+    lifecycle.model_lifecycle(
+        "default",
+        before=before_default,
+        after=after_default,
+        on_error=on_default_error,
+        close=close_default,
+    )
+    ```
+
+    ```ts lifecycle/model_hooks.ts icon="js"
+    import { lifecycle } from "@harnest/sdk";
+
+    // Register request, response, error, and shutdown hooks for the default model.
+    lifecycle.modelLifecycle("default", {
+      /** Attach session attribution before dispatching the request. */
+      before(ctx, body) {
+        ctx.log("info", "sending request to default model");
+        return { ...body, user: ctx.sessionId };
+      },
+      /** Observe completed model responses while keeping the payload intact. */
+      after(ctx, res) {
+        ctx.log("info", "received response from default model");
+        return res;
+      },
+      /** Record upstream model failures for operator diagnostics. */
+      onError(ctx) {
+        ctx.log("error", "default model call failed");
+      },
+      /** Release any worker-local state when the runtime shuts down. */
+      close(_ctx) {},
+    });
+    ```
+
+    </CodeGroup>
+
+    For private networks with mutual TLS, configure `TLS: &harnest.ModelTLS{CAFile, CertFile, KeyFile}` on `harnest.ModelConfig` in Go, or pass top-level `ca_file`, `cert_file`, and `key_file` in Python (`caFile`, `certFile`, and `keyFile` in TypeScript) directly on `Model(...)` / `model({...})`.
+  </Tab>
+</Tabs>
+
+---
+
+## Use a custom LLM package (Bedrock, Vertex AI, Azure, LiteLLM, or internal SDK)
+
+If you want to call models through AWS Bedrock, Google Vertex AI, Azure OpenAI, LiteLLM, or an internal company SDK instead of Harnest's built-in HTTP clients (OpenAI, Anthropic, Gemini, Ollama, and OpenAI-compatible gateways), install that client in your project and register it in `lifecycle/` using `harnest.Lifecycle.ModelProvider` (Go), `@lifecycle.model_provider` (Python), or `lifecycle.modelProvider` (TypeScript).
+
+One registered provider can serve your **main agent**, **`smallModel`**, and **`decisionModel`** together — inspect `model_id` on the request to see which model each call requested. When `smallModel` or `decisionModel` points to a registered `modelProvider`, you do not need to set `SMALL_MODEL_BASE_URL` or `DECISION_MODEL_BASE_URL`, because your provider owns the transport.
+
+Filenames inside `lifecycle/` are purely organizational — the registrations inside the file determine what it does.
+
+<CodeGroup dropdown>
+
+```go lifecycle/models.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// init registers a custom company model provider and routes background roles through it.
+func init() {
+	harnest.Lifecycle.ModelProvider("company", func(ctx *harnest.Ctx, req harnest.ModelProviderRequest) (harnest.ModelStreamResult, error) {
+		text := "response from company SDK for " + req.ModelID
+		// Stream incremental text back to connected SSE/WebSocket clients before returning the final result.
+		if err := ctx.ModelDelta(text, "text.delta"); err != nil {
+			return harnest.ModelStreamResult{}, err
+		}
+		return harnest.ModelStreamResult{Text: text}, nil
+	})
+
+	harnest.Lifecycle.SmallModel(harnest.NewModel(harnest.ModelConfig{
+		ID:       "small",
+		Provider: "company",
+		ModelEnv: "SMALL_MODEL",
+	}))
+
+	harnest.Lifecycle.DecisionModel(harnest.NewModel(harnest.ModelConfig{
+		ID:       "decision",
+		Provider: "company",
+		ModelEnv: "DECISION_MODEL",
+	}))
+}
+```
+
+```python lifecycle/models.py icon="python"
+import litellm
+from harnest.sdk import Model, UnitContext, lifecycle
+
+
+def to_openai_tools(tools: list[dict]) -> list[dict] | None:
+    """Convert Harnest tool schemas into OpenAI/LiteLLM function-calling definitions."""
+    # Omit the tools parameter when no tools are attached to the turn.
+    if not tools:
+        return None
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+            },
+        }
+        for t in tools
+    ]
+
+
+@lifecycle.model_provider("litellm")
+async def call_litellm(ctx: UnitContext, req: dict) -> dict:
+    """Forward model turns through LiteLLM and stream text back to the runtime."""
+    messages = list(req.get("messages") or [])
+    # Prepend agent or decision instructions because Harnest passes them outside messages.
+    if req.get("instructions"):
+        messages = [{"role": "system", "content": req["instructions"]}, *messages]
+    response = await litellm.acompletion(
+        model=req.get("model_id"),
+        messages=messages,
+        tools=to_openai_tools(req.get("tools") or []),
+    )
+    msg = response.choices[0].message
+    text = msg.content or ""
+    # Emit a text delta only when the provider returned non-empty assistant content.
+    if text:
+        await ctx.model_delta(text)
+    return {"text": text}
+
+
+lifecycle.small_model(Model("small", provider="litellm", model_env="SMALL_MODEL"))
+lifecycle.decision_model(Model("decision", provider="litellm", model_env="DECISION_MODEL"))
+```
+
+```ts lifecycle/models.ts icon="js"
+import { lifecycle, model, type ModelStreamRequest, type ModelStreamResult } from "@harnest/sdk";
+
+/** Replace this stub with your internal SDK, Bedrock, Vertex AI, or Azure client call. */
+async function callCompanyLLM(req: ModelStreamRequest): Promise<ModelStreamResult> {
+  const modelId = req.model_id ?? "company-default";
+  return { text: `response from company SDK for ${modelId}` };
+}
+
+// Forward model turns through an internal TypeScript LLM wrapper.
+lifecycle.modelProvider("company", async (ctx, req) => {
+  const res = await callCompanyLLM(req);
+  // Emit a text delta only when the wrapper returned assistant text.
+  if (res.text) {
+    await ctx.modelDelta(res.text);
+  }
+  return { text: res.text, tool_calls: res.tool_calls, usage: res.usage };
+});
+
+lifecycle.smallModel(model({ name: "small", provider: "company", modelEnv: "SMALL_MODEL" }));
+lifecycle.decisionModel(model({ name: "decision", provider: "company", modelEnv: "DECISION_MODEL" }));
+```
+
+</CodeGroup>
+
+<Note>
+  `harnest.sdk` itself uses only the Python standard library. When a Python provider or tool imports third-party packages such as `litellm`, install them into a project `.venv` (Python 3.13+) or point `HARNEST_PYTHON` at that interpreter — Harnest detects `.venv/bin/python` automatically.
+</Note>
+
+### Details to keep in mind
+
+- **Connect the main agent:** In code-first apps (`agent.go`, `agent.py`, or `agent.ts`), set `provider` on your root agent's model to the same name (`"litellm"` or `"company"`). In folder projects without an `agent.*` file, the default agent model uses provider `"openai_compatible"` — register your provider under `"openai_compatible"` to route the main, small, and decision models through it.
+- **Decision model `apiStyle`:** Leave `apiStyle` omitted or set to `"chat_completions"` on `decisionModel`. Setting `apiStyle` to `"jev"` routes decision calls directly to a dedicated [JEV HTTP service](/harnest/build/models-and-libraries/typed-decisions/jev) instead of your `modelProvider`.
+- **No base URLs needed:** Once `smallModel` or `decisionModel` targets a registered `modelProvider`, only a model name (`model` or `modelEnv`) is needed to activate it — `SMALL_MODEL_BASE_URL` and `DECISION_MODEL_BASE_URL` can be left unset.
+
+---
+
+## Defer resolution during offline compilation (Go)
+
+In Go-authored projects, if your model factory reads runtime-only configuration or constructs an HTTP client that is unavailable at compile time, wrap construction in `harnest.NewDeferredModel`:
+
+```go agent.go icon="golang"
+package agent
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+// deferred emits placeholder metadata while HARNEST_COMPILING=1 and resolves the live model at runtime.
+var deferred = harnest.NewDeferredModel(
+	harnest.ModelConfig{Provider: "openai_compatible", Model: "placeholder"},
+	func() (*harnest.Model, error) {
+		return harnest.FromOpenAIEnvironment(), nil
+	},
 )
+
+// resolveModel returns the placeholder model during compile mode or the live model at runtime.
+func resolveModel(dm *harnest.DeferredModel) *harnest.Model {
+	m, err := dm.Model()
+	// Fail startup immediately if the runtime model factory returns an error.
+	if err != nil {
+		panic(err)
+	}
+	return m
+}
+
+// RootAgent uses the deferred model so offline builds never dial upstream endpoints.
+var RootAgent = harnest.NewAgent(harnest.AgentConfig{
+	Name:        "support",
+	Instruction: "Answer customer order questions clearly.",
+	Model:       resolveModel(deferred),
+})
 ```
 
-The helper adds the `openai/` prefix: `team/your-model` becomes `openai/team/your-model`. Explicit `api_base` and `api_key` override environment values. For other providers, use [`LiteLLMModel("provider/model", ...)`](/harnest/reference/api/model#litellmmodel) with that provider’s configuration.
+`harnest.NewDeferredModel` and `harnest.IsCompiling()` are Go-specific helpers. During offline compilation, `harnest.IsCompiling()` returns `true`, so Harnest emits the placeholder IR metadata without invoking your factory or reading ambient credentials. Python and TypeScript `Model` / `model()` constructors store environment-variable names declaratively without dialing upstream endpoints at compile time.
 
-## Reuse an agent's model client
+---
 
-Compatible eval judges and text simulators reuse your `LiteLLMModel` transport, including lifecycle-owned clients, API URLs, credentials, TLS options, and headers. Generation settings remain independent.
+## Troubleshooting
 
-Choosing a transport does not change the eval model ID. For example, an explicitly configured `openai/my-judge-model` can use an agent's custom OpenAI-compatible gateway while still requesting `my-judge-model`.
+Check these common causes if `harnest serve` cannot reach your model or rejects tool calls:
 
-| Available agent transports | Eval behavior |
+| Symptom | What to check |
 |---|---|
-| Exactly one binding for the eval's complete model ID | Reuse that exact binding, even when other same-provider bindings exist |
-| No exact match, but exactly one binding with the same provider prefix | Reuse that provider's transport with the selected eval model ID |
-| Multiple exact matches, or multiple same-provider matches without an exact match | Fail with an ambiguous-transport error instead of choosing a client |
-| No compatible binding | Use the eval model provider's normal configuration and credentials |
+| Connection refused / timeout | Can the host or container reach `OPENAI_BASE_URL`? Remember `localhost` inside a container refers to the container itself. |
+| `404 Not Found` | Does `OPENAI_BASE_URL` end in `/v1`? Does the model name match your provider? |
+| `401 Unauthorized` | Is the API key exported in the shell or runtime environment? |
+| Agent never invokes tools | Confirm the chosen model supports tool calling. |
 
-Managed ADK and LangGraph expose these bindings automatically. Advanced ADK can expose Harnest-created bindings through its agent structure; clients hidden in advanced LangGraph closures are not discoverable.
+---
 
-Borrowed clients retain their existing owner. Playground evaluations leave serving clients open; CLI evaluations close their own resources.
+## Reference
 
-## Shared judges
-
-Define [reusable judges](/harnest/build/models-and-libraries/typed-decisions/judges) in any module under `lib/` or in an installed Python package. `Judge(rubric="Rate completeness")` reads the same OpenAI-compatible configuration as `LiteLLMModel.from_openai_environment()`. Pass `model="team/fast"` to either constructor to select a different model on that endpoint. Credentials and endpoint settings are captured when you create the object.
-
-## Eval model overrides and native services
-
-Omitted judge and text-simulator model IDs use `OPENAI_MODEL`, `OPENAI_BASE_URL`, and optional `OPENAI_API_KEY`. Explicit IDs override them and use their selected provider’s credentials. For example, `judgeModel: "gemini-2.5-flash"` selects native Gemini.
-
-Vertex Gen AI evaluation metrics are a separate Google service, not calls to the configured judge model. The ADK evaluation facade uses `GOOGLE_API_KEY` when set. Otherwise, set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` and make Application Default Credentials available. The `cloud_tts` audio simulator also uses Application Default Credentials and treats `GOOGLE_CLOUD_PROJECT` as its quota project when present.
-
-`OPENAI_API_KEY` does not authenticate these native Google services. Keep model and metric selection in source or `test_config.json`; keep every credential in the process environment or deployment secret mapping.
+<CardGroup cols={3}>
+  <Card title="Go SDK reference" icon="code" href="/harnest/reference/api/go-sdk#models-and-providers">
+    `ModelConfig`, cloud constructors, `NewDeferredModel`, and `Lifecycle.ModelProvider`.
+  </Card>
+  <Card title="Python SDK reference" icon="code" href="/harnest/reference/api/python-sdk#model">
+    `Model`, `lifecycle.model_provider`, and `lifecycle.model_lifecycle`.
+  </Card>
+  <Card title="Node / TS SDK reference" icon="code" href="/harnest/reference/api/node-sdk#modeloptions">
+    `model()`, `lifecycle.modelProvider`, and `lifecycle.modelLifecycle`.
+  </Card>
+</CardGroup>

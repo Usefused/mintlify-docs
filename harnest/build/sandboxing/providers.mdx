@@ -1,0 +1,344 @@
+---
+title: "Connect your own sandbox"
+sidebarTitle: "Your own provider"
+description: "Use your company's isolation service, or a hosted sandbox provider, in place of Docker."
+---
+
+Harnest delegates code execution to a sandbox executor. The built-in [Docker executor](/harnest/build/sandboxing#run-code-in-docker) handles local and remote Docker daemons, and you can override any named sandbox profile with your own isolation service through the unified `Lifecycle` API.
+
+<Warning>
+  The provider is what keeps untrusted code isolated. Running code with `eval()`, `exec()`, or a plain host subprocess is not a sandbox, because the code can read your environment variables and reach your internal network.
+</Warning>
+
+---
+
+## Register a custom provider
+
+Declare the sandbox profile and register a provider handler for the same name (`"research"`). In Go, register inside `func init()` under `lifecycle/`. In Python and TypeScript, register at module import time inside `lifecycle/`:
+
+<CodeGroup dropdown>
+
+```go lifecycle/research_sandbox.go icon="golang"
+// Package lifecycle registers custom sandbox providers and runtime hooks.
+package lifecycle
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/usefused/harnest/sdk/go/harnest"
+)
+
+// init declares the research sandbox profile and binds its custom provider handler.
+func init() {
+	harnest.Lifecycle.Sandbox(harnest.SandboxConfig{
+		Name:           "research",
+		Provider:       "runner",
+		TimeoutSeconds: 60,
+	})
+	harnest.Lifecycle.SandboxProvider("research", runResearchSandbox)
+}
+
+// runResearchSandbox forwards sandbox requests to the company's HTTP isolation service.
+func runResearchSandbox(ctx *harnest.Ctx, req harnest.SandboxRequest) (harnest.SandboxResult, error) {
+	timeoutSec := req.TimeoutSeconds
+	// Fall back to the profile default when the caller did not pass a tighter timeout.
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	}
+	sessionID := req.SessionID
+	if sessionID == "" {
+		sessionID = ctx.SessionID()
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"code":            req.Code,
+		"files":           req.Files,
+		"session_id":      sessionID,
+		"timeout_seconds": timeoutSec,
+	})
+	if err != nil {
+		return harnest.SandboxResult{}, err
+	}
+
+	url := strings.TrimRight(os.Getenv("RUNNER_URL"), "/") + "/run"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return harnest.SandboxResult{}, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+os.Getenv("RUNNER_TOKEN"))
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: time.Duration(timeoutSec+5) * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return harnest.SandboxResult{}, err
+	}
+	defer resp.Body.Close()
+
+	// Treat non-2xx responses from the isolation gateway as host-level failures.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return harnest.SandboxResult{}, fmt.Errorf("runner returned HTTP %d", resp.StatusCode)
+	}
+
+	var data struct {
+		TimedOut bool                  `json:"timed_out"`
+		ExitCode int                   `json:"exit_code"`
+		Stdout   string                `json:"stdout"`
+		Stderr   string                `json:"stderr"`
+		Files    []harnest.SandboxFile `json:"files"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return harnest.SandboxResult{}, err
+	}
+	// Map timeout and exit status explicitly into canonical Harnest sandbox statuses.
+	if data.TimedOut {
+		return harnest.SandboxResult{Status: "timed_out", ExitCode: -1}, nil
+	}
+	status := "succeeded"
+	if data.ExitCode != 0 {
+		status = "failed"
+	}
+	return harnest.SandboxResult{
+		Status:   status,
+		ExitCode: data.ExitCode,
+		Stdout:   data.Stdout,
+		Stderr:   data.Stderr,
+		Files:    data.Files,
+	}, nil
+}
+```
+
+```python lifecycle/research_sandbox.py icon="python"
+"""Declare the research sandbox profile and bind a custom HTTP isolation provider."""
+
+import json
+import os
+import urllib.request
+
+from harnest.sdk import UnitContext, configure_app, lifecycle
+
+configure_app(
+    sandboxes={
+        "research": {
+            "name": "research",
+            "provider": "runner",
+            "timeoutSeconds": 60,
+        }
+    }
+)
+
+
+@lifecycle.sandbox_provider("research")
+async def run_research_sandbox(ctx: UnitContext, req: dict) -> dict:
+    """Forward sandbox execution to the company's HTTP isolation service."""
+    timeout = int(req.get("timeout_seconds") or 60)
+    payload = json.dumps(
+        {
+            "code": req["code"],
+            "files": req.get("files", []),
+            "session_id": req.get("session_id") or ctx.session_id,
+            "timeout_seconds": timeout,
+        }
+    ).encode("utf-8")
+
+    url = f"{os.environ['RUNNER_URL'].rstrip('/')}/run"
+    request = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {os.environ['RUNNER_TOKEN']}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout + 5) as response:
+        data = json.loads(response.read().decode("utf-8"))
+
+    # Map timeout and exit status explicitly into canonical Harnest sandbox statuses.
+    if data.get("timed_out"):
+        return {"status": "timed_out", "exit_code": -1, "stdout": "", "stderr": "", "files": []}
+    exit_code = int(data.get("exit_code", 1))
+    return {
+        "status": "succeeded" if exit_code == 0 else "failed",
+        "exit_code": exit_code,
+        "stdout": data.get("stdout", ""),
+        "stderr": data.get("stderr", ""),
+        "files": data.get("files", []),
+    }
+```
+
+```ts lifecycle/research_sandbox.ts icon="js"
+// Declare the research sandbox profile and bind a custom HTTP isolation provider.
+import { configureApp, lifecycle } from "@harnest/sdk";
+
+configureApp({
+  sandboxes: {
+    research: {
+      name: "research",
+      provider: "runner",
+      timeoutSeconds: 60,
+    },
+  },
+});
+
+lifecycle.sandboxProvider("research", async (ctx, req) => {
+  const timeout = req.timeout_seconds ?? 60;
+  const baseUrl = (process.env.RUNNER_URL ?? "").replace(/\/+$/, "");
+
+  // Forward the request using ctx.signal so cancellation aborts the outbound HTTP call.
+  const response = await fetch(`${baseUrl}/run`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.RUNNER_TOKEN ?? ""}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      code: req.code,
+      files: req.files ?? [],
+      session_id: req.session_id ?? ctx.sessionId,
+      timeout_seconds: timeout,
+    }),
+    signal: ctx.signal,
+  });
+
+  // Treat non-2xx responses from the isolation gateway as host-level failures.
+  if (!response.ok) {
+    throw new Error(`runner returned HTTP ${response.status}`);
+  }
+
+  const data = (await response.json()) as {
+    timed_out?: boolean;
+    exit_code?: number;
+    stdout?: string;
+    stderr?: string;
+    files?: { name: string; content_base64: string; mime_type?: string }[];
+  };
+
+  // Map timeout and exit status explicitly into canonical Harnest sandbox statuses.
+  if (data.timed_out) {
+    return { status: "timed_out", exit_code: -1, stdout: "", stderr: "", files: [] };
+  }
+  const exitCode = data.exit_code ?? 1;
+  return {
+    status: exitCode === 0 ? "succeeded" : "failed",
+    exit_code: exitCode,
+    stdout: data.stdout ?? "",
+    stderr: data.stderr ?? "",
+    files: data.files ?? [],
+  };
+});
+```
+
+</CodeGroup>
+
+List `"research"` in the agent's `Sandboxes` (Go) or `sandboxes` (Python and TypeScript) list so its tools can call it [just like Docker](/harnest/build/sandboxing). Registering a provider with the wildcard name `"*"` handles any granted profile that does not have its own exact-match provider.
+
+Always set `status` explicitly to `"succeeded"`, `"failed"`, `"timed_out"`, `"output_limit_exceeded"`, or `"cancelled"`.
+
+---
+
+## Request and response fields
+
+Harnest verifies the agent's sandbox grant before dispatching the provider callback, then passes the execution request and expects a canonical `SandboxResult`:
+
+<CodeGroup dropdown>
+
+```go Go icon="golang" expandable
+// Passed to harnest.Lifecycle.SandboxProvider(name, fn):
+type SandboxRequest struct {
+	Name           string        `json:"name"`                      // requested sandbox profile name
+	Code           string        `json:"code"`                      // source code sent by the calling tool
+	Files          []SandboxFile `json:"files,omitempty"`           // optional input files written to the sandbox workdir
+	TimeoutSeconds int           `json:"timeout_seconds,omitempty"` // optional per-run timeout override in seconds
+	SessionID      string        `json:"session_id,omitempty"`      // active conversation session ID for tenant/session isolation
+	CallID         string        `json:"call_id,omitempty"`         // unique call ID for tracing and cleanup
+}
+
+// Returned by your provider handler (return an error if the isolation backend itself fails):
+type SandboxResult struct {
+	Status   string        `json:"status"`           // "succeeded", "failed", "timed_out", "output_limit_exceeded", or "cancelled"
+	ExitCode int           `json:"exit_code"`        // process exit code (0 on success; -1 if timed out or killed)
+	Stdout   string        `json:"stdout,omitempty"` // captured standard output
+	Stderr   string        `json:"stderr,omitempty"` // captured standard error
+	Files    []SandboxFile `json:"files,omitempty"`  // output files produced in the sandbox working directory
+}
+
+type SandboxFile struct {
+	Name          string `json:"name"`                // relative filename inside the sandbox working directory
+	ContentBase64 string `json:"content_base64"`      // base64-encoded file bytes
+	MimeType      string `json:"mime_type,omitempty"` // optional MIME type (e.g. "image/png", "text/csv")
+}
+```
+
+```python Python icon="python" expandable
+# Request dict passed to @lifecycle.sandbox_provider(name):
+req = {
+    "name": "research",        # str — requested sandbox profile name
+    "code": "print(1 + 1)",    # str — source code sent by the calling tool
+    "files": [],               # list[dict] — optional input files ({name, content_base64, mime_type})
+    "timeout_seconds": 60,     # int (optional) — per-run timeout override in seconds
+    "session_id": "sess-1",    # str (optional) — active session ID for tenant/session isolation
+    "call_id": "call-1",       # str (optional) — unique call ID for tracing and cleanup
+}
+
+# Result dict returned by your handler (raise an exception if the backend itself cannot execute):
+result = {
+    "status": "succeeded",     # "succeeded", "failed", "timed_out", "output_limit_exceeded", or "cancelled"
+    "exit_code": 0,            # int | None — process exit code (0 on success)
+    "stdout": "2\n",           # str — captured standard output
+    "stderr": "",              # str — captured standard error
+    "files": [],               # list[dict] — output files ({name, content_base64, mime_type})
+}
+```
+
+```ts TypeScript icon="js" expandable
+// Passed to lifecycle.sandboxProvider(name, (ctx, req) => ...):
+export interface SandboxRunRequest {
+  name: string;             // requested sandbox profile name
+  code: string;             // source code sent by the calling tool
+  files?: SandboxFile[];    // optional input files written to the sandbox workdir
+  timeout_seconds?: number; // optional per-run timeout override in seconds
+  session_id?: string;      // active conversation session ID for tenant/session isolation
+  call_id?: string;         // unique call ID for tracing and cleanup
+}
+
+// Returned by your provider handler (throw an Error if the isolation backend itself fails):
+export interface SandboxResult {
+  status: "succeeded" | "failed" | "timed_out" | "output_limit_exceeded" | "cancelled";
+  exit_code: number | null; // process exit code (0 on success)
+  stdout: string;           // captured standard output
+  stderr: string;           // captured standard error
+  files: SandboxFile[];     // output files produced in the sandbox working directory
+}
+
+export interface SandboxFile {
+  name: string;           // relative filename inside the sandbox working directory
+  content_base64: string; // base64-encoded file bytes
+  mime_type?: string;     // optional MIME type (e.g. "image/png", "text/csv")
+}
+```
+
+</CodeGroup>
+
+Return a Go `error` or raise/throw an exception when the isolation backend itself cannot execute the request so Harnest surfaces a host error to the calling tool.
+
+---
+
+## What your provider must enforce
+
+Harnest enforces which agents can call each named profile, and routes each request to your provider. Because Harnest cannot inspect your remote execution environment, your service must:
+
+- Isolate each user and session, including any temporary files written during a run.
+- Stop code execution when `timeout_seconds` elapses or the request is cancelled.
+- Cap CPU, memory, process count, and stdout/stderr size.
+- Enforce outbound network rules outside the untrusted code (for example with firewall rules or an egress proxy), including after HTTP redirects.
+
+If your provider creates remote containers or leases that need explicit teardown on cancellation, see [Clean up in a provider](/harnest/build/sandboxing/failures#clean-up-in-a-provider).
+
+To reuse a custom provider across multiple projects, package its `Lifecycle` registration inside an [extension](/harnest/build/extensions/create).
