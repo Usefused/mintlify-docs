@@ -6,7 +6,7 @@ description: "Put your agent in your own web app, with live answers, approvals, 
 
 import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-Every Harnest agent exposes [AG-UI](https://docs.ag-ui.com) at `POST /agui` out of the box—streaming live answers, tool progress, approval prompts, and browser-executed tools directly to your web app. Connect ready-made UI kits such as [CopilotKit](https://www.copilotkit.ai) or `@ag-ui/client` without designing a custom event protocol.
+Enable [AG-UI](https://docs.ag-ui.com) in `config.yaml` (`server.agui: true`) to expose `POST /agui`—streaming live answers, tool progress, approval prompts, and browser-executed tools directly to your web app. Connect ready-made UI kits such as [CopilotKit](https://www.copilotkit.ai) or `@ag-ui/client` without designing a custom event protocol.
 
 ---
 
@@ -14,7 +14,12 @@ Every Harnest agent exposes [AG-UI](https://docs.ag-ui.com) at `POST /agui` out 
 
 Add a tool that emits custom progress events, start the server, and stream events from a Node.js client.
 
-First, add the `search_orders` tool to your agent project:
+First, turn on AG-UI in `config.yaml` and add the `search_orders` tool to your agent project:
+
+```yaml config.yaml
+server:
+  agui: true
+```
 
 <CodeGroup dropdown>
 
@@ -32,8 +37,9 @@ type SearchOrdersInput struct {
 // SearchOrders emits a progress event to AG-UI clients before returning results.
 var SearchOrders = harnest.NewTool(func(ctx *harnest.Ctx, in SearchOrdersInput) (any, error) {
 	err := ctx.EmitUI(ctx, map[string]any{
-		"name":  "app.progress",
-		"value": map[string]any{"message": "Searching orders for " + in.Customer, "percent": 50},
+		"name":    "app.progress",
+		"message": "Searching orders for " + in.Customer,
+		"percent": 50,
 	})
 	// Abort if the custom UI event could not be delivered to the host stream.
 	if err != nil {
@@ -52,7 +58,8 @@ async def search_orders(ctx: UnitContext, customer: str) -> str:
     """Emit a custom progress update before returning the customer's order count."""
     await ctx.ui.emit({
         "name": "app.progress",
-        "value": {"message": f"Searching orders for {customer}", "percent": 50},
+        "message": f"Searching orders for {customer}",
+        "percent": 50,
     })
     return "2 orders found"
 ```
@@ -69,7 +76,8 @@ export default tool({
   async run(ctx, { customer }) {
     await ctx.ui.emit({
       name: "app.progress",
-      value: { message: `Searching orders for ${customer}`, percent: 50 },
+      message: `Searching orders for ${customer}`,
+      percent: 50,
     });
     return "2 orders found";
   },
@@ -150,7 +158,7 @@ A request is called a *run*, and a conversation is a *thread*. Each run streams 
 | Event | Meaning |
 |---|---|
 | `RUN_STARTED` | The agent began |
-| `TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_RESULT` | The agent used a tool |
+| `TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_END`, `TOOL_CALL_RESULT` | The agent used a tool |
 | `TEXT_MESSAGE_CONTENT` | The next piece of the answer |
 | `CUSTOM` | Something you sent with `ctx.EmitUI` (Go) or `ctx.ui.emit` (Python and TypeScript) |
 | `STATE_SNAPSHOT`, `STATE_DELTA` | [Shared data](/harnest/runtime/ag-ui/state-and-context) changed |
@@ -163,23 +171,23 @@ A request is called a *run*, and a conversation is a *thread*. Each run streams 
 
 ## Tell the user what is happening
 
-Use `ctx.EmitUI(ctx, ...)` in Go or `ctx.ui.emit(...)` in Python and TypeScript inside a unit tool, as `search_orders` does above. Give the event a name and payload. The browser receives a `CUSTOM` event:
+Use `ctx.EmitUI(ctx, ...)` in Go or `ctx.ui.emit(...)` in Python and TypeScript inside a unit tool, as `search_orders` does above. Include a `name` key plus any fields for your frontend. Harnest sets `CUSTOM.name` from that key and delivers your emitted object as `CUSTOM.value`:
 
 ```json
-{"type": "CUSTOM", "name": "app.progress", "value": {"message": "Searching", "percent": 50}}
+{"type": "CUSTOM", "name": "app.progress", "value": {"name": "app.progress", "message": "Searching", "percent": 50}}
 ```
 
 Your app decides what to show. Harnest sends only data, never HTML or code. The model does not see these events, and they are not saved with the conversation, so do not use them for anything the agent must remember.
 
 ---
 
-## Turn it off
+## Enable or disable AG-UI
 
-If nobody uses the endpoint, remove it in `config.yaml`:
+AG-UI is disabled by default. Set `server.agui: true` in `config.yaml` to expose `POST /agui`, or omit it (or set `agui: false`) when no frontend uses the endpoint:
 
 ```yaml config.yaml
 server:
-  agui: false
+  agui: true
 ```
 
 ---

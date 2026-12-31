@@ -31,6 +31,7 @@ spec:
       suffixes: [".java"]                     # optional — source extensions triggering build (default: [".<lang>"]); ignores "." and "_" files
       sourceDir: src/main/java                # optional — activate only when this project-relative dir exists (overrides file detection)
       mode: serve                             # optional — "exec" (fresh process per call, default) or "serve" (persistent process)
+      target: process                         # optional — "process" (OS subprocess, default) or "wasm" (in-process wazero module)
       timeoutSeconds: 60                      # optional — per-call execution budget in seconds (1–3600, default: 60)
       maxConcurrency: 8                       # optional — concurrent calls in "serve" mode (1–256, default: 8)
 ```
@@ -222,7 +223,8 @@ Every `invoke` and `resume` request supplies a `ctx` object and expects exactly 
     "v": 1, "id": "r5",
     "done": { "status": "paid" },
     "effects": [
-      { "defer_task": { "task": "send_receipt", "input": { "order_id": "A1" } } }
+      { "defer_task": { "task": "send_receipt", "input": { "order_id": "A1" } } },
+      { "ui_event": { "type": "progress", "pct": 100 } }
     ]
   },
 
@@ -246,14 +248,14 @@ With [durable execution](/harnest/runtime/durable-execution) and `options.durabl
 
 ## Reverse host callbacks
 
-Before sending a terminal outcome, a worker can issue one or more `call` frames back into Harnest using a unique `seq` per outstanding call within the same request `id`. Each `reply` contains either `ok` or `error` (`kind`: `not_found`, `denied`, `unavailable`, `cancelled`, `suspend`, or `error`; plus `message`).
+Before sending a terminal outcome, a worker can issue one or more `call` frames back into Harnest using a unique `seq` per outstanding call within the same request `id`. Each `reply` contains either `ok` or `error` (`kind`: `not_found`, `denied`, `forbidden`, `unavailable`, `cancelled`, `suspend`, or `error`; plus `message`).
 
 ```jsonl title="Reverse callback exchange"
 {"v":1,"id":"r2","call":{"seq":1,"op":"tool.call","args":{"name":"lookup_order","input":{"order_id":"A1"}}}}
 {"v":1,"id":"r2","reply":{"seq":1,"ok":{"status":"paid"}}}
 ```
 
-```jsonc title="All 23 reverse host callback operations (call.op)" expandable
+```jsonc title="Reverse host callback operations (call.op)" expandable
 {
   // Tools, sandboxes, custom stores, MCP & managed resources:
   "tool.call":           { "args": { "name": "lookup_order", "input": {} }, "ok": "tool result (approvals still apply)" },
@@ -266,7 +268,7 @@ Before sending a terminal outcome, a worker can issue one or more `call` frames 
 
   // Session state, leases, subagents, journal, assets, credentials, memory & skills:
   "state.get":           { "args": {}, "ok": "public session state map (also state.set, state.update, state.delete)" },
-  "state.server_get":    { "args": { "key": "..." }, "ok": "server-private value (also state.server_set, state.server_delete, state.server_snapshot)" },
+  "state.server_get":    { "args": { "key": "..." }, "ok": { "found": true, "value": "..." } }, // also state.server_set, state.server_delete, state.server_snapshot
   "session.lease":       { "args": { "action": "snapshot | patch_state | replace_state | replace_application_data | patch_server_state | replace_server_state", "data": {} }, "ok": { "id": "...", "state": {}, "server_state": {} } },
   "subagent.call":       { "args": { "action": "start | run | resume | close", "name": "...", "handle": "...", "input": {}, "timeout_seconds": 60 }, "ok": "turn-local child handle or turn result" },
   "journal.get":         { "args": { "key": "..." }, "ok": { "found": true, "value": "..." } }, // also journal.put { key, value } -> { saved: true }
@@ -277,7 +279,7 @@ Before sending a terminal outcome, a worker can issue one or more `call` frames 
 
   // Tasks, dynamic crons, UI, live HITL, decisions, streaming & feature steps:
   "task.defer":          { "args": { "task": "send_receipt", "input": {}, "queue": "default", "delay_ms": 0 }, "ok": { "task_id": "..." } },
-  "task.create":         { "args": { "name": "...", "target": "...", "arguments": {}, "durable": false, "max_retries": 3 }, "ok": { "task_id": "...", "name": "...", "durable": false } }, // run with task.run { task_id }
+  "task.create":         { "args": { "name": "...", "target": "...", "arguments": {}, "durable": false, "max_retries": 3 }, "ok": { "task_id": "...", "name": "...", "durable": false } }, // run with task.run { task_id } -> { output }
   "cron.create":         { "args": { "name": "...", "target": "...", "schedule": "0 9 * * *", "arguments": {} }, "ok": { "id": "...", "status": "active" } },
   "ui.emit":             { "args": { "event": {} }, "ok": { "emitted": true } }, // max 64 KiB JSON object
   "approval.request":    { "args": { "message": "...", "tool_name": "...", "input": {}, "state": {} }, "ok": { "approved": true, "reason": "" } }, // or error kind: "suspend"

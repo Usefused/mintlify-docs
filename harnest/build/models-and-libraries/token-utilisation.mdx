@@ -143,7 +143,9 @@ token_policy = {
 ```
 
 ```ts TypeScript icon="js" expandable
-const tokenPolicy = {
+import type { TokenPolicy } from "@harnest/sdk";
+
+const tokenPolicy: TokenPolicy = {
   enabled: true,                       // optional — enable token policy evaluation
   observe: true,                       // optional — emit content-free token budget observations
   enforce: true,                       // optional — enforce configured caps
@@ -238,13 +240,26 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
+// messageText extracts plain text from a canonical ModelMessage's content parts.
+func messageText(m harnest.ModelMessage) string {
+	// Prefer structured content parts because the runtime populates m.Content on the wire.
+	if len(m.Content) > 0 {
+		var b strings.Builder
+		for _, part := range m.Content {
+			b.WriteString(part.Text)
+		}
+		return b.String()
+	}
+	return m.Text
+}
+
 // init registers portable token counting, observation, tool filtering, request transforms, and per-run scopes.
 func init() {
 	// Estimate prompt tokens from serialized message and tool sizes.
 	harnest.Lifecycle.TokenCounter("support", func(_ *harnest.Ctx, msgs []harnest.ModelMessage, tools []harnest.ModelToolSchema) (harnest.TokenCount, error) {
 		chars := len(tools) * 120
 		for _, m := range msgs {
-			chars += len(m.Text)
+			chars += len(messageText(m))
 		}
 		return harnest.TokenCount{Tokens: chars/4 + 1, Estimated: true}, nil
 	})
@@ -260,14 +275,16 @@ func init() {
 
 	// Keep only relevant tools on the turn to reduce schema tokens.
 	harnest.Lifecycle.ToolSelector("support", func(_ *harnest.Ctx, msgs []harnest.ModelMessage, tools []harnest.ModelToolSchema) ([]harnest.ModelToolSchema, error) {
+		// Return tools unchanged when there is no conversation message to inspect yet.
 		if len(msgs) == 0 {
 			return tools, nil
 		}
-		last := strings.ToLower(msgs[len(msgs)-1].Text)
+		last := strings.ToLower(messageText(msgs[len(msgs)-1]))
 		// Hide billing-only tools when the latest user message does not mention billing or refunds.
 		if !strings.Contains(last, "refund") && !strings.Contains(last, "invoice") {
 			filtered := make([]harnest.ModelToolSchema, 0, len(tools))
 			for _, t := range tools {
+				// Exclude billing-prefixed schemas when the turn is unrelated to billing.
 				if !strings.HasPrefix(t.Name, "billing_") {
 					filtered = append(filtered, t)
 				}
@@ -297,12 +314,22 @@ func init() {
 from harnest.sdk import UnitContext, lifecycle
 
 
+def message_text(message: dict) -> str:
+    """Extract plain text from a canonical ModelMessage's content parts or text field."""
+    content = message.get("content")
+    # Join text segments when content uses the canonical list-of-parts wire format.
+    if isinstance(content, list):
+        return "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    # Fall back to string content or top-level text when present.
+    return str(content or message.get("text") or "")
+
+
 @lifecycle.token_counter("support")
 def count_tokens(_ctx: UnitContext, req: dict) -> dict:
     """Estimate prompt tokens from message text and tool schema count."""
     messages = req.get("messages", [])
     tools = req.get("tools", [])
-    chars = len(tools) * 120 + sum(len(str(m.get("text") or m.get("content") or "")) for m in messages)
+    chars = len(tools) * 120 + sum(len(message_text(m)) for m in messages)
     return {"tokens": chars // 4 + 1, "estimated": True}
 
 
@@ -319,9 +346,10 @@ def select_tools(_ctx: UnitContext, req: dict) -> list[dict]:
     """Filter tool schemas to keep prompt token overhead low."""
     messages = req.get("messages", [])
     tools = req.get("tools", [])
+    # Keep all tools when no conversation messages exist yet.
     if not messages:
         return tools
-    last_text = str(messages[-1].get("text") or messages[-1].get("content") or "").lower()
+    last_text = message_text(messages[-1]).lower()
     # Hide billing-prefixed tools unless the latest turn mentions refunds or invoices.
     if "refund" not in last_text and "invoice" not in last_text:
         return [t for t in tools if not str(t.get("name", "")).startswith("billing_")]
@@ -344,13 +372,27 @@ def resolve_token_scope(_ctx: UnitContext, req: dict) -> dict:
 ```
 
 ```ts lifecycle/tokens.ts icon="js"
-import { lifecycle } from "@harnest/sdk";
+import { lifecycle, type ModelMessage } from "@harnest/sdk";
+
+/** Extract plain text from a canonical ModelMessage's content parts or text field. */
+function messageText(m: ModelMessage | undefined): string {
+  // Return empty text safely when no message is available.
+  if (!m) return "";
+  // Join text segments when content uses the canonical array-of-parts wire format.
+  if (Array.isArray(m.content)) {
+    return m.content
+      .map((part) => (typeof part === "object" && part !== null && "text" in part ? String(part.text ?? "") : ""))
+      .join("");
+  }
+  // Fall back to string content or a top-level text field when present.
+  return typeof m.content === "string" ? m.content : typeof m.text === "string" ? m.text : "";
+}
 
 // Estimate prompt tokens from message text and attached tool count.
 lifecycle.tokenCounter("support", (_ctx, { messages, tools }) => {
   const chars =
     tools.length * 120 +
-    messages.reduce((sum, m) => sum + String(m.content ?? "").length, 0);
+    messages.reduce((sum, m) => sum + messageText(m).length, 0);
   return { tokens: Math.floor(chars / 4) + 1, estimated: true };
 });
 
@@ -364,8 +406,9 @@ lifecycle.tokenObserver("support", (ctx, report) => {
 
 // Filter tool schemas per turn to avoid paying for unused tool descriptions.
 lifecycle.toolSelector("support", (_ctx, { messages, tools }) => {
+  // Keep all tools when no conversation messages exist yet.
   if (messages.length === 0) return tools;
-  const lastText = String(messages[messages.length - 1]?.content ?? "").toLowerCase();
+  const lastText = messageText(messages[messages.length - 1]).toLowerCase();
   // Hide billing-prefixed tools unless the latest message mentions refunds or invoices.
   if (!lastText.includes("refund") && !lastText.includes("invoice")) {
     return tools.filter((t) => !t.name.startsWith("billing_"));

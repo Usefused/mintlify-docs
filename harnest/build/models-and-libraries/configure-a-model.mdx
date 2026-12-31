@@ -237,12 +237,14 @@ Configure dedicated OpenAI-compatible gateways, private CA/mTLS certificates, or
     ```python agent.py icon="python"
     from harnest.sdk import Agent, Model
 
-    # Connect a dedicated OpenAI-compatible gateway with explicit sampling and header env refs.
+    # Clear model_env and base_url_env so default OPENAI_MODEL / OPENAI_BASE_URL env vars do not shadow this gateway.
     support_model = Model(
         "support",
         provider="openai_compatible",
         model="team/support-v2",
+        model_env="",
         base_url="https://models.example.com/v1",
+        base_url_env="",
         api_key_env="SUPPORT_MODEL_KEY",
         headers_env={"X-Tenant": "TENANT_ID"},
         max_output_tokens=2048,
@@ -259,12 +261,14 @@ Configure dedicated OpenAI-compatible gateways, private CA/mTLS certificates, or
     ```ts agent.ts icon="js"
     import { agent, model } from "@harnest/sdk";
 
-    // Connect a dedicated OpenAI-compatible gateway with explicit sampling and header env refs.
+    // Clear modelEnv and baseUrlEnv so default OPENAI_MODEL / OPENAI_BASE_URL env vars do not shadow this gateway.
     const supportModel = model({
       name: "support",
       provider: "openai_compatible",
       model: "team/support-v2",
+      modelEnv: "",
       baseUrl: "https://models.example.com/v1",
+      baseUrlEnv: "",
       apiKeyEnv: "SUPPORT_MODEL_KEY",
       headersEnv: { "X-Tenant": "TENANT_ID" },
       maxOutputTokens: 2048,
@@ -339,11 +343,17 @@ Configure dedicated OpenAI-compatible gateways, private CA/mTLS certificates, or
         ctx.log("error", "default model call failed")
 
 
+    def close_default(_ctx: UnitContext) -> None:
+        """Release any worker-local state when the runtime shuts down."""
+        return None
+
+
     lifecycle.model_lifecycle(
         "default",
         before=before_default,
         after=after_default,
         on_error=on_default_error,
+        close=close_default,
     )
     ```
 
@@ -366,12 +376,14 @@ Configure dedicated OpenAI-compatible gateways, private CA/mTLS certificates, or
       onError(ctx) {
         ctx.log("error", "default model call failed");
       },
+      /** Release any worker-local state when the runtime shuts down. */
+      close(_ctx) {},
     });
     ```
 
     </CodeGroup>
 
-    For private networks with mutual TLS, pass `TLS` (`CAFile`, `CertFile`, `KeyFile` in Go; `ca_file`, `cert_file`, `key_file` in Python; `caFile`, `certFile`, `keyFile` in TypeScript) directly on the model config.
+    For private networks with mutual TLS, configure `TLS: &harnest.ModelTLS{CAFile, CertFile, KeyFile}` on `harnest.ModelConfig` in Go, or pass top-level `ca_file`, `cert_file`, and `key_file` in Python (`caFile`, `certFile`, and `keyFile` in TypeScript) directly on `Model(...)` / `model({...})`.
   </Tab>
 </Tabs>
 
@@ -422,13 +434,35 @@ import litellm
 from harnest.sdk import Model, UnitContext, lifecycle
 
 
+def to_openai_tools(tools: list[dict]) -> list[dict] | None:
+    """Convert Harnest tool schemas into OpenAI/LiteLLM function-calling definitions."""
+    # Omit the tools parameter when no tools are attached to the turn.
+    if not tools:
+        return None
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+            },
+        }
+        for t in tools
+    ]
+
+
 @lifecycle.model_provider("litellm")
 async def call_litellm(ctx: UnitContext, req: dict) -> dict:
     """Forward model turns through LiteLLM and stream text back to the runtime."""
+    messages = list(req.get("messages") or [])
+    # Prepend agent or decision instructions because Harnest passes them outside messages.
+    if req.get("instructions"):
+        messages = [{"role": "system", "content": req["instructions"]}, *messages]
     response = await litellm.acompletion(
         model=req.get("model_id"),
-        messages=req.get("messages", []),
-        tools=req.get("tools") or None,
+        messages=messages,
+        tools=to_openai_tools(req.get("tools") or []),
     )
     msg = response.choices[0].message
     text = msg.content or ""
@@ -443,21 +477,22 @@ lifecycle.decision_model(Model("decision", provider="litellm", model_env="DECISI
 ```
 
 ```ts lifecycle/models.ts icon="js"
-import { lifecycle, model } from "@harnest/sdk";
-import { callCompanyLLM } from "../lib/company-llm";
+import { lifecycle, model, type ModelStreamRequest, type ModelStreamResult } from "@harnest/sdk";
+
+/** Replace this stub with your internal SDK, Bedrock, Vertex AI, or Azure client call. */
+async function callCompanyLLM(req: ModelStreamRequest): Promise<ModelStreamResult> {
+  const modelId = req.model_id ?? "company-default";
+  return { text: `response from company SDK for ${modelId}` };
+}
 
 // Forward model turns through an internal TypeScript LLM wrapper.
 lifecycle.modelProvider("company", async (ctx, req) => {
-  const res = await callCompanyLLM({
-    model: req.model_id,
-    messages: req.messages ?? [],
-    tools: req.tools,
-  });
+  const res = await callCompanyLLM(req);
   // Emit a text delta only when the wrapper returned assistant text.
   if (res.text) {
     await ctx.modelDelta(res.text);
   }
-  return { text: res.text, tool_calls: res.toolCalls, usage: res.usage };
+  return { text: res.text, tool_calls: res.tool_calls, usage: res.usage };
 });
 
 lifecycle.smallModel(model({ name: "small", provider: "company", modelEnv: "SMALL_MODEL" }));

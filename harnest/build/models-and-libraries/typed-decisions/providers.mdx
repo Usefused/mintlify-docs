@@ -22,7 +22,7 @@ When `DecisionModel` uses a custom `provider` name (with default `apiStyle: "cha
 }
 ```
 
-Your provider can call an internal classifier, evaluate deterministic rules, or return canned answers in tests — without needing `DECISION_BASE_URL` or `DECISION_API_KEY`:
+Your provider can call an internal classifier, evaluate deterministic rules, or return canned answers in tests — without needing `DECISION_MODEL_BASE_URL` or `DECISION_MODEL_API_KEY`:
 
 <CodeGroup dropdown>
 
@@ -36,6 +36,19 @@ import (
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
+// messageText extracts plain text from a canonical ModelMessage's content parts.
+func messageText(msg harnest.ModelMessage) string {
+	// Prefer structured content parts because the runtime populates msg.Content on the wire.
+	if len(msg.Content) > 0 {
+		var b strings.Builder
+		for _, part := range msg.Content {
+			b.WriteString(part.Text)
+		}
+		return b.String()
+	}
+	return msg.Text
+}
+
 // classifyTicket runs a fast local heuristic or calls your internal classifier service.
 func classifyTicket(promptText string) (string, float64) {
 	lower := strings.ToLower(promptText)
@@ -43,6 +56,7 @@ func classifyTicket(promptText string) (string, float64) {
 	if strings.Contains(lower, "charge") || strings.Contains(lower, "invoice") || strings.Contains(lower, "refund") {
 		return "billing", 0.94
 	}
+	// Route technical trouble tickets to support when billing terms are absent.
 	if strings.Contains(lower, "login") || strings.Contains(lower, "error") {
 		return "support", 0.88
 	}
@@ -54,7 +68,7 @@ func init() {
 	harnest.Lifecycle.ModelProvider("classifier", func(_ *harnest.Ctx, req harnest.ModelProviderRequest) (harnest.ModelStreamResult, error) {
 		var combined strings.Builder
 		for _, msg := range req.Messages {
-			combined.WriteString(msg.Text)
+			combined.WriteString(messageText(msg))
 			combined.WriteByte('\n')
 		}
 		label, confidence := classifyTicket(combined.String())
@@ -63,6 +77,7 @@ func init() {
 				{"name": "team", "answer": label, "confidence": confidence},
 			},
 		})
+		// Propagate encoding errors instead of returning an empty provider response.
 		if err != nil {
 			return harnest.ModelStreamResult{}, err
 		}
@@ -82,12 +97,23 @@ import json
 from harnest.sdk import Model, UnitContext, lifecycle
 
 
+def message_text(message: dict) -> str:
+    """Extract plain text from a canonical ModelMessage's content parts or text field."""
+    content = message.get("content")
+    # Join text segments when content uses the canonical list-of-parts wire format.
+    if isinstance(content, list):
+        return "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    # Fall back to string content or top-level text when present.
+    return str(content or message.get("text") or "")
+
+
 def classify_ticket(prompt_text: str) -> tuple[str, float]:
     """Run a local rule or call your internal classifier service."""
     lower = prompt_text.lower()
     # Route billing keywords directly before falling back to general support.
     if any(word in lower for word in ("charge", "invoice", "refund")):
         return "billing", 0.94
+    # Route technical trouble keywords to support when billing terms are absent.
     if any(word in lower for word in ("login", "error")):
         return "support", 0.88
     return "other", 0.55
@@ -97,7 +123,7 @@ def classify_ticket(prompt_text: str) -> tuple[str, float]:
 async def decision_classifier(_ctx: UnitContext, req: dict) -> dict:
     """Answer batched typed decision questions using the custom classifier."""
     messages = req.get("messages", [])
-    combined = "\n".join(str(m.get("text") or m.get("content") or "") for m in messages)
+    combined = "\n".join(message_text(m) for m in messages)
     label, confidence = classify_ticket(combined)
     payload = {
         "answers": [
@@ -111,7 +137,19 @@ lifecycle.decision_model(Model("decision", provider="classifier", model="tickets
 ```
 
 ```ts lifecycle/decision_provider.ts icon="js"
-import { lifecycle, model } from "@harnest/sdk";
+import { lifecycle, model, type ModelMessage } from "@harnest/sdk";
+
+/** Extract plain text from a canonical ModelMessage's content parts or text field. */
+function messageText(m: ModelMessage): string {
+  // Join text segments when content uses the canonical array-of-parts wire format.
+  if (Array.isArray(m.content)) {
+    return m.content
+      .map((part) => (typeof part === "object" && part !== null && "text" in part ? String(part.text ?? "") : ""))
+      .join("");
+  }
+  // Fall back to string content or a top-level text field when present.
+  return typeof m.content === "string" ? m.content : typeof m.text === "string" ? m.text : "";
+}
 
 /** Run a local rule or call your internal classifier service. */
 function classifyTicket(promptText: string): { label: string; confidence: number } {
@@ -120,6 +158,7 @@ function classifyTicket(promptText: string): { label: string; confidence: number
   if (lower.includes("charge") || lower.includes("invoice") || lower.includes("refund")) {
     return { label: "billing", confidence: 0.94 };
   }
+  // Route technical trouble keywords to support when billing terms are absent.
   if (lower.includes("login") || lower.includes("error")) {
     return { label: "support", confidence: 0.88 };
   }
@@ -128,7 +167,7 @@ function classifyTicket(promptText: string): { label: string; confidence: number
 
 // Register a custom modelProvider and bind DecisionModel to it.
 lifecycle.modelProvider("classifier", async (_ctx, req) => {
-  const combined = (req.messages ?? []).map((m) => String(m.content ?? "")).join("\n");
+  const combined = (req.messages ?? []).map(messageText).join("\n");
   const { label, confidence } = classifyTicket(combined);
   return {
     text: JSON.stringify({
@@ -149,7 +188,7 @@ lifecycle.decisionModel(
 </CodeGroup>
 
 <Note>
-  Leave `apiStyle` omitted (defaults to `"chat_completions"`) when routing `DecisionModel` through a custom `modelProvider`. Setting `apiStyle: "jev"` bypasses `modelProvider` and calls a JEV HTTP endpoint directly.
+  Leave `apiStyle` omitted (defaults to `"chat_completions"`) when routing `DecisionModel` through a custom `modelProvider`. Setting `apiStyle: "jev"` bypasses `modelProvider` and calls a JEV HTTP endpoint directly. If your project was scaffolded with `harnest init`, replace or remove the default `DecisionModel` registration in `lifecycle/models.*` so `DecisionModel` is registered only once.
 </Note>
 
 ---
@@ -212,7 +251,7 @@ Harnest validates every answer returned by your provider before passing it back 
 - **Type and option checks:** A `predicate` must be a boolean, a `choice` must match one of the declared options, and a `score` must fall inside `[min_score, max_score]`. Invalid or missing answers return an error instead of letting malformed data through.
 - **Gate on confidence:** Combine `ThresholdPolicy` on `confidence` with `ChoicePolicy` fallback labels so uncertain classifications always route to human review.
 - **Safe failure path:** Handle errors returned by `Decide` / `decide` explicitly (for example, returning `"person"` or `approved: false`). A provider error or timeout must never silently approve an action.
-- **Tracing:** Every decision evaluation emits a `harnest.decision.evaluate` span in [telemetry](/harnest/runtime/telemetry) with timing and metadata, without recording sensitive input payloads.
+- **Tracing:** Registered named decision evaluations (templates declared under `runtime.decisions` or registered in the Go decisions registry) emit a `harnest.decision.evaluate` span in [telemetry](/harnest/runtime/telemetry) with decision name, kind, provider, and timing metadata, without recording sensitive input payloads.
 
 ---
 

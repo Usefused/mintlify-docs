@@ -4,14 +4,21 @@ sidebarTitle: "Let others call your agent"
 description: "Describe your agent in an Agent Card, test it, protect it, and keep track of long jobs."
 ---
 
-Every Harnest project includes an `agent-card.yaml` describing the agent. Add a `supportedInterfaces` address to start serving A2A requests at that path with zero extra server code.
+Every Harnest project includes an `agent-card.yaml` describing the agent. Enable `server.a2a: true` in `config.yaml` and declare `supportedInterfaces` in `agent-card.yaml` to start serving A2A requests with zero extra server code.
 
 ---
 
 ## Open the agent
 
 <Steps>
-  <Step title="Add an address to the card">
+  <Step title="Enable A2A and add an address to the card">
+    <CodeGroup>
+
+    ```yaml config.yaml
+    server:
+      a2a: true
+    ```
+
     ```yaml agent-card.yaml
     name: Inventory agent
     description: Answers questions about stock.
@@ -34,6 +41,8 @@ Every Harnest project includes an `agent-card.yaml` describing the agent. Add a 
         tags: [stock]
     ```
 
+    </CodeGroup>
+
     `url` is the public address. Harnest takes the path from it, here `/a2a`, and answers there, also on your own machine.
 
     `skills` tells other agents what to ask for. These are descriptions for the caller and have nothing to do with the `skills/` folder.
@@ -50,7 +59,7 @@ Every Harnest project includes an `agent-card.yaml` describing the agent. Add a 
     ```bash Request
     curl -sS -X POST http://127.0.0.1:1907/a2a/message:send \
       -H 'A2A-Version: 1.0' \
-      -H 'Content-Type: application/a2a+json' \
+      -H 'Content-Type: application/json' \
       --data '{
         "message": {
           "messageId": "demo-1",
@@ -62,18 +71,27 @@ Every Harnest project includes an `agent-card.yaml` describing the agent. Add a 
 
     ```json Response
     {
-      "message": {
-        "messageId": "e7a8ba73-c6d4-454f-90fa-df758586945d",
-        "contextId": "0a0712e9-07be-468e-9438-ff61e7a05b89",
-        "role": "ROLE_AGENT",
-        "parts": [{"text": "There are 7 left.", "mediaType": "text/plain"}]
-      }
+      "id": "task_d9a2e3036bc3ffda",
+      "contextId": "task_d9a2e3036bc3ffda",
+      "status": {
+        "state": "completed",
+        "message": {
+          "role": "ROLE_AGENT",
+          "parts": [{"text": "There are 7 left.", "mediaType": "text/plain"}]
+        }
+      },
+      "artifacts": [
+        {
+          "artifactId": "art_task_d9a2e3036bc3ffda",
+          "parts": [{"text": "There are 7 left.", "mediaType": "text/plain"}]
+        }
+      ]
     }
     ```
 
     </CodeGroup>
 
-    To continue the conversation, send the `contextId` back inside `message`. It is the Harnest session ID.
+    To continue the conversation, send the `contextId` back inside `message` (or at the top level of the request). It is the Harnest session ID.
   </Step>
 </Steps>
 
@@ -93,14 +111,14 @@ A caller sees only its own work. If it asks about someone else's, the answer is 
 
 ## When the work takes longer
 
-A short question gets a message back, as above. In other cases the caller gets a *task*: an ID with a state, which it can ask about later.
+Every call returns a *task*: an ID with a `status.state` and `artifacts`, which callers can look up later:
 
 | The caller | Gets |
 |---|---|
-| Asks and waits, and the agent finishes | A message |
-| Asks for streaming, with `/message:stream` | A task, followed by updates |
-| Asks not to wait, with `returnImmediately` | A task |
-| Asks for something that needs approval or input | A task in the state "input required" |
+| Asks and waits, and the agent finishes | A task in the `completed` state |
+| Asks for streaming, with `/message:stream` | Incremental artifact/status SSE frames followed by the final task |
+| Asks not to wait, with `configuration.returnImmediately: true` | A task in the `submitted` state while execution finishes in the background |
+| Asks for something that needs approval or input | A task in the `input-required` state |
 
 Harnest handles the rest of the protocol for tasks: looking one up, listing, cancelling, and following. Cancelling stops the agent but does not undo what its tools have done.
 

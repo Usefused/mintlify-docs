@@ -4,7 +4,7 @@ sidebarTitle: "Per-session plugins"
 description: "Send a plugin archive with the request that starts a session."
 ---
 
-Attach an [Agent Plugin](/harnest/build/agent-plugins) when starting a conversation so a desktop app or multi-tenant user can bring session-specific skills and MCP servers without rebuilding the agent. Only that session receives the uploaded plugin.
+Attach an [Agent Plugin](/harnest/build/agent-plugins) archive or plugin reference when creating a session with `POST /sessions` so that conversation gains the plugin's skills and remote HTTP/SSE MCP tools without modifying the agent for any other user or session. Only that session receives the attached plugin's skills and tools.
 
 ---
 
@@ -140,17 +140,17 @@ Use the returned `id` for the [messages that follow](/harnest/runtime/serving/ne
 - An object with `name` (or `id`) and a base64-encoded ZIP archive under `contentBase64` (or the aliases `zip`, `archive`, or `data`).
 - A plain string naming an already-known plugin reference without an inline archive.
 
-When you upload an archive, Harnest base64-decodes it, validates that it is a well-formed ZIP file, rejects any entry containing absolute paths or `..` traversal segments with `HTTP 400`, and echoes only the plugin name and validated file list in `session.metadata.plugins` (never the raw archive bytes).
+When you upload an archive, Harnest base64-decodes it, validates that it is a well-formed ZIP file, rejects symlinks, oversized archives, absolute paths, `..` traversal segments, invalid `plugin.json`, and `stdio` MCP servers with `HTTP 400`, echoes only the plugin name and validated file list in `session.metadata.plugins` (never the raw archive bytes), and attaches any `skills/<name>/SKILL.md` bundles and remote `streamable-http` / `sse` MCP servers from `mcp.json` to subsequent turns on that session.
 
 ---
 
 ## Behavior and limits
 
-- **In-memory storage:** Uploaded per-session plugin archives are kept in server memory until the session is deleted or the server restarts. They are not persisted across server restarts.
+- **In-memory storage:** Uploaded per-session plugin archives and their connected remote MCP clients live in server memory until the session is deleted (`DELETE /sessions/{id}`) or the server shuts down. They are not persisted across server restarts.
 - **Immutable per session:** You cannot add, replace, or remove plugins on an existing session. Start a new session to change them.
-- **Root agent required:** The project must have a root agent defined with `config.yaml`, Go `harnest.NewAgent`, Python `Agent`, or TypeScript `agent()`. Graphs keep the tools they were built with.
-- **No `stdio` MCP servers:** Per-session plugins cannot launch `stdio` subprocesses on your server. Use `streamable-http` or `sse` in `mcp.json`.
-- **Request size limit:** The server's [request body limit](/harnest/reference/server-configuration) (`maxRequestBytes`, `1 MiB` by default) applies to the full `POST /sessions` JSON body. Base64 encoding increases the archive size by roughly one-third.
+- **No `stdio` MCP servers:** Per-session plugins cannot launch `stdio` subprocesses on your server. Uploading a plugin whose `mcp.json` declares a `stdio` server fails with `HTTP 400`; use `streamable-http` or `sse` instead.
+- **Strict session isolation:** Skills and remote MCP tools from an uploaded plugin are visible only to turns executing on that session and never override statically declared agent tools with the same name.
+- **Request size limit:** The server's [request body limit](/harnest/reference/server-configuration) (`maxRequestBytes`, `1 MiB` by default) applies to the full `POST /sessions` JSON body, and uncompressed archive contents are capped at 10 MiB and 256 files. Base64 encoding increases the archive size by roughly one-third.
 
 <Warning>
   Harnest does not fetch plugin archives from remote URLs. If your application lets users supply a URL, download and size-check the archive in your own backend before sending it to `POST /sessions`.

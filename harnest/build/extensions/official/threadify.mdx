@@ -29,17 +29,7 @@ export THREADIFY_ENGINE_URL=https://threadify.example.com
 export THREADIFY_API_KEY=your-key
 ```
 
-<Accordion title="Optional environment variables">
-
-| Optional variable | Default | Purpose |
-|---|---|---|
-| `THREADIFY_SERVICE_NAME` | Root agent's name | Participant name shown to other services |
-| `THREADIFY_SUBSCRIPTION_API_KEY` | `THREADIFY_API_KEY` | Separate key used for event subscriptions |
-| `THREADIFY_MAX_IN_FLIGHT` | `10` | Maximum concurrent messages awaiting a response |
-| `THREADIFY_CONNECT_TIMEOUT` | `10` | Connection timeout in seconds |
-| `THREADIFY_DEBUG` | `false` | Enables verbose Threadify SDK logging |
-
-</Accordion>
+The hooks below read `THREADIFY_ENGINE_URL` and `THREADIFY_API_KEY` from the environment and skip export cleanly when `THREADIFY_ENGINE_URL` is unset. When packaging the hooks inside a reusable extension instead of an agent's `lifecycle/` folder, register Go hooks via `ContributeLifecycle` in `extensions/threadify/extension.go` and place Python or TypeScript hook files under `extensions/threadify/lifecycle/`.
 
 ---
 
@@ -182,7 +172,7 @@ def _emit_threadify_step(thread_id: str, step: str, outcome: str) -> None:
 @lifecycle.session_created
 def on_session_created(ctx, request):
     """Record a new business thread when a customer session starts."""
-    _emit_threadify_step(request["session_id"], "session_created", "ok")
+    _emit_threadify_step(str(request.get("session_id") or ""), "session_created", "ok")
     return {}
 
 
@@ -190,8 +180,9 @@ def on_session_created(ctx, request):
 def on_tool_completed(ctx, request):
     """Forward outcomes only for explicitly allowlisted business tools."""
     tool_name = (request.get("payload") or {}).get("tool", "")
+    # Forward outcomes only for explicitly allowlisted business tools.
     if tool_name in ALLOWLISTED_TOOLS:
-        _emit_threadify_step(request["session_id"], tool_name, "succeeded")
+        _emit_threadify_step(str(request.get("session_id") or ""), tool_name, "succeeded")
     return {}
 
 
@@ -199,8 +190,9 @@ def on_tool_completed(ctx, request):
 def on_tool_failed(ctx, request):
     """Record failures for allowlisted business tools without sending arguments."""
     tool_name = (request.get("payload") or {}).get("tool", "")
+    # Skip unlisted tools so internal errors never leak to business threads.
     if tool_name in ALLOWLISTED_TOOLS:
-        _emit_threadify_step(request["session_id"], tool_name, "failed")
+        _emit_threadify_step(str(request.get("session_id") or ""), tool_name, "failed")
     return {}
 ```
 
@@ -274,7 +266,7 @@ lifecycle.onToolError({
 
 </CodeGroup>
 
-Use `wait_for` only for short waits measured in seconds. For approvals or external steps that can take hours, use [durable execution](/harnest/runtime/durable-execution).
+Run short synchronous contract checks directly inside a tool or hook. For approvals or external steps that can take hours, use [durable execution](/harnest/runtime/durable-execution).
 
 ---
 

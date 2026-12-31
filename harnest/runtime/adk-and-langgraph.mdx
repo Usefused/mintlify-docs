@@ -32,9 +32,17 @@ Supply the environment settings that the original agent requires. Its Python too
 Pass your existing ADK `App`, `Runner`, or agent to `govern()`. The root must be an `LlmAgent`. The root receives the Pack's instructions and tools, while rules and hooks also apply to its child agents.
 
 ```python app.py
+from google.adk.agents import LlmAgent
+from google.adk.apps import App
 from harnest.sdk import govern
 
-app = govern(app, pack="acme")
+# Build or import your existing ADK App (the root agent must be an LlmAgent).
+root_agent = LlmAgent(
+    name="sales_agent",
+    model="gemini-2.5-flash",
+    instruction="Help customers with sales inquiries.",
+)
+app = govern(App(name="sales", root_agent=root_agent), pack="acme")
 ```
 
 Continue using the returned app with your runner. Passing an existing `App` or `Runner` attaches the Pack to that object. Passing a bare agent returns an `App`.
@@ -48,21 +56,52 @@ Pass your existing compiled graph to `govern()`, or pass the builder and compile
 <Tabs>
   <Tab title="Compiled graph">
     ```python app.py
+    from langchain_core.tools import tool
+    from langchain_openai import ChatOpenAI
+    from langgraph.prebuilt import create_react_agent
     from harnest.sdk import govern
 
+
+    @tool
+    def lookup_price(item: str) -> str:
+        """Look up the catalog price for a product item."""
+        return f"Price for {item}: $19"
+
+
+    # Build or import your existing compiled graph with at least one tool so it contains a ToolNode.
+    compiled_graph = create_react_agent(ChatOpenAI(model="gpt-4o"), [lookup_price])
     graph = govern(compiled_graph, pack="acme")
     ```
   </Tab>
   <Tab title="Graph builder">
     ```python app.py
+    from langchain_openai import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode, tools_condition
     from harnest.sdk import govern
 
-    graph = govern(builder, pack="acme").compile(checkpointer=checkpointer)
+    model = ChatOpenAI(model="gpt-4o")
+
+
+    def call_model(state: MessagesState) -> dict[str, list]:
+        """Invoke the chat model on the current conversation state."""
+        return {"messages": [model.invoke(state["messages"])]}
+
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("agent", call_model)
+    builder.add_node("tools", ToolNode([]))
+    builder.add_edge(START, "agent")
+    builder.add_conditional_edges("agent", tools_condition)
+    builder.add_edge("tools", "agent")
+
+    graph = govern(builder, pack="acme").compile(checkpointer=InMemorySaver())
     ```
   </Tab>
 </Tabs>
 
-A graph receiving Pack tools needs a `ToolNode`. Use `ToolNode([])` when it has no tools of its own. The Pack contributes instructions and tools to the agent's model calls. The adapter checks LangChain chat model and tool calls inside the governed run, including calls made inside nodes.
+A graph receiving Pack tools needs a `ToolNode`. In a custom `StateGraph`, pass `ToolNode([])` when the app has no tools of its own (`create_react_agent` omits the tool node when given an empty tool list, so pass at least one app tool there or use the `StateGraph` builder). The Pack contributes instructions and tools to the agent's model calls. The adapter checks LangChain chat model and tool calls inside the governed run, including calls made inside nodes.
 
 ---
 
@@ -79,11 +118,23 @@ A graph receiving Pack tools needs a `ToolNode`. Use `ToolNode([])` when it has 
 To attach a Pack and run a turn in one step, pass your original app or graph to `Runtime`. It provides the same async `run()` method for either framework.
 
 ```python app.py
+import asyncio
+from typing import Any
+
 from harnest.sdk import Runtime
 
-async with Runtime(app_or_graph, pack="acme") as runtime:
-    result = await runtime.run("Check order 42", session_id="orders", user_id="ada")
-    print(result.text)
+
+async def run_turn(app_or_graph: Any) -> None:
+    """Attach the Pack to an existing ADK app or LangGraph graph and run one turn."""
+    # Enter Runtime as an async context manager so the company CLI sidecar closes cleanly.
+    async with Runtime(app_or_graph, pack="acme") as runtime:
+        result = await runtime.run("Check order 42", session_id="orders", user_id="ada")
+        print(result.text)
+
+
+def run_sync(app_or_graph: Any) -> None:
+    """Run one governed turn from synchronous application code."""
+    asyncio.run(run_turn(app_or_graph))
 ```
 
 ---

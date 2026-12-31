@@ -19,6 +19,7 @@ Install the SDK for your app's language (Python and Node ship offline inside the
 ```bash Go icon="golang"
 go get github.com/usefused/harnest/sdk/go harnest.dev/harnest/embedded
 export OPENAI_API_KEY=your-key
+export OPENAI_MODEL=gpt-5-mini
 ```
 
 ```bash Python icon="python"
@@ -99,12 +100,16 @@ func main() {
 	// Resume when a tool pauses for approval.
 	if res.Status == "suspend" && res.Suspend != nil {
 		approved := true
-		done, _ := rt.Resume(ctx, embedded.ResumeRequest{
+		done, err := rt.Resume(ctx, embedded.ResumeRequest{
 			SessionID:      "sess-1",
 			UserID:         "u-1",
 			ContinuationID: res.Suspend.ContinuationID,
 			Approved:       &approved,
 		}, nil)
+		// Abort if resuming the approved tool call fails.
+		if err != nil {
+			log.Fatal(err)
+		}
 		fmt.Println(done.Status, done.OutputText)
 	}
 }
@@ -127,7 +132,9 @@ def refund_order(order_id: str) -> dict:
 @lifecycle.before_model
 def log_model_call(ctx, req):
     """Log each outgoing model call before inference starts."""
-    ctx.log("info", f"Model call: {req.get('model', 'default')}")
+    # Read model details from the nested hook payload so the log shows the resolved model name.
+    payload = req.get("payload") or {}
+    ctx.log("info", f"Model call: {payload.get('model', 'default')}")
     return {}
 
 
@@ -173,7 +180,9 @@ const refundOrder = tool({
 
 // Optional lifecycle hook running around every model call.
 lifecycle.beforeModel(async (ctx, req) => {
-  ctx.log("info", `Model call: ${String(req.model ?? "default")}`);
+  // Read model details from the nested hook payload so the log shows the resolved model name.
+  const payload = (req.payload ?? {}) as { model?: string };
+  ctx.log("info", `Model call: ${payload.model ?? "default"}`);
   return {};
 });
 
@@ -217,6 +226,13 @@ To run a pre-compiled agent directory (including one built from a company [Pack]
 
 ```go Go icon="golang"
 rt, err := embedded.StartBundle(ctx, "./dist/support-agent", embedded.Options{Name: "support"})
+// Abort if the compiled bundle fails to start.
+if err != nil {
+	log.Fatal(err)
+}
+defer rt.Close()
+
+res, err := rt.Run(ctx, embedded.RunRequest{SessionID: "sess-1", UserID: "u-1", Input: "Hello"}, nil)
 ```
 
 ```python Python icon="python"
@@ -227,6 +243,12 @@ async with Runtime.from_bundle("./dist/support-agent") as rt:
 ```ts TypeScript icon="js"
 const rt = Runtime.fromBundle("./dist/support-agent");
 await rt.start();
+try {
+  const res = await rt.run("Hello", { sessionId: "sess-1" });
+  console.log(res.status, res.text);
+} finally {
+  await rt.close();
+}
 ```
 
 </CodeGroup>
@@ -237,7 +259,7 @@ await rt.start();
 
 - **Keep secrets in the environment:** `model(...)` / `Model(...)` stores environment variable names (`apiKeyEnv`, `baseUrlEnv`, `modelEnv`), never raw keys.
 - **Clean shutdown:** Always close `Runtime` (`defer rt.Close()`, `async with Runtime(...)`, or `rt.close()`) when your server exits.
-- **Custom binary or HTTP mounting:** In Python and Node, pass `{ binary, cwd, env }` to `Runtime` if you need to override the `harnest` binary path or environment. In Go, mount `rt.Handler()` on your existing `http.ServeMux` to expose the HTTP/SSE endpoints in memory with no extra port.
+- **Custom binary or HTTP mounting:** Override the `harnest` binary path, working directory, or environment using keyword arguments in Python (`Runtime(root, binary=..., cwd=..., env=...)`) or an options object in Node/TypeScript (`Runtime.start(support, { binary, cwd, env })`). In Go, mount `rt.Handler()` on your existing `http.ServeMux` to expose the HTTP/SSE endpoints in memory with no extra port.
 
 ---
 

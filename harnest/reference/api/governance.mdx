@@ -72,8 +72,11 @@ adk_app  = harnest.adk.govern(target, pack="acme", approval_handler=None)      #
 lg_app   = harnest.langgraph.govern(target, pack="acme", approval_handler=None)# wraps compiled graph or StateGraph builder (applied at compile)
 
 # Unified Runtime wrapper & tool-level helper:
-rt = Runtime(target, pack="acme", approval_handler=None)                       # shared async run(); exposes rt.governed and rt.core (GovernanceCore)
-text = await run_governed(ctx, factory, prompt, pack="acme", approval_handler=None) # runs one governed turn from a Python tool/task, forwarding session & user
+rt = Runtime(target, pack="acme", approval_handler=None) # shared async run(); exposes rt.governed and rt.core (GovernanceCore)
+
+async def call_governed_app(ctx, factory, prompt):
+    """Run one governed turn from a Python tool or task, forwarding session and user identity."""
+    return await run_governed(ctx, factory, prompt, pack="acme", approval_handler=None)
 
 # Approval callbacks & errors:
 # ApprovalHandler: (request: ApprovalRequest) -> bool | Awaitable[bool]
@@ -100,20 +103,24 @@ core = GovernanceCore(
 )
 
 # Read-only Pack metadata properties:
-# core.pack_name, core.instructions, core.tools, core.holds_answers
+# core.pack_name, core.instructions, core.tools, core.holds_answers, core.framework, core.agent_name
 
-# All 11 lifecycle & governance methods:
-collisions = core.check_names(names)                                                                      # report colliding tool names
-reply      = await core.before_invoke(input, turn)                                                        # policy reply (may supply replacement input or direct output)
-model_chg  = await core.before_model(turn, provider="", model="", tools=None, messages=None)              # model-call overrides or short-circuit result
-answer     = await core.after_model(turn, provider="", model="", input_tokens=0, output_tokens=0, tool_calls=0, text="") # report usage; optional replacement answer
-skipped    = await core.before_tool(tool, args, turn=None, call_id="")                                    # mutates args in place; None proceeds, else skips tool with result
-changed, res = await core.after_tool(tool, args, result, turn=None, call_id="")                           # returns (changed, result_to_use)
-tool_out   = await core.call_pack_tool(name, args=None, turn=None, call_id="")                            # execute a Pack tool (wrap with before_tool/after_tool)
-await core.tool_failed(tool, error, turn, call_id="")                                                     # report a tool failure to Pack hooks
-final_text = await core.after_invoke(text, turn)                                                          # final answer after Pack processing
-await core.end_run(turn, error=None)                                                                      # release per-run token tracking & report optional error
-await core.close()                                                                                        # stop company CLI asynchronously (or core.close_now() synchronously)
+async def run_custom_governed_turn(names: list[str], user_input: str, tool: str, args: dict):
+    """Exercise all 11 GovernanceCore lifecycle methods for one custom-framework turn."""
+    # Raises ValueError if any app tool name collides with a Pack tool:
+    core.check_names(names)
+    turn = Turn(session_id="sess-1", user_id="user-1")
+    reply        = await core.before_invoke(user_input, turn)                                                 # policy reply (may supply replacement input or direct output)
+    model_chg    = await core.before_model(turn, provider="", model="", tools=None, messages=None)            # model-call overrides or short-circuit result
+    answer       = await core.after_model(turn, provider="", model="", input_tokens=0, output_tokens=0, tool_calls=0, text="") # report usage; optional replacement answer
+    skipped      = await core.before_tool(tool, args, turn=turn, call_id="")                                  # mutates args in place; None proceeds, else skips tool with result
+    tool_out     = await core.call_pack_tool(tool, args=args, turn=turn, call_id="")                          # execute a Pack tool (wrap with before_tool/after_tool)
+    changed, res = await core.after_tool(tool, args, tool_out, turn=turn, call_id="")                         # returns (changed, result_to_use)
+    await core.tool_failed(tool, RuntimeError("failed"), turn, call_id="")                                    # report a tool failure to Pack hooks
+    final_text   = await core.after_invoke("done", turn)                                                      # final answer after Pack processing
+    await core.end_run(turn, error=None)                                                                      # release per-run token tracking & report optional error
+    await core.close()                                                                                        # stop company CLI asynchronously (or core.close_now() synchronously)
+    return reply, model_chg, answer, skipped, changed, res, final_text
 ```
 
 ---
@@ -126,7 +133,7 @@ Only needed if you are building a custom framework adapter (outside ADK, LangGra
 
 Every `policy.*` request also accepts `framework`, `agent_name`, `run_id`, `session_id`, `call_id`, and `principal`, and returns `decision` (`"allow"`, `"deny"`, or `"require_approval"`) alongside optional overrides (`reason`, `on_deny`, `approval_prompt`, `input`, `output`, `model_override`, `hide_tools`, `allowed_tools`, `system_directives`).
 
-```jsonc title="SidecarProtocol v1 — all 11 operations (request params & results)" expandable
+```jsonc title="SidecarProtocol v1 — all 13 control, policy & pack operations (request params & results)" expandable
 {
   // Handshake, health & shutdown:
   "sidecar.hello":         { "params": {}, "result": { "version": 1, "cli_version": "...", "pack": { "name": "...", "version": "...", "command": "...", "instructions": "...", "tools": [], "holds_answers": false } } },
@@ -140,7 +147,7 @@ Every `policy.*` request also accepts `framework`, `agent_name`, `run_id`, `sess
   "policy.after_model":    { "params": { "provider": "...", "model": "...", "text": "...", "input_tokens": 0, "output_tokens": 0, "tool_calls": 0 }, "result": { "decision": "allow", "output": "..." } },
 
   // Tool policy & error hooks:
-  "policy.before_tool":    { "params": { "tool": "...", "args": {} }, "result": { "decision": "allow | deny | require_approval", "args": {}, "output": {}, "approval_prompt": "...", "on_deny": "tell_model | end_run" } },
+  "policy.before_tool":    { "params": { "tool": "...", "args": {} }, "result": { "decision": "allow | deny | require_approval", "input": {}, "output": {}, "approval_prompt": "...", "on_deny": "tell_model | end_run" } },
   "policy.after_tool":     { "params": { "tool": "...", "args": {}, "result": {} }, "result": { "decision": "allow", "output": {} } },
   "policy.on_tool_error":  { "params": { "tool": "...", "error": "..." }, "result": { "decision": "allow" } },
   "policy.on_error":       { "params": { "error": "..." }, "result": { "decision": "allow" } },

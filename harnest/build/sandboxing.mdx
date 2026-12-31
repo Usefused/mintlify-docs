@@ -124,7 +124,7 @@ Harnest includes a built-in Docker sandbox executor, so you do not need to insta
 
     </CodeGroup>
 
-    In Go folder projects without `agent.go`, files under root `sandbox/*.go` attach to the root agent automatically. In Python, TypeScript, and multi-agent apps, list the sandbox names explicitly on each agent.
+    In Go folder projects, files under root `sandbox/*.go` attach to the root agent automatically (listing them in `agent.go` keeps grants explicit in multi-agent apps). In Python and TypeScript, list the sandbox names explicitly on each agent.
   </Step>
   <Step title="Call the sandbox from a tool">
     Build the Python snippet inside your tool, serialize user values as JSON text rather than interpolating raw code, and inspect `status` before parsing `stdout`.
@@ -202,7 +202,11 @@ Harnest includes a built-in Docker sandbox executor, so you do not need to insta
         # Check status rather than stderr because programs can emit warnings and still succeed.
         if result.get("status") != "succeeded":
             return {"error": "The calculation failed. Try a smaller input."}
-        return {"total": int(result["stdout"].strip())}
+        stdout = (result.get("stdout") or "").strip()
+        # Guard against empty output because omitted empty wire fields return None.
+        if not stdout:
+            return {"error": "The sandbox returned an unexpected output."}
+        return {"total": int(stdout)}
     ```
 
     ```ts tools/total_values.ts icon="js"
@@ -230,7 +234,12 @@ Harnest includes a built-in Docker sandbox executor, so you do not need to insta
           if (result.status !== "succeeded") {
             return { error: "The calculation failed. Try a smaller input." };
           }
-          return { total: Number.parseInt(result.stdout.trim(), 10) };
+          const total = Number.parseInt((result.stdout ?? "").trim(), 10);
+          // Guard against empty or non-numeric output because empty wire fields can be omitted.
+          if (Number.isNaN(total)) {
+            return { error: "The sandbox returned an unexpected output." };
+          }
+          return { total };
         } catch (err) {
           // Return a safe message when Docker or the sandbox host is unavailable.
           if (err instanceof HostError) {
@@ -297,9 +306,9 @@ result = {
 export interface SandboxResult {
   status: "succeeded" | "failed" | "timed_out" | "output_limit_exceeded" | "cancelled";
   exit_code: number | null; // process exit code (0 on success)
-  stdout: string;           // captured standard output
-  stderr: string;           // captured standard error
-  files: SandboxFile[];     // files created in the sandbox working directory
+  stdout: string;           // captured standard output (may be omitted when empty)
+  stderr: string;           // captured standard error (may be omitted when empty)
+  files: SandboxFile[];     // files created in the sandbox working directory (may be omitted when empty)
 }
 
 export interface SandboxFile {

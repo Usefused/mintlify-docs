@@ -73,7 +73,7 @@ from harnest.sdk import UnitContext, task
     timeout_seconds=60,                   # optional — execution deadline per attempt
     durable=True,                         # optional — journal successful result for replay
 )
-async def send_receipt(_ctx: UnitContext, order_id: str) -> dict:
+async def send_receipt(ctx: UnitContext, order_id: str) -> dict:
     """Deliver a receipt email for an order."""
     return {"sent": order_id}
 ```
@@ -120,32 +120,55 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/usefused/harnest/sdk/go/harnest"
 )
 
-// init configures an AES-GCM durability codec from HARNEST_CODEC_KEY on the default registry.
-func init() {
-	key, err := base64.StdEncoding.DecodeString(os.Getenv("HARNEST_CODEC_KEY"))
-	// Fail fast at startup if the encryption key is missing or malformed.
-	if err != nil {
-		panic("harnest: invalid HARNEST_CODEC_KEY: " + err.Error())
-	}
-	block, err := aes.NewCipher(key)
-	// Reject invalid AES key sizes before registering the codec.
-	if err != nil {
-		panic("harnest: create AES cipher: " + err.Error())
-	}
-	aead, err := cipher.NewGCM(block)
-	// Abort startup if GCM mode initialization fails.
-	if err != nil {
-		panic("harnest: create AES-GCM: " + err.Error())
-	}
+var (
+	codecOnce sync.Once
+	codecAEAD cipher.AEAD
+	codecErr  error
+)
 
+// loadAEAD lazily initializes AES-GCM from HARNEST_CODEC_KEY so offline compilation does not require runtime secrets.
+func loadAEAD() (cipher.AEAD, error) {
+	codecOnce.Do(func() {
+		raw := os.Getenv("HARNEST_CODEC_KEY")
+		// Require an explicit encryption key before reading or writing durable payloads.
+		if raw == "" {
+			codecErr = errors.New("harnest: HARNEST_CODEC_KEY is not set")
+			return
+		}
+		key, err := base64.StdEncoding.DecodeString(raw)
+		// Reject malformed base64 key material before initializing the cipher.
+		if err != nil {
+			codecErr = fmt.Errorf("harnest: invalid HARNEST_CODEC_KEY: %w", err)
+			return
+		}
+		block, err := aes.NewCipher(key)
+		// Reject unsupported AES key lengths (must be 16, 24, or 32 bytes).
+		if err != nil {
+			codecErr = fmt.Errorf("harnest: create AES cipher: %w", err)
+			return
+		}
+		codecAEAD, codecErr = cipher.NewGCM(block)
+	})
+	return codecAEAD, codecErr
+}
+
+// init registers an AES-GCM durability codec on the default registry.
+func init() {
 	harnest.Lifecycle.DurabilityCodec(harnest.DurabilityCodecHooks{
 		Encode: func(_ *harnest.Ctx, v any) ([]byte, error) {
+			aead, err := loadAEAD()
+			// Surface missing or invalid key errors before serializing payloads.
+			if err != nil {
+				return nil, err
+			}
 			plain, err := json.Marshal(v)
 			// Return marshaling failures before encrypting.
 			if err != nil {
@@ -159,6 +182,11 @@ func init() {
 			return aead.Seal(nonce, nonce, plain, nil), nil
 		},
 		Decode: func(_ *harnest.Ctx, data []byte) (any, error) {
+			aead, err := loadAEAD()
+			// Surface missing or invalid key errors before decrypting payloads.
+			if err != nil {
+				return nil, err
+			}
 			ns := aead.NonceSize()
 			// Reject truncated ciphertexts before slicing the nonce prefix.
 			if len(data) < ns {
@@ -183,7 +211,20 @@ import os
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from harnest.sdk import UnitContext, lifecycle
 
-_aead = AESGCM(base64.b64decode(os.environ["HARNEST_CODEC_KEY"]))
+_aead: AESGCM | None = None
+
+
+def _load_aead() -> AESGCM:
+    """Lazily initialize AES-GCM from HARNEST_CODEC_KEY so offline builds do not require runtime secrets."""
+    global _aead
+    # Cache the initialized cipher across checkpoint encode and decode calls.
+    if _aead is None:
+        raw = os.environ.get("HARNEST_CODEC_KEY", "")
+        # Require an explicit base64 encryption key before reading or writing checkpoints.
+        if not raw:
+            raise ValueError("HARNEST_CODEC_KEY is not set")
+        _aead = AESGCM(base64.b64decode(raw))
+    return _aead
 
 
 def _encode(_ctx: UnitContext, req: dict) -> bytes:
@@ -191,7 +232,7 @@ def _encode(_ctx: UnitContext, req: dict) -> bytes:
     plain = json.dumps(req["value"]).encode("utf-8")
     nonce = os.urandom(12)
     # Prefix the 12-byte nonce so decode can authenticate and decrypt the payload.
-    return nonce + _aead.encrypt(nonce, plain, None)
+    return nonce + _load_aead().encrypt(nonce, plain, None)
 
 
 def _decode(_ctx: UnitContext, req: dict) -> object:
@@ -200,7 +241,7 @@ def _decode(_ctx: UnitContext, req: dict) -> object:
     # Reject truncated ciphertexts before slicing the nonce prefix.
     if len(raw) < 12:
         raise ValueError("ciphertext too short")
-    plain = _aead.decrypt(raw[:12], raw[12:], None)
+    plain = _load_aead().decrypt(raw[:12], raw[12:], None)
     return json.loads(plain.decode("utf-8"))
 
 
@@ -211,13 +252,33 @@ lifecycle.durability_codec(encode=_encode, decode=_decode)
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { lifecycle } from "@harnest/sdk";
 
-const key = Buffer.from(process.env.HARNEST_CODEC_KEY ?? "", "base64");
+let cachedKey: Buffer | undefined;
+
+/** Lazily decode HARNEST_CODEC_KEY so offline compilation does not require runtime secrets. */
+function loadKey(): Buffer {
+  // Reuse the validated AES-256 key once decoded.
+  if (cachedKey) {
+    return cachedKey;
+  }
+  const raw = process.env.HARNEST_CODEC_KEY ?? "";
+  // Require an explicit base64 encryption key before reading or writing checkpoints.
+  if (!raw) {
+    throw new Error("HARNEST_CODEC_KEY is not set");
+  }
+  const decoded = Buffer.from(raw, "base64");
+  // Reject keys that do not match AES-256-GCM's 32-byte key length.
+  if (decoded.length !== 32) {
+    throw new Error("HARNEST_CODEC_KEY must decode to 32 bytes for AES-256-GCM");
+  }
+  cachedKey = decoded;
+  return cachedKey;
+}
 
 lifecycle.durabilityCodec({
   /** Serialize and encrypt a durable checkpoint payload with AES-256-GCM. */
   encode(_ctx, { value }) {
     const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const cipher = createCipheriv("aes-256-gcm", loadKey(), iv);
     const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
     const tag = cipher.getAuthTag();
     // Frame as [12-byte IV][16-byte GCM auth tag][ciphertext] for authenticated decode.
@@ -230,7 +291,7 @@ lifecycle.durabilityCodec({
     if (raw.length < 28) {
       throw new Error("ciphertext too short");
     }
-    const decipher = createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
+    const decipher = createDecipheriv("aes-256-gcm", loadKey(), raw.subarray(0, 12));
     decipher.setAuthTag(raw.subarray(12, 28));
     const plain = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]);
     return JSON.parse(plain.toString("utf8"));
@@ -281,22 +342,55 @@ harnest.Lifecycle.DurabilityCodec(harnest.DurabilityCodecHooks{
 ```
 
 ```python Python icon="python" expandable
-from harnest.sdk import lifecycle
+import base64
+import json
+from harnest.sdk import UnitContext, lifecycle
+
+
+async def noop(_ctx: UnitContext, _req: dict) -> None:
+    """Placeholder write callback; replace with your database writes."""
+    return None
+
+
+async def get_none(_ctx: UnitContext, _req: dict) -> dict | None:
+    """Placeholder lookup callback returning no stored record."""
+    return None
+
+
+async def list_empty(_ctx: UnitContext, _req: dict) -> list[dict]:
+    """Placeholder list callback returning an empty page."""
+    return []
+
+
+async def acquire_ok(_ctx: UnitContext, _req: dict) -> bool:
+    """Placeholder lease callback granting the run lease."""
+    return True
+
+
+def encode_fn(_ctx: UnitContext, req: dict) -> bytes:
+    """Placeholder codec encoder serializing the payload as JSON bytes."""
+    return json.dumps(req["value"]).encode("utf-8")
+
+
+def decode_fn(_ctx: UnitContext, req: dict) -> object:
+    """Placeholder codec decoder deserializing base64 JSON bytes."""
+    return json.loads(base64.b64decode(req["data"]).decode("utf-8"))
+
 
 # Portable durability store hooks (run statuses, waits, basic leases, and A2A tasks):
 lifecycle.durability_store(
-    save_run_status=save_run_status_fn,    # persist response status & output record
-    get_run_status=get_run_status_fn,      # fetch response record by run_id
-    list_run_statuses=list_run_statuses_fn,# list response records by user_id + limit
-    save_wait=save_wait_fn,                # persist pending approval or client-tool continuation
-    get_wait=get_wait_fn,                  # fetch pending wait by continuation_id
-    list_waits=list_waits_fn,              # list pending waits for user_id
-    delete_wait=delete_wait_fn,            # remove resolved or expired wait record
-    acquire_lease=acquire_lease_fn,        # acquire distributed run lease -> bool
-    release_lease=release_lease_fn,        # release distributed run lease
-    save_a2a_task=save_a2a_task_fn,        # persist A2A task record
-    get_a2a_task=get_a2a_task_fn,          # fetch A2A task record by task_id
-    list_a2a_tasks=list_a2a_tasks_fn,      # list A2A task records by user_id, limit, offset
+    save_run_status=noop,         # persist response status & output record
+    get_run_status=get_none,      # fetch response record by run_id
+    list_run_statuses=list_empty, # list response records by user_id + limit
+    save_wait=noop,               # persist pending approval or client-tool continuation
+    get_wait=get_none,            # fetch pending wait by continuation_id
+    list_waits=list_empty,        # list pending waits for user_id
+    delete_wait=noop,             # remove resolved or expired wait record
+    acquire_lease=acquire_ok,     # acquire distributed run lease -> bool
+    release_lease=noop,           # release distributed run lease
+    save_a2a_task=noop,           # persist A2A task record
+    get_a2a_task=get_none,        # fetch A2A task record by task_id
+    list_a2a_tasks=list_empty,    # list A2A task records by user_id, limit, offset
 )
 
 # Custom payload encoding or encryption (both encode and decode required):

@@ -36,7 +36,7 @@ var ChargeOrder = harnest.NewTool(func(ctx *harnest.Ctx, in ChargeInput) (any, e
 }).WithDescription("Charge an order once.").Durable() // automatic replay cache for tool output
 
 // 3. In Go application code with a harnest.SessionStore directly:
-receipt, err := harnest.DurableStep(ctx, store, sessionID, "charge:"+orderID, func() (Receipt, error) {
+receipt, err := harnest.DurableStep(ctx, store, sessionID, "charge:"+orderID, func(ctx context.Context) (Receipt, error) {
 	return chargeGateway(ctx, orderID, idempotencyKey) // runs only on journal miss; errors are not saved
 })
 ```
@@ -51,9 +51,10 @@ async def charge_order(ctx: UnitContext, order_id: str) -> dict:
     """Record an explicit journal step before calling the payment gateway."""
     step_key = f"charge:{order_id}"
     # 2. Or read and write explicit step results with ctx.journal:
-    cached = await ctx.journal.get(step_key)
-    if cached is not None:
-        return cached  # reuse previously completed step
+    entry = await ctx.journal.get(step_key)
+    # Reuse the saved receipt when the session journal already recorded this step.
+    if isinstance(entry, dict) and entry.get("found"):
+        return entry["value"]
 
     receipt = await charge_gateway(order_id, idempotency_key=ctx.idempotency_key)
     await ctx.journal.put(step_key, receipt)  # persist only after success
@@ -74,9 +75,10 @@ export default tool({
   async run(ctx, { order_id }) {
     const stepKey = `charge:${order_id}`;
     // 2. Or read and write explicit step results with ctx.journal:
-    const cached = await ctx.journal.get<Record<string, unknown>>(stepKey);
-    if (cached !== undefined) {
-      return cached; // reuse previously completed step
+    const entry = await ctx.journal.get<{ found: boolean; value?: Record<string, unknown> }>(stepKey);
+    // Reuse the saved receipt when the session journal already recorded this step.
+    if (entry?.found && entry.value !== undefined) {
+      return entry.value;
     }
 
     const receipt = await chargeGateway(order_id, ctx.idempotencyKey);
