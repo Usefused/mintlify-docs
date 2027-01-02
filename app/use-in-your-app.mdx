@@ -10,7 +10,7 @@ Once you have installed the [static Runtime SDK](/app/runtime-sdks) and synced l
 
 ## Configure zero-secret OIDC authentication (`auth: oidc(...)`)
 
-In production, configure `auth: oidc({ grant })`. The SDK automatically detects your runtime environment's OIDC identity assertion—**Kubernetes projected ServiceAccount token**, **GitHub Actions OIDC**, **GCP metadata identity token**, or **AWS EKS Web Identity / IRSA**—exchanges it at `POST /v1/tokens/exchange`, caches the short-lived Ed25519 JWT strictly in memory, and refreshes it ahead of expiry.
+In production, configure `auth: oidc({ grant })`. The SDK automatically detects your runtime environment's OIDC identity assertion—**Kubernetes projected ServiceAccount token**, **GitHub Actions OIDC**, **GCP metadata identity token**, or **AWS EKS Web Identity / IRSA**—exchanges it at `POST /v1/tokens/exchange`, caches the short-lived revocable opaque token (`fused-tok-...`) strictly in memory, and refreshes it ahead of expiry.
 
 <Tabs>
   <Tab title="TypeScript (@fused/runtime)">
@@ -18,7 +18,7 @@ In production, configure `auth: oidc({ grant })`. The SDK automatically detects 
     import { createFused, oidc } from "@fused/runtime";
     import "./fused/generated";
 
-    // Auto-detects workload OIDC assertions and refreshes short-lived Ed25519 JWTs in memory.
+    // Auto-detects workload OIDC assertions and refreshes short-lived opaque tokens (fused-tok-...) in memory.
     export const fused = createFused({
       engineUrl: process.env.FUSED_ENGINE_URL!,
       auth: oidc({ grant: "billing-workload" }),
@@ -89,26 +89,26 @@ You can also select an explicit workload adapter instead of auto-detection, or u
 
 ## Mint one-off narrowed tokens (`fused.auth.mint`)
 
-When an orchestrator using `auth: oidc(...)` needs to mint a separate, short-lived narrowed JWT for an end-user MCP agent session—without mutating the orchestrator's own cached token—call `fused.auth.mint(...)`:
+When an orchestrator using `auth: oidc(...)` needs to mint a separate, short-lived narrowed opaque token (`fused-tok-...`) for an end-user MCP agent session—without mutating the orchestrator's own cached token—call `fused.auth.mint(...)`:
 
 <Tabs>
   <Tab title="TypeScript">
     ```typescript
-    // Mint a user-locked, MCP-only JWT using the user's verified OIDC actorToken.
-    const agentJwt = await fused.auth.mint({
+    // Mint a user-locked, MCP-only opaque token (fused-tok-...) using the user's verified OIDC actorToken.
+    const agentToken = await fused.auth.mint({
       transports: ["mcp"],
-      allow: ["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+      allow: ["acme-billing:getInvoice", "github/mcp:*", "billing-ops:refundInvoice"],
       actorToken: req.headers.authorization?.replace(/^Bearer\s+/i, ""),
       expiresIn: 600,
     });
-    // Hand agentJwt.accessToken to the agent's POST /mcp client configuration.
+    // Hand agentToken.accessToken to the agent's POST /mcp client configuration.
     ```
   </Tab>
   <Tab title="Python">
     ```python
-    agent_jwt = fused.auth.mint(
+    agent_token = fused.auth.mint(
         transports=["mcp"],
-        allow=["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+        allow=["acme-billing:getInvoice", "github/mcp:*", "billing-ops:refundInvoice"],
         actor_token=end_user_oidc_jwt,
         expires_in=600,
     )
@@ -117,9 +117,9 @@ When an orchestrator using `auth: oidc(...)` needs to mint a separate, short-liv
   <Tab title="Go">
     ```go
     expires := 600
-    agentJWT, err := client.MintToken(ctx, fused.MintTokenRequest{
+    agentToken, err := client.MintToken(ctx, fused.MintTokenRequest{
     	Transports: []fused.RuntimeTransport{fused.TransportMCP},
-    	Allow:      []string{"acme-billing:getInvoice", "billing-ops:refundInvoice"},
+    	Allow:      []string{"acme-billing:getInvoice", "github/mcp:*", "billing-ops:refundInvoice"},
     	ActorToken: endUserOIDCJWT,
     	ExpiresIn:  &expires,
     })
@@ -129,7 +129,7 @@ When an orchestrator using `auth: oidc(...)` needs to mint a separate, short-liv
 
 ## Derive depth-1 substitute tokens (`fused.tokens.createSubstitute`)
 
-When a Grant enables `canDelegate: true`, an orchestrator holding a delegable root token can derive a depth-1 narrowed substitute token (`POST /v1/tokens/substitute`, `canDelegate: false`) strictly via the SDK:
+When a Grant enables `canDelegate: true`, an orchestrator holding a delegable root token can derive a depth-1 narrowed opaque substitute token (`fused-sub-...`, `POST /v1/tokens/substitute`, `canDelegate: false`) strictly via the SDK:
 
 <Tabs>
   <Tab title="TypeScript">
@@ -181,7 +181,7 @@ When a Grant enables `canDelegate: true`, an orchestrator holding a delegable ro
 
 <CardGroup cols={2}>
   <Card title="Run operations" icon="code" href="/app/run-an-operation">
-    Execute native service operations and Fused Apps with `fused.call` and `fused.executeRaw`.
+    Execute native service operations and Fused Apps with `fused.call(...)` and inspect typed status receipts.
   </Card>
   <Card title="Stream webhook events" icon="webhook" href="/app/receive-events">
     Consume verified bucket webhooks over `GET /v1/events/stream`.

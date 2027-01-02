@@ -38,7 +38,7 @@ fused-cli connect linear --bucket default
 
 ## 3. Declare and apply an Execution Grant
 
-An **Execution Grant** (`fused/grants/<name>.ts`) is a declarative authorization policy that specifies allowed flat-catalog operations (`<service>:<operation>` and `<app>:<function>`), binds a credential bucket, and defines trusted OIDC workloads:
+An **Execution Grant** (`fused/grants/<name>.ts`) is a declarative policy that specifies allowed flat-catalog operations (`<service>:<operation>`, `<service>/mcp:<operation>`, `<service>/a2a:<action>`, and `<app>:<function>`), binds a credential bucket, and defines trusted OIDC workloads:
 
 ```bash
 fused-cli grant init support-worker \
@@ -86,7 +86,7 @@ Fused ships **one static, zero-dependency Runtime SDK per language** (`@fused/ru
 
 ## 5. Call an operation
 
-In production, workloads authenticate using OIDC (`auth: oidc({ grant: "support-worker" })`) so Fused mints short-lived Ed25519 JWTs automatically without static secrets. For local development, use `cliDevAuth({ grant })` (which calls `fused-cli grant mint`) or mint a one-off dev JWT:
+In production, workloads authenticate using OIDC (`auth: oidc({ grant: "support-worker" })`) so Fused mints short-lived revocable opaque tokens (`fused-tok-...`) automatically without static secrets. For local development, use `cliDevAuth({ grant })` (which calls `fused-cli grant mint`) or mint a one-off dev token:
 
 <CodeGroup>
 
@@ -95,21 +95,25 @@ import { createFused, oidc } from "@fused/runtime";
 import "./fused/generated";
 
 // In production, oidc() auto-detects K8s SA, GitHub Actions, GCP, or AWS assertions
-// and exchanges them at POST /v1/tokens/exchange for short-lived Ed25519 JWTs.
+// and exchanges them at POST /v1/tokens/exchange for short-lived opaque tokens (fused-tok-...).
 const fused = createFused({
   engineUrl: process.env.FUSED_ENGINE_URL!,
   auth: oidc({ grant: "support-worker" }),
 });
 
 // Call any flat-catalog operation authorized by the Grant.
-const updated = await fused.call("linear:issueUpdate", {
+const receipt = await fused.call("linear:issueUpdate", {
   id: "ISS-42",
   state: "done",
 });
-console.log(updated);
+if (receipt.status === "completed") {
+  console.log(receipt.output);
+} else if (receipt.status === "action_required") {
+  console.log("Authorize user:", receipt.actionRequired.authorizeUrl);
+}
 ```
 
-```bash Local dev JWT + REST
+```bash Local dev token + REST
 export FUSED_TOKEN="$(fused-cli grant mint support-worker)"
 
 curl -X POST "$FUSED_ENGINE_URL/v1/execute" \
@@ -124,7 +128,7 @@ curl -X POST "$FUSED_ENGINE_URL/v1/execute" \
   "transport": "http",
   "url": "https://your-workspace.run.usefused.com/mcp",
   "headers": {
-    "Authorization": "Bearer <minted-jwt-with-mcp-transport>"
+    "Authorization": "Bearer <minted-token-with-mcp-transport>"
   }
 }
 ```
@@ -149,7 +153,7 @@ Apps compose your services without hardcoding environment buckets or credentials
 Service           →  linear enabled with its upstream contract and policies
 Bucket            →  default bucket holds encrypted provider credentials
 Execution Grant   →  support-worker binds bucket + flat-catalog allowlist + transports
-Runtime           →  one POST /v1/execute and one POST /mcp governed by short-lived minted JWTs
+Runtime           →  one POST /v1/execute and one POST /mcp governed by revocable opaque tokens (fused-tok-... / fused-sub-...)
 ```
 
 ## Where to go next

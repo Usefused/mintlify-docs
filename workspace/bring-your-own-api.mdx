@@ -10,10 +10,10 @@ Internal APIs, partner APIs, AI agent endpoints, or SaaS tools not yet in the Fu
 
 Fused supports two complementary onboarding paths:
 
-1. **Declarative TypeScript service modules (`fused/services/*.ts`)** — best for GitOps repos, multi-surface services (OpenAPI + A2A Agent Card + MCP on one version), team ownership (`ownerTeam`), and reusable transport policies (`cache`, `retry`, `timeout`, `after() { usePii(...); }`).
-2. **Direct CLI imports (`fused-cli import plan|apply|discover`)** — best for one-off imports from local specs, remote URLs, or crawling provider documentation when no machine-readable spec exists.
+1. **Declarative TypeScript service modules (`fused/services/*.ts`)** — best for GitOps repos, multi-surface services (OpenAPI + A2A Agent Card + MCP on one version), team ownership (`ownerTeam`), 3-layer MCP/A2A discovery, and reusable transport policies (`cache`, `retry`, `timeout`, `after() { usePii(...); }`).
+2. **Documentation crawl imports (`fused-cli service import discover|apply|status`)** — best when no machine-readable specification exists and you want to crawl provider documentation into a reviewable import plan.
 
-## Path 1: Multi-surface onboarding with `service init` + `service sync`
+## Path 1: Multi-surface onboarding with `service init` and `service plan|apply`
 
 Scaffold a service module that pairs an endpoint contract with optional A2A Agent Card and MCP surfaces on the exact same service version:
 
@@ -24,110 +24,79 @@ fused-cli service init acme-billing \
   --owner-team team-billing
 
 # Validate declarations, local spec paths, and compiled overlays offline
-fused-cli service sync --check
+fused-cli service validate acme-billing
 
-# Import primary contract and attach A2A/MCP surfaces into the Registry
-fused-cli service sync -f fused/services/acme-billing.ts
-
-# Plan and apply the workspace module and policies
-fused-cli plan -f fused/services/acme-billing.ts
-fused-cli apply -f fused/services/acme-billing.ts
+# Plan and apply (imports primary contract, attaches A2A/MCP surfaces, and applies workspace policies)
+fused-cli service plan acme-billing
+fused-cli service apply acme-billing
 ```
 
-Supported `defineServiceSource(...)` `from` surfaces:
+Supported `service("<slug>", { from: { ... } })` surfaces:
 
 <ExpandableTable preview={3}>
 
-| Surface | Flag / key | Notes |
+| Surface | Flag / key | Runtime operation ID |
 |---|---|---|
-| OpenAPI 3.x | `--openapi` / `openapi` | Primary endpoint contract |
-| Swagger 2.0 | `--swagger2` / `swagger2` | Primary endpoint contract |
-| GraphQL SDL / URL | `--graphql` / `graphql` | Primary endpoint contract |
-| Postman Collection | `--postman` / `postman` | Primary endpoint contract |
-| Google Discovery | `--google-discovery` / `googleDiscovery` | Primary endpoint contract |
-| A2A Agent Card | `--a2a` / `a2a` | Standalone, or attached onto a primary endpoint contract |
-| Upstream MCP server | `--mcp` / `mcp` | Standalone, or attached onto a primary endpoint contract |
+| OpenAPI 3.x | `--openapi` / `openapi` | `<service>:<operation>` |
+| Swagger 2.0 | `--swagger2` / `swagger2` | `<service>:<operation>` |
+| GraphQL SDL / URL | `--graphql` / `graphql` | `<service>:<operation>` |
+| Postman Collection | `--postman` / `postman` | `<service>:<operation>` |
+| Google Discovery | `--google-discovery` / `googleDiscovery` | `<service>:<operation>` |
+| Upstream MCP server | `--mcp` / `mcp` | `<service>/mcp:<operation>` (no `mcp_` prefix) |
+| A2A Agent Card | `--a2a` / `a2a` | `<service>/a2a:<action>` (`sendMessage`, `getTask`, `cancelTask`) |
 
 </ExpandableTable>
 
-At most one primary endpoint contract is allowed per service version. Local spec paths must remain inside the project root; absolute or escaping paths are rejected before contacting Engine.
+At most one primary endpoint contract is allowed per service version, paired with optional `mcp` and/or `a2a` attachments on that same version. Because MCP and A2A operations live in dedicated `/mcp` and `/a2a` namespaces, an OpenAPI endpoint and an MCP tool with the exact same name (`github:get_me` vs `github/mcp:get_me`) coexist without renaming or `mcp_` prefixes. Local spec paths must remain inside the project root; absolute or escaping paths are rejected before contacting Engine.
 
-## Path 2: Direct CLI import from a spec
+## 3-layer MCP and A2A discovery
 
-`import plan` detects OpenAPI 3, Swagger 2, Google Discovery, AsyncAPI, Postman Collection, GraphQL SDL, or an introspectable GraphQL endpoint automatically, diffs it against the live service, and saves a hash-bound receipt for `import apply`:
+Auth-gated and OAuth remote MCP servers and A2A agents do not require live credentials when you register the service in Git:
+
+<Steps>
+  <Step title="Layer 1: Register the endpoint with optional deferred or authenticated discovery">
+    Set `discovery: { skip: true }` in `fused/services/<name>.ts` to register an OAuth or auth-gated remote MCP server or A2A agent without supplying credentials at definition time. If a static bucket secret is available for discovery, pass `discovery: { secret: "<secret-name>", bucket: "<bucket>" }` instead.
+
+    ```typescript fused/services/github.ts
+    import { service } from "@fused/services";
+
+    export default service("github", {
+      from: {
+        openapi: "../specs/github.yaml",
+        mcp: "https://api.githubcopilot.com/mcp/",
+      },
+      discovery: { skip: true },
+    });
+    ```
+  </Step>
+  <Step title="Layer 2: Sync bucket-scoped MCP catalogs in Engine">
+    Different teams or buckets often expose different MCP tool sets (for example different repositories, OAuth scopes, or tenant flags). Sync per-bucket MCP catalogs directly in Engine using that bucket's credentials or an existing OAuth connection. Both `fused-cli find --grant <name>` and `fused-cli grant sync` / `app sync` automatically resolve bucket-synced tools as `<service>/mcp:<tool>`.
+  </Step>
+  <Step title="Layer 3: Enforce live end-user OAuth permissions at runtime">
+    When calling an OAuth MCP service for an end user, Engine intersects catalog visibility with that user's live OAuth `tools/list` permissions. Calling an OAuth service with `selector: { endUserRef }` before the user connects returns an `ExecutionReceipt` with `status: "action_required"` and `actionRequired.authorizeUrl` automatically.
+  </Step>
+</Steps>
+
+## Path 2: Discover from a documentation URL
+
+When no machine-readable specification exists, use `fused-cli service import discover` to locate a spec automatically or crawl provider documentation:
 
 ```bash
-fused-cli import plan ./openapi.json \
-  --name "Internal Billing API" \
-  --slug billing-api \
-  --target endpoints
-
-fused-cli import apply
-```
-
-Remote specs work identically:
-
-```bash
-fused-cli import plan \
-  --url https://developer.example.com/asyncapi.yaml \
-  --name "Events API" \
-  --slug events-api \
-  --version 2026-08
-```
-
-<Note>
-  Formats that do not carry an explicit version—such as Postman collections—require `--version`. Without it, planning fails with `import_version_required` and writes no receipt.
-</Note>
-
-### When you only have a documentation URL
-
-Use `import discover` to locate a machine-readable spec automatically or crawl provider documentation when none is published:
-
-```bash
-fused-cli import discover \
+fused-cli service import discover \
   --url https://developer.example.com \
   --name "Docs API" \
   --slug docs-api
+
+fused-cli service import apply
 ```
 
-Discovery runs as a resumable review session (`--session <id>`). It never applies automatically: once the session reaches `plan_ready`, it writes `.fused/.state/import.plan.json`, which you commit with `fused-cli import apply`.
+Discovery runs as a resumable review session (`--session <id>`). It never applies automatically: once the session reaches `plan_ready`, it writes `.fused/.state/import.plan.json`, which you commit with `fused-cli service import apply`.
 
 <Note>
   In unattended CI runs, pass `--no-input` and make selection and enrichment explicit: `--all` or repeatable `--select 'GET:/invoices'`, plus either `--accept-proposal <id>` or `--reject-enrichment`.
 </Note>
 
-## Key import flags
-
-### `import plan`
-
-<ExpandableTable preview={4}>
-
-| Flag | What it does |
-|---|---|
-| `--name` | Display name for the service (required) |
-| `--slug` | Account-scoped slug to create or update (required) |
-| `--url` | Import from an HTTP(S) URL instead of a local file |
-| `--version` | Explicit provider version when the spec omits one |
-| `--target` | Contract surface to import: `all`, `endpoints`, or `webhooks` |
-| `--overlay` | Local overlay file merging corrections without forking the upstream spec |
-| `--strict` | Fail the plan on any warning or error diagnostic |
-| `--public` | Publish a new service or version publicly in the Registry |
-| `--cloud` | Target Fused Cloud Registry instead of your [Enterprise Local Registry](/enterprise/local-registry) (requires `--public` and `catalogue.cloud.publish`) |
-| `--category` | Category label for a new service |
-| `--json` | Emit structured JSON diagnostics and plan metadata |
-| `--receipt-out` | Write the plan receipt to a custom path |
-
-</ExpandableTable>
-
-### `import apply`
-
-| Flag | What it does |
-|---|---|
-| `--plan-id` | Apply an exact remote plan (requires `--review-hash`) |
-| `--review-hash` | Combined Registry review hash paired with `--plan-id` |
-| `--receipt` | Apply a specific receipt file instead of `.fused/.state/import.plan.json` |
-
-### `import discover`
+### `service import discover` flags
 
 <ExpandableTable preview={3}>
 
@@ -142,18 +111,26 @@ Discovery runs as a resumable review session (`--session <id>`). It never applie
 
 </ExpandableTable>
 
+### `service import apply` flags
+
+| Flag | What it does |
+|---|---|
+| `--plan-id` | Apply an exact remote plan (requires `--review-hash`) |
+| `--review-hash` | Combined Registry review hash paired with `--plan-id` |
+| `--receipt` | Apply a specific receipt file instead of `.fused/.state/import.plan.json` |
+
 ## Overlays and diagnostics
 
-Use `--overlay` (or `defineServiceSource` auth/header overlays in `fused/services/*.ts`) to correct missing auth schemes, headers, or webhook metadata without forking upstream specs. The Registry validates and merges the overlay and binds the receipt to one combined review hash.
+Use `--overlay` (or static `auth`/`headers` options inside `service(...)` in `fused/services/*.ts`) to supply missing auth schemes, headers, or webhook metadata without forking upstream specs. The Registry validates and merges the overlay and binds the receipt to one combined review hash.
 
 <Warning>
-  If `import apply` times out or loses network connectivity, its commit state is uncertain. Do **not** blindly replay the receipt—run `fused-cli import status <operation-id>` using the plan ID from the receipt and follow the returned recovery guidance.
+  If `service import apply` times out or loses network connectivity, its commit state is uncertain. Do **not** blindly replay the receipt—run `fused-cli service import status <operation-id>` using the plan ID from the receipt and follow the returned recovery guidance.
 </Warning>
 
 ## Next step
 
-A successful Fused-mediated `import apply` or `service sync` + `apply` activates the exact version in your workspace. Store provider credentials in a [Bucket](/bucket/store-credentials), then expose the service's operations through an [Execution Grant](/app/issue-tokens).
+A successful `service apply` or `service import apply` activates the exact version in your workspace. Store provider credentials in a [Bucket](/bucket/store-credentials), then authorize `<service>:<operation>`, `<service>/mcp:<operation>`, or `<service>/a2a:<action>` entries on an [Execution Grant](/app/issue-tokens).
 
 <Card title="Create an Execution Grant" icon="shield-halved" href="/app/issue-tokens">
-  Grant native `<service>:<operation>` access to Runtime SDK callers and `/mcp` agents without static secrets.
+  Grant native REST, MCP, and A2A access to Runtime SDK callers and `/mcp` agents without static secrets.
 </Card>

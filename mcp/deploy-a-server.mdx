@@ -10,14 +10,14 @@ Fused Engine exposes **one workspace Streamable HTTP MCP endpoint** at:
 https://<engine-host>/mcp
 ```
 
-There are no separate per-app MCP deployments to manage or version. Every agent session authenticates with an `Authorization: Bearer <token>` whose **Execution Grant** (or narrowed minted JWT / depth-1 substitute token) authorizes `"mcp"` in `transports`. Engine dynamically builds that session's `search_docs` and `execute` catalog strictly from the presenting token's exact flat-catalog `allow` list.
+There are no separate per-app MCP deployments to manage or version. Every agent session authenticates with an `Authorization: Bearer <token>` whose **Execution Grant** (or narrowed revocable opaque token `fused-tok-...` / depth-1 substitute `fused-sub-...`) authorizes `"mcp"` in `transports`. Engine dynamically builds that session's `search_docs` and `execute` catalog strictly from the presenting token's exact flat-catalog `allow` list (and for end-user OAuth MCP services, intersects visibility with the user's live OAuth `tools/list` permissions).
 
 ## Why token-filtered single `/mcp`?
 
 - **Zero per-agent server sprawl:** Author Services and Apps once; every agent receives its exact least-privilege tool slice via its token.
-- **Native services + Apps together:** One token can expose read-only `acme-billing:getInvoice` alongside guarded `billing-ops:refundInvoice` while keeping raw `acme-billing:createRefund` completely invisible and uncallable.
+- **All surfaces together with clean namespaces:** One token can expose primary REST operations (`acme-billing:getInvoice`), upstream MCP tools (`github/mcp:get_me`, with no `mcp_` prefix even when REST shares the same name), A2A agent actions (`dispute-agent/a2a:sendMessage`), and guarded Fused Apps (`billing-ops:refundInvoice`) while keeping raw `acme-billing:createRefund` completely invisible and uncallable.
 - **PII protection by default:** Any service `after() { usePii(...); }` hook or App `usePii(...)` wrapper defaults to `mcpOnly: true`, replacing sensitive fields with session-scoped tokens (`{{pii:tok_<hex>}}`) before results enter the LLM context window—and detokenizing automatically when the agent passes those tokens back into another tool call.
-- **Instant revocation & PII vault purge:** Revoking the Grant, withdrawing a team approval, self-revoking the JWT, or closing the MCP session terminates live `/mcp` sessions and purges their ephemeral PII vaults immediately across all Engine replicas.
+- **Instant revocation & PII vault purge:** Revoking the Grant, withdrawing a team approval, self-revoking the token, or closing the MCP session terminates live `/mcp` sessions and purges their ephemeral PII vaults immediately across all Engine replicas.
 
 ## 1. Enable the `mcp` transport on an Execution Grant
 
@@ -32,6 +32,8 @@ export default grant("support-agent", {
   allow: [
     "acme-billing:getInvoice",
     "acme-billing:listInvoices",
+    "github/mcp:get_me",
+    "dispute-agent/a2a:sendMessage",
     "billing-ops:refundInvoice",
   ],
   transports: ["mcp"],
@@ -62,7 +64,7 @@ Choose the minting pattern that fits your architecture:
 
 ### Pattern A: One-off OIDC mint with verified `actorToken` (recommended)
 
-Your agent orchestrator runs with `auth: oidc({ grant: "support-agent" })` and mints a short-lived, per-user MCP JWT on demand using `fused.auth.mint(...)`:
+Your agent orchestrator runs with `auth: oidc({ grant: "support-agent" })` and mints a short-lived, per-user revocable opaque MCP token (`fused-tok-...`) on demand using `fused.auth.mint(...)`:
 
 ```typescript
 import { createFused, oidc } from "@fused/runtime";
@@ -72,11 +74,11 @@ const fused = createFused({
   auth: oidc({ grant: "support-agent" }),
 });
 
-// Mint a 10-minute MCP-only JWT cryptographically bound to the logged-in user's OIDC actorToken.
+// Mint a 10-minute MCP-only opaque token (fused-tok-...) bound to the logged-in user's OIDC actorToken.
 export async function mintUserMcpToken(userOidcJwt: string) {
   const minted = await fused.auth.mint({
     transports: ["mcp"],
-    allow: ["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+    allow: ["acme-billing:getInvoice", "github/mcp:get_me", "billing-ops:refundInvoice"],
     actorToken: userOidcJwt,
     expiresIn: 600,
   });
@@ -84,11 +86,11 @@ export async function mintUserMcpToken(userOidcJwt: string) {
 }
 ```
 
-Engine verifies the user's `actorToken` signature and pins the minted JWT strictly to that user's OAuth connection—even a compromised agent session cannot query another user's records.
+Engine verifies the user's `actorToken` signature and pins the minted token strictly to that user's OAuth connection—even a compromised agent session cannot query another user's records.
 
 ### Pattern B: Depth-1 substitute token from a delegable root token
 
-When your orchestrator already holds a delegable root token (`canDelegate: true`), derive a depth-1 narrowed substitute token (`canDelegate: false`, `events: []`) strictly in SDK code:
+When your orchestrator already holds a delegable root token (`canDelegate: true`), derive a depth-1 narrowed opaque substitute token (`fused-sub-...`, `canDelegate: false`, `events: []`) strictly in SDK code:
 
 ```typescript
 const sub = await fused.tokens.createSubstitute({
@@ -104,7 +106,7 @@ const sub = await fused.tokens.createSubstitute({
 
 ### Pattern C: Local developer testing (`fused-cli grant mint`)
 
-When the Grant enables `allowDeveloperMint: true`, mint a short-lived JWT from your terminal for local MCP client testing:
+When the Grant enables `allowDeveloperMint: true`, mint a short-lived opaque token (`fused-tok-...`) from your terminal for local MCP client testing:
 
 ```bash
 fused-cli grant mint support-agent --transport mcp --expires-in 10m
@@ -116,8 +118,8 @@ Every authenticated MCP session receives two stable tools:
 
 | Tool | Behavior |
 |---|---|
-| `search_docs` | Searches only the flat-catalog operations (`service:op` and `app:fn`) authorized by the presenting token, returning descriptions and input/output JSON Schemas |
-| `execute` | Invokes any authorized operation through the exact same execution pipeline, quota limiter, cache, PII vault, and audit trail as `POST /v1/execute` |
+| `search_docs` | Searches only the flat-catalog operations (`service:op`, `service/mcp:op`, `service/a2a:action`, and `app:fn`) authorized by the presenting token, returning descriptions and input/output JSON Schemas |
+| `execute` | Invokes any authorized operation through the same execution pipeline, multi-replica quota limiter (`FUSED_TOKEN_QUOTAS`), cache, PII vault, and audit trail as `POST /v1/execute` |
 
 Any attempt to search or execute an operation outside the token's allowlist—including private internal operations used inside a Fused App—fails closed.
 

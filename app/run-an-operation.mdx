@@ -1,16 +1,16 @@
 ---
 title: "Run an operation"
 sidebarTitle: "Run an operation"
-description: "Invoke native service operations and Fused Apps uniformly with fused.call(), executeRaw(), per-call selectors, and sanitized error handling."
+description: "Invoke native service operations and Fused Apps uniformly with fused.call(), per-call selectors, in-band OAuth connect links, and sanitized error handling."
 ---
 
 import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-Every authorized activity—whether a native service operation (`acme-billing:getInvoice`) or a Fused App function (`billing-ops:refundInvoice`)—is invoked through the exact same flat-catalog calling standard.
+Every authorized activity—whether a primary API operation (`acme-billing:getInvoice`), an MCP capability (`github/mcp:get_me`, with no `mcp_` prefix), an A2A agent action (`dispute-agent/a2a:sendMessage`), or a Fused App function (`billing-ops:refundInvoice`)—uses the exact same flat-catalog calling standard.
 
 ## Basic execution (`fused.call`)
 
-`fused.call` submits `POST /v1/execute`, validates the response envelope, and unwraps the typed `output` directly:
+`fused.call` submits `POST /v1/execute` and returns a discriminated [`ExecutionReceipt`](/app/unified-apps/results-and-debugging) envelope narrowed by `status` (`completed`, `action_required`, `pending`, `failed`, `cancelled`, `indeterminate`). Internal attribution (`bucketId`, `grantId`, `tokenId`) is omitted from runtime receipts; operators inspect attribution and payloads with `fused-cli logs <execution-id> [--full]`. Calling an OAuth service with `selector: { endUserRef }` before the user connects returns `status: "action_required"` with `actionRequired.authorizeUrl` automatically. Transport, auth, and policy errors raise `FusedRuntimeError`.
 
 <Tabs>
   <Tab title="TypeScript">
@@ -25,16 +25,26 @@ Every authorized activity—whether a native service operation (`acme-billing:ge
 
     try {
       // Native service operation — executes directly in Engine without a sandbox.
-      const invoice = await fused.call("acme-billing:getInvoice", {
+      const invoiceRes = await fused.call("acme-billing:getInvoice", {
         invoiceId: "inv_123",
       });
+      if (invoiceRes.status !== "completed") {
+        throw new Error(invoiceRes.error?.message ?? invoiceRes.status);
+      }
 
       // Fused App function — runs in Engine's isolated WebAssembly sandbox.
-      const refund = await fused.call("billing-ops:refundInvoice", {
-        invoiceId: invoice.id,
+      const refundRes = await fused.call("billing-ops:refundInvoice", {
+        invoiceId: invoiceRes.output.id,
         reason: "duplicate_charge",
       });
-      console.log(refund.refundId, refund.status);
+      if (refundRes.status === "completed") {
+        console.log(refundRes.output.refundId, refundRes.output.status);
+      } else if (refundRes.status === "action_required") {
+        // Redirect user to refundRes.actionRequired.authorizeUrl, then rerun or retry
+        console.log("Connect required:", refundRes.actionRequired.authorizeUrl);
+      } else if (refundRes.status === "failed") {
+        console.error(refundRes.error.code, refundRes.error.message);
+      }
     } catch (err) {
       // FusedRuntimeError carries bounded codes and retryability without leaking secrets.
       if (err instanceof FusedRuntimeError) {
@@ -55,12 +65,16 @@ Every authorized activity—whether a native service operation (`acme-billing:ge
     )
 
     try:
-        invoice = fused.call("acme-billing:getInvoice", {"invoiceId": "inv_123"})
-        refund = fused.call(
-            "billing-ops:refundInvoice",
-            {"invoiceId": invoice["id"], "reason": "duplicate_charge"},
-        )
-        print(refund["refundId"], refund["status"])
+        invoice_res = fused.call("acme-billing:getInvoice", {"invoiceId": "inv_123"})
+        if invoice_res.status == "completed":
+            refund_res = fused.call(
+                "billing-ops:refundInvoice",
+                {"invoiceId": invoice_res.output["id"], "reason": "duplicate_charge"},
+            )
+            if refund_res.status == "completed":
+                print(refund_res.output["refundId"], refund_res.output["status"])
+            elif refund_res.status == "action_required" and refund_res.action_required:
+                print("Connect required:", refund_res.action_required.authorize_url)
     except FusedRuntimeError as err:
         print(err.code, err.status, err.retryable, err.execution_id)
         raise
@@ -79,7 +93,7 @@ Every authorized activity—whether a native service operation (`acme-billing:ge
     }
 
     // fetchInvoice executes a flat-catalog read operation using fused-go's generic Call helper.
-    func fetchInvoice(ctx context.Context, client *fused.Client, id string) (Invoice, error) {
+    func fetchInvoice(ctx context.Context, client *fused.Client, id string) (fused.ExecutionReceipt[Invoice], error) {
     	return fused.Call[GetInvoiceInput, Invoice](
     		ctx,
     		client,
@@ -118,7 +132,7 @@ const invoice = await fused.call(
 
 | Option | Purpose |
 |---|---|
-| `selector` | Non-secret routing hints (`endUserRef`, `authType`, `authName`, `resourceId`, `environment`) evaluated strictly within the token's bound bucket and Grant |
+| `selector` | Non-secret routing hints (`endUserRef`, `authType`, `authName`, `resourceId`, `environment`, `returnUrl`) evaluated strictly within the token's bound bucket and Grant |
 | `pagination.maxPages` | Lowers the service policy's page ceiling for this call (never exceeds service policy) |
 | `idempotencyKey` | Explicit `Idempotency-Key` header; auto-generated via UUID when omitted unless `idempotency: false` |
 | `waitSeconds` | Bounded wait preference (`0..30`, sent via `Prefer: wait=<n>`) |
@@ -127,12 +141,12 @@ const invoice = await fused.call(
 
 </ExpandableTable>
 
-## Inspect receipts, async polling, and reruns (`executeRaw` & `executions`)
+## Async polling, OAuth resume, and reruns (`executions`)
 
-Use `executeRaw` whenever you need the full [`ExecutionReceipt`](/app/unified-apps/results-and-debugging), `readHandle`, `replayed` flag, or asynchronous execution:
+Every `fused.call(...)` returns the full [`ExecutionReceipt`](/app/unified-apps/results-and-debugging) including `executionId` and `readHandle`. Use `fused.executions.get` to poll async runs and `fused.executions.rerun` to resume after an `action_required` OAuth flow or retry a failed run:
 
 ```typescript
-const pending = await fused.executeRaw(
+const pending = await fused.call(
   "billing-ops:refundInvoice",
   { invoiceId: "inv_123", reason: "duplicate_charge" },
   { async: true, waitSeconds: 0 },
@@ -142,7 +156,7 @@ const latest = await fused.executions.get(pending.executionId, {
   readHandle: pending.readHandle,
 });
 
-if (latest.status === "failed") {
+if (latest.status === "failed" || latest.status === "action_required") {
   const rerun = await fused.executions.rerun(pending.executionId, {
     readHandle: pending.readHandle,
   });

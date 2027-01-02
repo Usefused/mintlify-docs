@@ -10,13 +10,25 @@ Fused v1 replaces static, per-app execution secrets with **Execution Grants** (`
 
 An **Execution Grant** holds **zero secret bytes**. It is a live, team-approvable workspace policy binding:
 
-- Flat-catalog `allow` operations (`<service>:<operation>` and `<app>:<function>`) and optional `versionPins`
+- Flat-catalog `allow` operations across every surface (`<service>:<operation>`, `<service>/mcp:<operation>`, `<service>/a2a:<action>`, and `<app>:<function>`) plus optional `versionPins` keyed on the base service slug
 - Inbound webhook `events` and allowed `transports` (`runtime`, `mcp`, `webhooks`)
-- Outbound `bucket` (plus optional `serviceBuckets` and `webhookBuckets`)
-- Rate and concurrency limits, `actorMode` (`none`, `optional`, `required`), TTL ceilings, and optional depth-1 delegation (`canDelegate`)
+- Outbound `bucket` (plus optional `serviceBuckets` and `webhookBuckets`, always keyed on the base `<service>` slug)
+- Multi-replica rate and concurrency ceilings (`rateLimitRpm`, `concurrencyLimit`), `actorMode` (`none`, `optional`, `required`), TTL ceilings, and optional depth-1 delegation (`canDelegate`)
 - Anti-confused-deputy OIDC workload trust bindings (`trust.github`, `trust.k8s`, `trust.gcp`, `trust.oidc`)
 
-At runtime, workloads prove their identity with native OIDC assertions (Kubernetes projected ServiceAccounts, GitHub Actions OIDC, GCP/AWS workload identity, or Okta/Entra) and exchange them at `POST /v1/tokens/exchange` for **short-lived (5–15 minute) Engine-signed Ed25519 JWTs**—held strictly in process memory and proactively refreshed by the Fused Runtime SDKs.
+At runtime, workloads present native OIDC assertions (Kubernetes projected ServiceAccounts, GitHub Actions OIDC, GCP/AWS workload identity, or Okta/Entra) and exchange them at `POST /v1/tokens/exchange` for **short-lived (5–15 minute) revocable opaque tokens (`fused-tok-...`)**—held strictly in process memory and proactively refreshed by the Fused Runtime SDKs.
+
+## Surface-qualified operation identifiers
+
+Every operation in `allow` uses one consistent flat-catalog grammar so primary APIs, MCP servers, A2A agents, and Fused Apps coexist cleanly on the same service without name collisions:
+
+| Surface | Identifier format | Examples |
+|---|---|---|
+| Primary APIs (OpenAPI, GraphQL, Postman, Google Discovery) and Fused Apps | `<service>:<operation>` or `<app>:<function>` | `stripe:GetPaymentLinks`, `github:get_me`, `billing-ops:refundInvoice` |
+| MCP (tools, prompts, resources, resource templates) | `<service>/mcp:<operation>` or `@<provider>/<slug>/mcp:<operation>` | `stripe/mcp:get_stripe_account_info`, `github/mcp:get_me` |
+| A2A Agents (`sendMessage`, `getTask`, `cancelTask`) | `<service>/a2a:<action>` or `@<provider>/<slug>/a2a:<action>` | `dispute-agent/a2a:sendMessage`, `dispute-agent/a2a:getTask` |
+
+MCP tools keep their exact upstream tool names with **no** `mcp_` prefix even when an OpenAPI contract on the same service defines an operation with the same name (`github:get_me` and `github/mcp:get_me` stay separate). Wildcards narrow monotonically: `<service>:*` authorizes every surface on `<service>` and can be narrowed to `<service>/mcp:*` (MCP-only) or `<service>/a2a:*` (A2A-only) when minting a child token. Keep `serviceBuckets`, `webhookBuckets`, and `versionPins` keyed strictly on the base `<service>` target (for example `"github"`, never `"github/mcp"`).
 
 ## 1. Register a trusted OIDC provider
 
@@ -73,10 +85,17 @@ import { grant, trust } from "@fused/runtime";
 export default grant("billing-workload", {
   ownerTeam: "team-billing",
   bucket: "billing-prod",
+  serviceBuckets: {
+    // Always keyed on the base service slug, even when allowing /mcp or /a2a operations.
+    github: "github-oauth",
+  },
   allow: [
     "acme-billing:getInvoice",
     "acme-billing:listInvoices",
     "billing-ops:refundInvoice",
+    "github:get_me",
+    "github/mcp:get_me",
+    "dispute-agent/a2a:sendMessage",
   ],
   events: ["acme-billing:invoice.paid"],
   transports: ["runtime", "mcp"],
@@ -132,7 +151,7 @@ fused-cli grant approve billing-workload --service acme-billing --reason "Review
 fused-cli grant approve billing-workload --app billing-ops --reason "Approved refund workflow"
 fused-cli grant reject billing-workload --service acme-billing --reason "Overbroad scope"
 
-# Withdraw approval immediately (bumps grant_rev and kills all live JWTs and /mcp sessions)
+# Withdraw approval immediately (bumps grant_rev and kills all live tokens and /mcp sessions)
 fused-cli grant revoke billing-workload --approval --service acme-billing --reason "Incident freeze"
 ```
 
@@ -171,19 +190,19 @@ curl -X POST "$FUSED_ENGINE_URL/v1/tokens/exchange" \
 
 </CodeGroup>
 
-- **Zero Postgres writes on mint:** Verified exchanges sign a compact Ed25519 runtime JWT (`typ: "fused-exec+jwt"`) carrying `jti`, `gid`, `grev`, durable `prn` (`principal_id`), and any monotonic narrowing or verified end-user fixed bindings.
-- **Verified `actor_token`:** When `actorMode` is `optional` or `required` and the binding specifies `actorProvider`, Engine verifies the end-user OIDC JWT and locks the minted runtime token to that exact user's OAuth connection (`actorClaimKey`, default `sub`).
-- **One-off narrowed minting from SDKs:** Backends and agent orchestrators call `fused.auth.mint({ transports: ["mcp"], allow: [...], actorToken })` (TS/Python) or `client.MintToken(ctx, ...)` (Go) to issue a narrowed token for a specific agent session without mutating the parent client's cached token.
+- **Revocable opaque tokens (`fused-tok-...`):** Verified exchanges return a short-lived opaque runtime token (`fused-tok-...`) bound to the Grant's durable `principal_id`, current `grant_rev`, and any monotonic narrowing or verified end-user fixed bindings.
+- **Verified `actor_token`:** When `actorMode` is `optional` or `required` and the binding specifies `actorProvider`, Engine verifies the end-user OIDC JWT and locks the minted token to that exact user's OAuth connection (`actorClaimKey`, default `sub`).
+- **One-off narrowed minting from SDKs:** Backends and agent orchestrators call `fused.auth.mint({ transports: ["mcp"], allow: [...], actorToken })` (TS/Python) or `client.MintToken(ctx, ...)` (Go) to issue a narrowed `fused-tok-...` token for a specific agent session without mutating the parent client's cached token.
 
 ### Local developer mint (`fused-cli grant mint`)
 
-When a Grant sets `allowDeveloperMint: true`, authenticated workspace developers can mint short-lived runtime JWTs directly from their `fused-cli login` session—printed to stdout and never written to disk:
+When a Grant sets `allowDeveloperMint: true`, authenticated workspace developers can mint short-lived revocable opaque tokens (`fused-tok-...`) directly from their `fused-cli login` session—printed to stdout and never written to disk:
 
 ```bash
 export FUSED_TOKEN="$(fused-cli grant mint billing-workload --expires-in 10m)"
 ```
 
-In local development only, Runtime SDKs can wrap this automatically with `cliDevAuth({ grant: "billing-workload" })` (guarded by `FUSED_ALLOW_CLI_DEV_AUTH=1` so production workloads fail closed if misconfigured).
+In local development only, Runtime SDKs can wrap this automatically with `cliDevAuth({ grant: "billing-workload" })` (guarded by `FUSED_ALLOW_CLI_DEV_AUTH=1` so production workloads stop immediately if misconfigured).
 
 ### Break-glass static tokens (`--static`)
 
@@ -197,12 +216,12 @@ fused-cli grant revoke --token <token-id>
 
 ## 5. Depth-1 substitute tokens (SDK-only)
 
-When an orchestrator already holds an active delegable root token (`canDelegate: true`) and needs to hand an AI agent a narrowed credential for one session, it derives a **depth-1 substitute token** via `POST /v1/tokens/substitute` using the Runtime SDK—never via the CLI:
+When an orchestrator already holds an active delegable root token (`canDelegate: true`) and needs to hand an AI agent a narrowed credential for one session, it derives a **depth-1 substitute token (`fused-sub-...`)** via `POST /v1/tokens/substitute` using the Runtime SDK—never via the CLI:
 
 ```typescript
 const sub = await fused.tokens.createSubstitute({
   name: `support-agent-${endUserRef}`,
-  allow: ["acme-billing:getInvoice", "billing-ops:refundInvoice"],
+  allow: ["acme-billing:getInvoice", "github/mcp:*", "billing-ops:refundInvoice"],
   events: [],
   transports: ["mcp"],
   bindings: [{ service: "acme-billing", authName: "acme_oauth", endUserRef }],
@@ -213,25 +232,25 @@ const sub = await fused.tokens.createSubstitute({
 
 Non-negotiable invariants enforced by Engine:
 
-1. **Depth = 1 hard ceiling:** Every substitute token has `canDelegate: false` and receives `403 token_delegation_forbidden` if it attempts to call `/v1/tokens/substitute`.
-2. **Strict monotonic narrowing:** Cannot widen `allow`, `events`, `transports`, `versionPins`, `bindings`, buckets, `expiresAt`, or rate/concurrency limits beyond the parent.
-3. **Shared parent quota accounting:** Every call made by a substitute token charges both the substitute's limits and the parent's/Grant's limits.
-4. **Immediate cascading revocation:** Revoking the parent token, revoking the Grant, or withdrawing a team approval kills all derived substitute tokens and live `/mcp` / SSE sessions immediately.
+1. **Depth = 1 hard ceiling:** Every substitute token (`fused-sub-...`) has `canDelegate: false` and receives `403 token_delegation_forbidden` if it attempts to call `/v1/tokens/substitute`.
+2. **Strict monotonic narrowing:** Cannot widen `allow` (including narrowing `<service>:*` down to `<service>/mcp:*` or `<service>/a2a:*`), `events`, `transports`, `versionPins`, `bindings`, buckets, `expiresAt`, or rate/concurrency limits beyond the parent.
+3. **Shared multi-replica quota accounting:** `rateLimitRpm` and `concurrencyLimit` ceilings are enforced across all three tiers (`[token, parent, grant]`) and coordinated across Engine replicas via NATS JetStream KV (`FUSED_TOKEN_QUOTAS`).
+4. **Immediate cascading revocation:** Revoking the parent token, revoking the Grant, or withdrawing a team approval kills all derived `fused-sub-...` tokens and live `/mcp` / SSE sessions immediately.
 
 ## 6. Instant revocation
 
 | Scope | Mechanism | Effect |
 |---|---|---|
-| **Kill entire Grant** | `fused-cli grant revoke <grant>` | Bumps `grant_rev`, evicts local caches, broadcasts over NATS JetStream, and terminates all minted JWTs, static tokens, `/mcp` sessions, and SSE streams immediately |
+| **Kill entire Grant** | `fused-cli grant revoke <grant>` | Bumps `grant_rev`, evicts local caches, broadcasts over NATS JetStream, and terminates all minted `fused-tok-...` and `fused-sub-...` tokens, static tokens, `/mcp` sessions, and SSE streams immediately |
 | **Withdraw one team's approval** | `fused-cli grant revoke <grant> --approval --service ...` | Bumps `grant_rev` and cuts off live sessions immediately across all replicas |
-| **Self-revoke one minted JWT** | `POST /v1/tokens/revoke` with `Authorization: Bearer <minted-jwt>` | Persists `jti` revocation (`fused_revoked_tokens`) and evicts caches/sessions synchronously before returning `200` (ideal on graceful pod shutdown) |
-| **Revoke one static token** | `fused-cli grant revoke --token <token-id>` | Kills that static token and all depth-1 substitute tokens derived from it |
+| **Self-revoke one minted token** | `POST /v1/tokens/revoke` with `Authorization: Bearer <fused-tok-or-fused-sub>` | Revokes the token and evicts caches/sessions synchronously across replicas before returning `200` (ideal on graceful pod shutdown) |
+| **Revoke one token by ID** | `fused-cli grant revoke --token <token-id>` | Kills that token and all depth-1 `fused-sub-...` substitute tokens derived from it |
 
 <CardGroup cols={2}>
   <Card title="Runtime SDKs & local type sync" icon="cube" href="/app/runtime-sdks">
     Download `@fused/runtime`, `fused-runtime`, or `fused-go` and sync types from your Grant with `fused-cli grant sync <name>`.
   </Card>
   <Card title="Single /mcp endpoint" icon="robot" href="/mcp/deploy-a-server">
-    Authenticate AI agents at `POST /mcp` using minted JWTs or depth-1 substitute tokens.
+    Authenticate AI agents at `POST /mcp` using minted `fused-tok-...` or depth-1 `fused-sub-...` tokens.
   </Card>
 </CardGroup>
