@@ -52,10 +52,29 @@ fused-cli service connect jira \
 | `--bucket` | Bucket holding the OAuth app credentials (or target bucket for managed auth) |
 | `--user-ref` | Stable end-user reference |
 | `--scope` | Requested provider scope (repeatable; omit to use the service's declared scopes) |
-| `--auth-ref` | Reuse a compatible local source app (`'${bucket.auth.gmail.oauth2}'`) or select a [Managed service](/workspace/use-managed-service) (`'${fused.bucket.auth.slack.oauth2}'`) |
+| `--auth-ref` | Reuse an eligible local source app (`'${bucket.auth.gmail.oauth2}'`) or select a [Managed service](/workspace/use-managed-service) (`'${fused.bucket.auth.slack.oauth2}'`) |
 | `--resource-input` | Provider tenant input as `key=value` (repeatable) |
 
-On single `POST /mcp`, clients that advertise MCP URL elicitation can also prompt users inline when a call encounters `connection_required` or `reconnect_required`. See [Handle provider OAuth on `/mcp`](/mcp/use-the-server/provider-oauth). For `@fused/runtime` and `POST /v1/execute`, calling an OAuth service with `selector: { endUserRef }` before that user connects automatically returns an `ExecutionReceipt` with `status: "action_required"` and `actionRequired.authorizeUrl` so your application can redirect the user to consent and resume cleanly.
+On single `POST /mcp`, clients that advertise MCP URL elicitation prompt users inline when a call encounters `connection_required` or `reconnect_required`. See [Handle provider OAuth on `/mcp`](/mcp/use-the-server/provider-oauth).
+
+### Inline OAuth `action_required` flow on `POST /v1/execute`
+
+Applications do not need to pre-register or pre-check connections before calling an OAuth-protected operation. Passing `selector: { endUserRef, returnUrl? }` on `fused.call(...)` (or `POST /v1/execute`) automatically returns an `ExecutionReceipt` with `status: "action_required"` and `actionRequired.authorizeUrl` whenever that `endUserRef` has not yet connected their provider account (or needs to reconnect):
+
+```typescript
+const receipt = await fused.call(
+  "jira:getIssue",
+  { issueId: "ENG-42" },
+  { selector: { endUserRef: "user_123", returnUrl: "https://app.example.com/connected" } },
+);
+
+if (receipt.status === "action_required") {
+  // Redirect the user to receipt.actionRequired.authorizeUrl.
+  // Once consent completes, resume with fused.executions.rerun(receipt.executionId, { readHandle: receipt.readHandle }).
+}
+```
+
+When your onboarding UI wants to generate a connect URL or inspect connection status explicitly outside an operation call, use `fused.connect.start(...)` (`POST /v1/connect/sessions`) and `fused.connect.status(...)` (`GET /v1/connect/status`).
 
 ## 3. Route runtime calls to the right connected user
 

@@ -14,14 +14,14 @@ Fused separates **capability authoring** from **credentials and runtime access**
 
 ## Four primitives, one runtime
 
-Fused v1 organizes every integration around four primitives behind a single Engine data plane:
+Fused organizes every integration around four primitives behind a single Engine data plane:
 
 | Primitive | Single responsibility | Holds secrets? |
 |---|---|---|
 | **Service** | Upstream contract (OpenAPI, Swagger, GraphQL, Postman, Google Discovery, A2A Agent Card, or MCP), native Engine transport policies (`auth`, `headers`, `cache`, `retry`, `timeout`, rate limits, pagination), and post-call `after() { usePii(...); }` PII tokenization hooks. Authored in `fused/services/*.ts` or enabled from the Registry. | No |
 | **App** | Reusable TypeScript functions (`fused/apps/*.ts`) composing your services with `app(...)`, `useFunction`, `fused.call(...)`, and `usePii(...)`. Compiles into an isolated WebAssembly sandbox with AST-verified private internal operations for strict privilege attenuation. | No |
 | **Bucket** | Concrete environment, project, or tenant boundary holding encrypted outbound credentials and non-secret values, per-user OAuth/OIDC connections, and named inbound webhooks. | Yes (Engine-encrypted at rest) |
-| **Execution Grant** | Team-approvable workspace policy (`fused/grants/*.ts`, `fused-cli grant`, or `/integrations/grants`) declaring allowed flat-catalog operations (`service:op`, `service/mcp:op`, `service/a2a:action`, `app:fn`), webhook `events`, bound Bucket(s), shared multi-replica quotas, and OIDC workload trust rules. Workloads mint short-lived revocable opaque tokens (`fused-tok-...`) via `POST /v1/tokens/exchange` instead of storing static secrets. | No (zero secret bytes) |
+| **Execution Grant** | Team-approvable workspace policy (`fused/grants/*.ts`, `fused-cli grant`, or `/integrations/grants`) declaring allowed flat-catalog operations (`service:op`, `service/mcp:op`, `service/a2a:action`, `app:fn`), webhook `events`, bound Bucket(s), cluster-wide NATS JetStream quotas (`rateLimitRpm`, `concurrencyLimit`), and OIDC workload trust rules. Workloads mint short-lived revocable opaque tokens (`fused-tok-...`) via `POST /v1/tokens/exchange` with zero stored static secrets. | No (zero secret bytes) |
 
 ## Single runtime data plane
 
@@ -33,14 +33,15 @@ Every authorized caller—whether a backend using `@fused/runtime` (TypeScript),
 |---|---|---|
 | **Execute** | `POST /v1/execute` | Runs any flat-catalog operation (`acme-billing:getInvoice`, `github/mcp:get_me`, `dispute-agent/a2a:sendMessage`, or `billing-ops:refundInvoice`) authorized by the presenting token. |
 | **Catalog** | `GET /v1/catalog` | Returns the exact operations, JSON Schemas, and webhook events visible to the token. Powers `fused-cli grant sync`. |
-| **Receipts & replay** | `GET /v1/executions/{id}`, `POST /v1/executions/{id}/rerun` | Async polling (`Prefer: respond-async`, `wait=0..30`), durable receipts, and idempotent retries. |
+| **Receipts & replay** | `GET /v1/executions/{id}`, `POST /v1/executions/{id}/rerun` | Async polling (`Prefer: respond-async`, `wait=0..30`), durable receipts, OAuth `action_required` resumption, and idempotent retries. |
 | **Hosted MCP** | `POST /mcp` | Single workspace Streamable HTTP MCP endpoint whose `search_docs` and `execute` catalog dynamically reflects the presenting token's exact grant. |
-| **Webhook stream** | `GET /v1/events/stream` | Streams verified inbound provider webhooks over SSE matching the token's `events` scope and bound webhook bucket(s). |
+| **End-user OAuth connect** | `POST /v1/connect/sessions`, `GET /v1/connect/status` | Starts end-user OAuth sessions or checks connection readiness within the presenting token's scope (in addition to inline `action_required` links returned automatically by `POST /v1/execute`). |
+| **Webhook stream** | `GET /v1/events/stream`, `POST /v1/events/ack`, `POST /v1/events/nack` | Streams verified inbound provider webhooks over SSE matching the token's `events` scope and bound webhook bucket(s) with durable JetStream acknowledgement. |
 | **Token minting & delegation** | `POST /v1/tokens/exchange`, `POST /v1/tokens/substitute`, `POST /v1/tokens/revoke` | Zero-secret OIDC token exchange (RFC 8693 + JSON) returning revocable opaque `fused-tok-...` tokens, parent-only depth-1 `fused-sub-...` substitute derivation (SDK-only), and instant self-revocation. |
 
 </ExpandableTable>
 
-Control-plane reads run on Engine GraphQL (`/engine/graphql`), while control-plane mutations use REST and declarative `fused-cli validate`, `plan`, and `apply` workflows.
+Control-plane reads run on Engine GraphQL (`/engine/graphql`), while control-plane mutations use REST and declarative `fused-cli validate`, `plan`, and `apply` workflows. Operators browse operations interactively with `fused-cli find`, inspect execution attribution and `execution.payload.read`-gated payloads via `fused-cli logs <execution-id> [--full]`, and monitor usage in **Activity** (`/integrations/activity`) and **Grant Analytics**.
 
 ## How it fits together
 

@@ -67,7 +67,7 @@ Each exported key returned by the factory becomes a flat-catalog entry `<app-nam
 | `input` | Yes | `zod/mini` schema validated before `execute` runs |
 | `output` | Yes | `zod/mini` schema validated before the response returns to callers |
 | `idempotency` | No | `"on"`, `"off"`, or `"required"` (forces callers to supply `Idempotency-Key` on mutating capabilities) |
-| `execute(input, { fused })` | Yes | Async or sync handler receiving validated `input` and the sandbox host bridge `{ fused }` |
+| `execute(input, { fused })` | Yes | Async or sync handler receiving validated `input` and the sandbox runtime client `{ fused }` |
 
 ## Calling operations with `fused.call(...)`
 
@@ -85,17 +85,18 @@ const invoice = await fused.call(
 );
 ```
 
-- **Compile-time AST inference:** During `fused-cli app plan`, Engine statically analyzes every `fused.call("<target>:<op>", ...)` inside each `useFunction`—including primary APIs (`acme-billing:getInvoice`), MCP tools (`github/mcp:get_me`, with no `mcp_` prefix), and A2A agent actions (`dispute-agent/a2a:sendMessage`)—and seals an immutable per-entry manifest. Dynamic or computed operation strings are rejected before deployment.
+- **Interactive operation insertion & `.types` autocomplete:** Run `fused-cli find --app billing-ops` (add `--fn <function-name>` when an app defines multiple `useFunction` exports) to browse workspace REST, MCP, A2A, and App operations, stage multiple selections with `Space`, insert typed `fused.call(...)` snippets directly into `fused/apps/billing-ops.ts`, and refresh `fused/generated/index.d.ts`. Run `fused-cli app sync billing-ops` at any time to regenerate local parameter and response types for every `fused.call(...)` in the app.
+- **Compile-time AST inference:** During `fused-cli app plan`, Engine statically analyzes every `fused.call("<target>:<op>", ...)` inside each `useFunction`—including primary APIs (`acme-billing:getInvoice`), MCP tools (`github/mcp:get_me`), and A2A agent actions (`dispute-agent/a2a:sendMessage`)—and seals an immutable per-entry manifest. Dynamic or computed operation strings are rejected before deployment.
 - **Zero cross-entry borrowing:** Function A cannot invoke an operation only declared in Function B's manifest.
 - **Team operation-grant verification:** At `app plan` / `app apply` time, Engine verifies your team holds either `service.consume` or explicit [per-operation grants](/workspace/share-access#per-operation-team-grants-stage-1) for every internal `fused.call(...)` operation.
-- **Nested App calls:** `fused.call("other-app:fn", ...)` invokes another deployed Fused App using the same host bridge (non-recursive, bounded depth).
+- **Nested App calls:** `fused.call("other-app:fn", ...)` invokes another deployed Fused App using the same runtime client (non-recursive, bounded depth).
 - **Connected end users:** Forward `selector: { endUserRef, authName, resourceId }` when operating on dynamic user grants. When the caller's minted or substitute token is already fixed-bound (for example via `actor_token`), Engine enforces that exact connection automatically.
 
 ## Protect PII with `usePii(...)` and taint tracking
 
 Fused Apps run deterministic business logic on **raw** internal service values while still protecting PII at egress:
 
-1. **Automatic value-based taint tracking:** Whenever an internal `fused.call(...)` hits a service whose `after() { usePii(...); }` hook is active for the caller's transport (`/mcp`, or also `/v1/execute` when `mcpOnly: false`), Engine passes the raw value into the sandbox while taint-tracking that value. When `useFunction` returns, Engine scans all values in the returned JSON object—regardless of property key name—and replaces tainted values (and length-guarded substrings) with session-scoped tokens (`{{pii:tok_<hex>}}`).
+1. **Automatic value-based taint tracking:** Whenever an internal `fused.call(...)` hits a service whose `after() { usePii(...); }` hook is active for the caller's transport (`/mcp`, or also `/v1/execute` when `mcpOnly: false`), Engine passes the raw value into the sandbox while taint-tracking that value. When `useFunction` returns, Engine scans all values in the returned JSON object—regardless of property key name—and substitutes tainted values (and length-guarded substrings) with session-scoped tokens (`{{pii:tok_<hex>}}`).
 2. **Explicit `usePii(value, options?)` wrapping:** Wrap any computed or newly retrieved sensitive value directly in your return object:
    ```typescript
    return {

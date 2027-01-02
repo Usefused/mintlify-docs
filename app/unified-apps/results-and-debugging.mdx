@@ -30,23 +30,43 @@ Every call to `POST /v1/execute` (and `fused.call(...)`) returns a uniform **Exe
 }
 ```
 
-When using `fused.call(...)` in `@fused/runtime`, `fused-runtime`, or `fused-go`, the SDK returns the typed `ExecutionReceipt` directly so callers can branch cleanly on `receipt.status` (`completed`, `action_required`, `pending`/`queued`/`running`, `failed`, `cancelled`, `indeterminate`) and inspect `output`, `actionRequired`, `error`, `readHandle`, or `replayed`. Transport, authentication, and policy-rejection HTTP errors still raise `FusedRuntimeError` (carrying bounded `code`, `status`, `retryable`, and `executionId`). Internal attribution (`grant_id`, `bucket_id`, `token_id`) is omitted from runtime receipts and inspected via `fused-cli logs <execution-id> [--full]`.
+When using `fused.call(...)` in `@fused/runtime`, `fused-runtime`, or `fused-go`, the SDK returns the typed `ExecutionReceipt` directly so callers can branch cleanly on `receipt.status` (`completed`, `action_required`, `pending`/`queued`/`running`, `failed`, `cancelled`, `indeterminate`) and inspect `output`, `actionRequired`, `error`, `readHandle`, or `replayed`. Transport, authentication, and policy-rejection HTTP errors raise `FusedRuntimeError` (carrying bounded `code`, `status`, `retryable`, and `executionId`).
 
 ### Asynchronous execution & `Prefer` headers
 
 Pass `Prefer: respond-async` (or `{ async: true, waitSeconds: 0..30 }` in the Runtime SDK) when invoking slow workflows. Engine responds with HTTP `202` and status `queued`, `pending`, or `running`. Poll `GET /v1/executions/{execution_id}` with `X-Execution-Read-Handle: <read_handle>` until `status` reaches `completed`, `action_required`, `failed`, or `indeterminate`.
 
-## Sanitized errors vs. private diagnostics
+## Inspect execution attribution and payloads (`fused-cli logs`)
+
+Runtime receipts stay clean for callers and AI agents; operators inspect control-plane attribution (Grant, Bucket, Token, Parent Token, Connection, status, Engine vs. Provider latency breakdown) and permission-gated payloads from the CLI:
+
+```bash
+# Inspect execution metadata, attribution, and Engine vs. Provider latency (requires audit.read)
+fused-cli logs 550e8400-e29b-41d4-a716-446655440000
+
+# Reveal captured request input and response output payloads (requires audit.read + execution.payload.read)
+fused-cli logs 550e8400-e29b-41d4-a716-446655440000 --full --json
+```
+
+## Workspace Activity & Grant Analytics
+
+Monitor live runtime and `/mcp` traffic across the workspace at **`/integrations/activity`** (or per Grant on the **Analytics** tab under **`/integrations/grants`**):
+
+- **Top-level KPIs:** `Requests` (with `runtime` / `mcp` breakdown), `Failed`, `Action required`, and `Average latency` (with `P95`).
+- **Workspace leaders:** `Most-used Grant`, `Most-used Service / App`, `Most-failed Service / App`, and `Most-used Bucket`.
+- **Drill-down views:** Expand **Usage breakdown** by operation or target, and click any row in **Recent executions** to open the **Execution Receipt** drawer showing Grant/Bucket/Token attribution, Engine vs. Provider latency, and (for actors holding `execution.payload.read`) the revealed request and response payloads.
+
+## Sanitized errors vs. permission-gated payloads
 
 By design, runtime HTTP errors, OTEL attributes, and logs **never** leak raw upstream response bodies, provider secrets, bearer tokens, or Grant allowlists:
 
 - **Public runtime error (`error`):** Bounded `code` and `retryable` boolean plus `execution_id` lineage.
-- **Private diagnostics (Engine dashboard & management API):** Open the execution in the Engine dashboard to inspect **Execution trace** phase timings (preparation, input validation, sandbox execution, upstream calls, output validation) and expand **Private diagnostics** for original inputs, provider call payloads, stack traces with inline TypeScript source maps, and schema validation errors.
+- **Operator execution inspection (`fused-cli logs` & Execution Receipt drawer):** Inspect execution status, attribution, and Engine vs. Provider timings with workspace `audit.read`, and reveal raw request inputs and response outputs when holding explicit `execution.payload.read`.
 
-<Accordion title="Private diagnostics permissions & retention">
-  - Reading private diagnostics requires `app.unified_app.diagnostics.read` alongside app read and workspace `audit.read` permissions. Built-in **Owner** retains all permissions; ordinary **Builder** / **Viewer** roles cannot read private payloads unless explicitly granted.
-  - Execution tokens never authorize private diagnostic endpoints.
-  - Diagnostic payloads are encrypted at rest with Engine's `encryption_key` and expire with the retained execution record (`7` days by default, configurable via `engine.execution_result_retention_days`).
+<Accordion title="Execution payload permissions & retention">
+  - Reading execution metadata and attribution requires workspace `audit.read`. Revealing raw request inputs and response outputs (`fused-cli logs <id> --full` or **Reveal payload** in the Execution Receipt drawer) requires **both** `audit.read` and explicit workspace `execution.payload.read`. Built-in **Owner** retains all permissions; ordinary **Builder** / **Viewer** roles cannot reveal raw payloads unless explicitly granted.
+  - Execution tokens and delegated OAuth clients never authorize raw execution payload endpoints.
+  - Captured payloads are encrypted at rest with Engine's `encryption_key` and expire with the retained execution record (`7` days by default, configurable via `engine.execution_result_retention_days`).
   - Provider request records capture logical operation inputs—never credential-injected HTTP headers or OAuth access tokens.
 </Accordion>
 

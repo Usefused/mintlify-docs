@@ -6,14 +6,14 @@ description: "Authorize workloads and agents with zero static secrets using Exec
 
 import { ExpandableTable } from "/snippets/expandable-table.jsx";
 
-Fused v1 replaces static, per-app execution secrets with **Execution Grants** (`fused/grants/*.ts`, `fused-cli grant`, and the `/integrations/grants` dashboard).
+**Execution Grants** (`fused/grants/*.ts`, `fused-cli grant`, and the `/integrations/grants` dashboard) authorize workloads and AI agents across Fused's single runtime with zero stored static secrets.
 
 An **Execution Grant** holds **zero secret bytes**. It is a live, team-approvable workspace policy binding:
 
 - Flat-catalog `allow` operations across every surface (`<service>:<operation>`, `<service>/mcp:<operation>`, `<service>/a2a:<action>`, and `<app>:<function>`) plus optional `versionPins` keyed on the base service slug
 - Inbound webhook `events` and allowed `transports` (`runtime`, `mcp`, `webhooks`)
 - Outbound `bucket` (plus optional `serviceBuckets` and `webhookBuckets`, always keyed on the base `<service>` slug)
-- Multi-replica rate and concurrency ceilings (`rateLimitRpm`, `concurrencyLimit`), `actorMode` (`none`, `optional`, `required`), TTL ceilings, and optional depth-1 delegation (`canDelegate`)
+- Cluster-wide NATS JetStream rate and concurrency ceilings (`rateLimitRpm`, `concurrencyLimit`), `actorMode` (`none`, `optional`, `required`), TTL ceilings, and optional depth-1 delegation (`canDelegate`)
 - Anti-confused-deputy OIDC workload trust bindings (`trust.github`, `trust.k8s`, `trust.gcp`, `trust.oidc`)
 
 At runtime, workloads present native OIDC assertions (Kubernetes projected ServiceAccounts, GitHub Actions OIDC, GCP/AWS workload identity, or Okta/Entra) and exchange them at `POST /v1/tokens/exchange` for **short-lived (5–15 minute) revocable opaque tokens (`fused-tok-...`)**—held strictly in process memory and proactively refreshed by the Fused Runtime SDKs.
@@ -28,7 +28,7 @@ Every operation in `allow` uses one consistent flat-catalog grammar so primary A
 | MCP (tools, prompts, resources, resource templates) | `<service>/mcp:<operation>` or `@<provider>/<slug>/mcp:<operation>` | `stripe/mcp:get_stripe_account_info`, `github/mcp:get_me` |
 | A2A Agents (`sendMessage`, `getTask`, `cancelTask`) | `<service>/a2a:<action>` or `@<provider>/<slug>/a2a:<action>` | `dispute-agent/a2a:sendMessage`, `dispute-agent/a2a:getTask` |
 
-MCP tools keep their exact upstream tool names with **no** `mcp_` prefix even when an OpenAPI contract on the same service defines an operation with the same name (`github:get_me` and `github/mcp:get_me` stay separate). Wildcards narrow monotonically: `<service>:*` authorizes every surface on `<service>` and can be narrowed to `<service>/mcp:*` (MCP-only) or `<service>/a2a:*` (A2A-only) when minting a child token. Keep `serviceBuckets`, `webhookBuckets`, and `versionPins` keyed strictly on the base `<service>` target (for example `"github"`, never `"github/mcp"`).
+MCP tools keep their exact upstream tool names under the `/mcp` surface so an OpenAPI operation and an MCP tool with the same name (`github:get_me` and `github/mcp:get_me`) coexist cleanly. Wildcards narrow monotonically: `<service>:*` authorizes every surface on `<service>` (`<service>:*`, `<service>/mcp:*`, and `<service>/a2a:*`) and can be narrowed to `<service>/mcp:*` (MCP-only) or `<service>/a2a:*` (A2A-only) when minting a child token. Keep `serviceBuckets`, `webhookBuckets`, and `versionPins` keyed strictly on the base `<service>` target (for example `"github"`, never `"github/mcp"`).
 
 ## 1. Register a trusted OIDC provider
 
@@ -126,9 +126,10 @@ export default grant("billing-workload", {
 });
 ```
 
-Validate, plan, apply, and inspect Grants with `fused-cli grant`:
+Validate, plan, apply, and inspect Grants with `fused-cli grant` (or run `fused-cli find --grant billing-workload` to interactively search workspace REST, MCP, A2A, and App operations, multi-select with `Space`, and write them straight into `allow: [...]`):
 
 ```bash
+fused-cli find --grant billing-workload
 fused-cli grant validate billing-workload
 fused-cli grant plan billing-workload
 fused-cli grant apply billing-workload
@@ -206,10 +207,10 @@ In local development only, Runtime SDKs can wrap this automatically with `cliDev
 
 ### Break-glass static tokens (`--static`)
 
-Static tokens (`fused-tok-...`) are **disabled by default** (`allowStaticTokens: false`). Only when a legacy non-OIDC caller truly cannot present OIDC assertions should you set `allowStaticTokens: true` on a Grant (`fused-cli grant init --allow-static-tokens`) and issue an explicit break-glass token:
+Static tokens (`fused-tok-...`) are **disabled by default** (`allowStaticTokens: false`). When a non-OIDC caller cannot present OIDC assertions, set `allowStaticTokens: true` on a Grant (`fused-cli grant init --allow-static-tokens`) and issue an explicit break-glass token:
 
 ```bash
-fused-cli grant mint billing-workload --static --name legacy-cron --expires-in 24h
+fused-cli grant mint billing-workload --static --name batch-cron --expires-in 24h
 fused-cli grant show billing-workload --tokens
 fused-cli grant revoke --token <token-id>
 ```
