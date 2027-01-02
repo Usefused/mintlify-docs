@@ -241,6 +241,72 @@ When you serve the agent (`harnest serve .`), Harnest mounts user-scoped OAuth e
 
 Code-first projects can declare the same OAuth configuration using `harnest.MCPOAuthConfig` (`MCPConfig.OAuth`) in Go, `MCPOAuth` (`mcp_servers[name]["oauth"]`, supporting both snake_case `MCPOAuth` keys and camelCase keys) in Python, or `MCPOAuth` (`mcpServers[name].oauth`) in TypeScript.
 
+#### Persist MCP OAuth tokens across restarts and replicas
+
+By default, per-user OAuth tokens and pending PKCE states follow your configured session storage automatically:
+
+- If you register a custom `SessionStore` (`lifecycle.sessionStore` / `harnest.RegisterSessionStore`) and leave `mcpOAuth` / `mcpOAuthStore` unset, Harnest automatically stores per-user OAuth tokens and pending PKCE handshakes inside your session store under hidden internal records (never exposed on `/sessions` routes).
+- Otherwise, leaving `mcpOAuth` omitted inherits `spec.storage.sessions` when it uses `sqlite`, or defaults to in-memory storage.
+- For dedicated single-node persistence, configure local SQLite in `config.yaml`:
+
+```yaml config.yaml
+spec:
+  storage:
+    mcpOAuth:
+      kind: sqlite              # memory | sqlite
+      path: .harnest/mcp_oauth.db
+```
+
+Set `HARNEST_MCP_OAUTH_ENCRYPTION_KEY` in the environment to encrypt SQLite-persisted or session-store-backed OAuth tokens and pending PKCE verifiers at rest with AES-256-GCM.
+
+For a dedicated **bring-your-own-DB** OAuth store separate from sessions (Postgres, Redis, DynamoDB, Vault, etc.), register `MCPOAuthStore` in your `lifecycle/` folder—implementing `getToken`/`putToken`/`deleteToken`/`listUserServers` (plus optional `putFlow`/`popFlow`/`abortFlow`/`deleteUserFlows` so `/start` and `/callback` work across any replica):
+
+<CodeGroup dropdown>
+
+```go lifecycle/mcp_oauth_store.go icon="golang"
+package lifecycle
+
+import "github.com/usefused/harnest/sdk/go/harnest"
+
+func init() {
+	harnest.Lifecycle.MCPOAuthStore(harnest.MCPOAuthStoreHooks{
+		GetToken:        func(ctx *harnest.Ctx, userID, serverID string) (*harnest.MCPOAuthToken, error) { /* read from your DB */ return nil, nil },
+		PutToken:        func(ctx *harnest.Ctx, userID, serverID string, tok *harnest.MCPOAuthToken) error { /* upsert into your DB */ return nil },
+		DeleteToken:     func(ctx *harnest.Ctx, userID, serverID string) error { /* delete from your DB */ return nil },
+		ListUserServers: func(ctx *harnest.Ctx, userID string) ([]string, error) { /* query server IDs */ return nil, nil },
+		// Optional: implement PutFlow, PopFlow, AbortFlow, DeleteUserFlows for multi-replica callbacks.
+	})
+}
+```
+
+```python lifecycle/mcp_oauth_store.py icon="python"
+from harnest.sdk import lifecycle
+
+lifecycle.mcp_oauth_store(
+    get_token=lambda req: db.get_oauth_token(req["user_id"], req["server_id"]),
+    put_token=lambda req: db.put_oauth_token(req["user_id"], req["server_id"], req["token"]),
+    delete_token=lambda req: db.delete_oauth_token(req["user_id"], req["server_id"]),
+    list_user_servers=lambda req: db.list_oauth_servers(req["user_id"]),
+    # Optional: pass put_flow, pop_flow, abort_flow, delete_user_flows for multi-replica callbacks.
+)
+```
+
+```ts lifecycle/mcp_oauth_store.ts icon="js"
+import { lifecycle } from "@harnest/sdk";
+
+lifecycle.mcpOAuthStore({
+  getToken: (_ctx, { user_id, server_id }) => db.getOAuthToken(user_id, server_id),
+  putToken: (_ctx, { user_id, server_id, token }) => db.putOAuthToken(user_id, server_id, token),
+  deleteToken: (_ctx, { user_id, server_id }) => db.deleteOAuthToken(user_id, server_id),
+  listUserServers: (_ctx, { user_id }) => db.listOAuthServers(user_id),
+  // Optional: implement putFlow, popFlow, abortFlow, deleteUserFlows for multi-replica callbacks.
+});
+```
+
+</CodeGroup>
+
+Go embedded hosts can also pass a custom `embedded.Options{MCPOAuthTokenStore: ...}` directly.
+
 ### Custom per-caller headers
 
 For non-OAuth user tokens, resolve a per-caller credential in your unified credential provider (`harnest.Lifecycle.Credentials` in Go, `@lifecycle.credentials` in Python, or `lifecycle.credentials` in TypeScript) and attach caller-specific headers in a `before_mcp` hook (`harnest.Lifecycle.BeforeMCP`, `@lifecycle.before_mcp`, or `lifecycle.beforeMcp`). See [Authentication and credentials](/harnest/runtime/authentication-and-credentials) and the [Lifecycle reference](/harnest/reference/lifecycle).
